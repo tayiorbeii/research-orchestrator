@@ -44,6 +44,13 @@ describe("brief report model", () => {
     expect(report.candidates[0]).toMatchObject({ repo: "headcodecms/headcodecms", supported: 2 });
     expect(report.budget?.reads[0]).toBeGreaterThan(0);
     expect(report.synthetic).toBe(true);
+    const optional = renderBriefResearchMd({
+      ...report, status: "complete", reasons: ["provider_transport_failed"],
+      questions: report.questions.map(q => ({ ...q, required: q.id !== "q-docs-only" })),
+    });
+    expect(optional).toContain("Questions satisfied: 2/3");
+    expect(optional).toContain("Required questions satisfied: 2/2");
+    expect(optional).toContain("At least one provider request failed");
   });
 
   it("renders the three artifacts from the report without a claim wall", async () => {
@@ -53,6 +60,8 @@ describe("brief report model", () => {
       await writeArtifacts(run, root);
       const research = await readFile(join(root, "research.md"), "utf8");
       expect(research).toContain("## Findings by question");
+      expect(research).toContain("Required questions satisfied: 2/3");
+      expect(research).toContain("separate citations or an explicit gap");
       expect(research).toContain("### q-provider — How is the Resend provider configured?");
       expect(research).toContain("`convex/auth.ts`");
       expect(research).toContain("| Question | Compiled query | Endpoint | Outcome | Results |");

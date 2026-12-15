@@ -285,6 +285,22 @@ function needsInputSection(report: BriefReport): string {
   return `## Needs input\n\n${report.needsInput.reasons.map((reason) => `- ${reason}`).join("\n")}\n${report.needsInput.lookups.length ? `\nSuggested lookups:\n\n${report.needsInput.lookups.map((lookup) => `- ${lookup}`).join("\n")}\n` : ""}`;
 }
 
+function coverageNote(report: BriefReport): string {
+  const required = report.questions.filter(question => question.required);
+  const notes: string[] = [];
+  if (required.length < report.questions.length || report.status === "partial" || report.status === "inconclusive") {
+    const passed = required.filter(question => question.status === "satisfied").length;
+    notes.push(`Required questions satisfied: ${passed}/${required.length}. The total includes optional questions. Only required questions determine completion.`);
+  }
+  if (report.reasons.includes("provider_transport_failed")) {
+    notes.push("At least one provider request failed. Check Diagnostics and verify affected claims at source.");
+  }
+  if (report.status === "partial" || report.status === "inconclusive") {
+    notes.push("Check unsatisfied facts against next reads or official sources. Keep this status and record separate citations or an explicit gap and next action for each open question.");
+  }
+  return notes.length ? "\n" + notes.join(" ") + "\n" : "";
+}
+
 export function renderBriefResearchMd(report: BriefReport): string {
   const satisfied = report.questions.filter((question) => question.status === "satisfied").length;
   const supportedCount = report.questions.reduce((sum, question) => sum + question.supported.length, 0);
@@ -301,7 +317,7 @@ ${report.goal}
 - **${report.status}**${reasons}
 - Questions satisfied: ${satisfied}/${report.questions.length}; supported findings: ${supportedCount}
 - Candidates discovered: ${report.candidates.length}; read: ${read}
-
+${coverageNote(report)}
 ## Summary
 
 Run ${code(report.runId)} ${supportedCount ? `found ${supportedCount} source-backed finding(s) across ${satisfied} satisfied question(s)` : "established no supported finding"}. A supported finding means only that the cited file states the quoted text at the cited line; read it in context before relying on it.

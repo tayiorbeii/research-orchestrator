@@ -63,6 +63,43 @@ The npm helper `npm run cli -- <args>` is shorthand for `tsx src/cli.ts <args>`
 
 ## 4. CLI reference
 
+### Preflight
+
+From your project root run `bash "$KIT/scripts/doctor.sh"` with KIT pointing
+to the checkout. For a built installation run `research-orchestrator doctor`.
+The script checks Node and whether the compiled CLI loads. If the build is
+missing, it prints a repair command for the checkout. It makes no repairs.
+
+Doctor reports only configured, placeholder or missing for the kit's `.env`.
+The unedited example contains usable stdio defaults. Environment overrides and
+existing gh authentication can make a live mode available even without a file.
+Doctor checks the effective GitHub credential with GET /user. It initializes
+the bundled bridge and lists tools without calling them. For npx it uses
+offline mode and declines installation, so an uncached server may need manual
+setup. Custom bridge modules are left unprobed. A handshake cannot guarantee
+search quota or repository access.
+
+Exit 0 gives a live recommendation and commands. Exit 1 from the checkout
+script means fix Node or the build. Exit 2 means verify manually. Never print,
+source or edit credentials to diagnose startup. Keep the caller's cwd for files.
+Only npx starts in the bridge directory so npm ignores caller package overrides.
+
+### Interpreting results and switching providers
+
+Check `readiness.status` in plan output before running find. If Octocode cannot
+start, use the same ready brief with `--mode github` and a fresh output directory
+when permitted. Omit `--resume` when changing providers. The kit does not
+automatically switch providers or send a second batch of requests. If GitHub
+is unavailable, use authorized primary sources and report the limitation.
+
+A partial 2/6 means two questions passed and some required questions remain open.
+Complete 5/6 is possible when one is optional. A transport warning can refer to
+a single request. Check decisive findings at their cited revisions and use
+unsatisfied facts and next reads to target gaps. Preserve the original status.
+Finish with a citation or an explicit unresolved decision and next step for
+each required question.
+
+
 ```
 Usage:
   research-orchestrator find --goal "<goal>" --out <dir> [options]
@@ -110,9 +147,9 @@ transport failures are not rewritten. Resume carries consumption, skips probes
 already attempted, re-reads source leads before current claim assessment, and
 requires the same provider and evidence policy as the parent run.
 
-**Exit codes:** `0` for a complete run (or an explicitly allowed inconclusive
-run), `2` when research is inconclusive, and `1` on an execution/configuration
-error. Structured `ResearchError` failures are printed to stderr.
+**Exit codes** are `0` for complete, `2` for partial, inconclusive or needs_input,
+and `1` for execution or configuration errors. The `--allow-inconclusive`
+flag changes exit 2 to 0 without changing the recorded status. Structured `ResearchError` failures are printed to stderr.
 
 > **Novel-domain behavior:** the deterministic normalizer mines named systems
 > and behavior concepts from unfamiliar goals. If it cannot derive trustworthy
@@ -272,21 +309,15 @@ live bridge module (`bridges/octocode-mcp.ts` → `dist/bridges/octocode-mcp.js`
 ### 7.1 One-time setup
 
 ```bash
-# 1. Verify Octocode can authenticate to GitHub. It can reuse `gh auth`;
-#    if status says unauthenticated, run `npx octocode auth login` once.
-npx octocode status
-
-# 2. Build the core + the bridge module (emits dist/ and dist/bridges/):
+# Build the core and bridge after installing dependencies
 npm run build
-
-# 3. Copy the template and fill in real values:
-cp .env.example .env
-#   then edit .env — at minimum set RESEARCH_OCTOCODE_COMMAND / _ARGS (stdio)
-#   or RESEARCH_OCTOCODE_TRANSPORT=sse + _URL (sse/http).
-
-# 4. Load the env into your shell (the CLI reads process.env at first call):
-set -a; source .env; set +a
+bash scripts/doctor.sh
 ```
+
+For a new setup, the owner can use `.env.example` as a starting point.
+Preserve existing files. The CLI loads the kit file automatically. Sourcing
+it in the caller shell can make relative bridge paths resolve from the wrong
+directory. See §7.4 for the transport settings.
 
 The canonical current server package is `@octocodeai/mcp@latest` (the older
 `@octocode/mcp-server` name does not exist on npm). The server requires Node
@@ -633,7 +664,7 @@ setOctocodeToolCaller(async (name, args) => myClient.call(name, args));
 | Bridge connects but returns `missingProof` | The adapter found candidates but no hard evidence. Loosen `--max-repos-to-prove`, broaden the goal, or check server logs. |
 | `dist/bridges/octocode-mcp.js` missing | Run `npm run build:bridges` (or full `npm run build`). The bridge is a separate compile unit. |
 | Tests fail after editing a template | You changed golden output intentionally. Run `npx vitest -u` to refresh snapshots, then review the diff. |
-| Octocode calls time out | Raise `RESEARCH_OCTOCODE_TIMEOUT_MS` (default 60000) and/or `RESEARCH_OCTOCODE_MAX_RETRIES`. Set `RESEARCH_OCTOCODE_DEBUG=1` to see retry/backoff on stderr. |
+| Octocode fails to connect | Run doctor. Check the command, arguments and working directory. Use a fresh GitHub run if available. |
 | `gh repo clone` / push auth fails | Ensure `gh auth status` is logged in with `repo` scope (SSH or HTTPS). |
 
 ---
@@ -648,13 +679,8 @@ setOctocodeToolCaller(async (name, args) => myClient.call(name, args));
 **Other:**
 - `GITHUB_TOKEN` / `GH_TOKEN`, or `gh auth login` — for live GitHub/Octocode authentication. The stdio bridge forwards the CLI token to Octocode as `GH_TOKEN`.
 
-Load a `.env` file into your shell before running:
-```bash
-set -a; source .env; set +a
-```
-(The CLI also self-loads a `.env` at the kit root — next to `package.json` —
-automatically, with explicit environment variables taking precedence. The
-shell snippet above is only needed to run from a different config location.)
+The CLI loads the kit's own `.env` automatically. Explicit environment
+variables take precedence. Use absolute paths for exported bridge variables.
 
 ---
 

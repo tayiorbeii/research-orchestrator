@@ -48,6 +48,14 @@ npm install -g research-orchestrator   # or: npx research-orchestrator
 - No native modules, no postinstall scripts — runtime deps are just
   `@modelcontextprotocol/sdk` and `zod`
 
+### Check live readiness
+
+Run `bash scripts/doctor.sh` from a checkout, or `research-orchestrator doctor`
+after installation. The checkout script also diagnoses missing Node, dependencies
+or build output. Run it by absolute path from another project. It prints the
+recommended live mode and copyable plan and find commands. It never edits
+credentials, installs packages or runs a search. See [preflight](docs/RUNBOOK.md#preflight).
+
 ### Per-mode configuration
 
 | Mode | Needs |
@@ -76,9 +84,7 @@ For `--mode octocode`, copy `.env.example` → `.env` and set the bridge config:
   `RESEARCH_OCTOCODE_API_KEY` instead of the stdio vars.
 
 For stdio, the bridge forwards the token from `gh auth token` to Octocode as
-`GH_TOKEN` when no token environment variable is set. Both live providers check
-authentication before starting research and return a configuration error if it
-is unavailable.
+`GH_TOKEN` when no token environment variable is set. Use doctor to check the effective credential before live research.
 
 Full variable reference: [`.env.example`](.env.example) and
 [`docs/RUNBOOK.md`](docs/RUNBOOK.md) §7.
@@ -94,13 +100,14 @@ research-orchestrator find \
 # 2. Read the artifacts
 ls ./my-research   # research.md plan.md evidence.json implementation-checklist.md
 
-# 3. Live run with real GitHub evidence (one-time setup: docs/RUNBOOK.md §7)
-research-orchestrator find --goal "..." --out ./my-research --mode octocode
+# 3. Check live providers before writing a request and running plan and find
+research-orchestrator doctor
 ```
 
 The CLI self-loads a `.env` at the package root (see `.env.example`) for the
 Octocode bridge; explicit environment variables always win. Exit codes:
-`0` plan ready · `2` inconclusive (warnings explain why) · `1` error.
+`find` exits 0 for complete, 2 for partial, inconclusive or needs_input,
+and 1 for errors. Check `plan` JSON for `readiness.status` even on exit 0.
 
 > **Full details** — [`docs/RUNBOOK.md`](docs/RUNBOOK.md) covers the verified
 > mock-mode quickstart, live Octocode setup, MCP server registration, tests,

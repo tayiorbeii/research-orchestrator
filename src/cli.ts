@@ -17,53 +17,18 @@ import type { ExtractedPattern } from "./core/extractPattern.js";
 import { FileResearchCache, ResearchCacheReadError } from "./cache/FileResearchCache.js";
 import { providerNotConfigured, ResearchError } from "./core/errors.js";
 import { runEval } from "./eval/runEval.js";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { loadKitEnv } from "./kitEnv.js";
+import { runDoctor } from "./doctor.js";
 
-/**
- * Load the kit's own `.env` (kit root, next to package.json) so the CLI works
- * when invoked from any cwd — the documented workflow runs it from the
- * caller's project root, where a plain dotenv-from-cwd would never find it.
- *
- * - Values never override variables already set in the process environment.
- * - Relative paths in *_BRIDGE values are resolved against the kit root, since
- *   the shipped .env uses `./dist/...` paths that only make sense there.
- */
-function loadKitEnv(): void {
-  try {
-    const kitRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-    const envPath = resolve(kitRoot, ".env");
-    if (!existsSync(envPath)) return;
-    for (const rawLine of readFileSync(envPath, "utf8").split("\n")) {
-      const line = rawLine.trim();
-      if (!line || line.startsWith("#")) continue;
-      const eq = line.indexOf("=");
-      if (eq <= 0) continue;
-      const key = line.slice(0, eq).trim();
-      let value = line.slice(eq + 1).trim();
-      if (
-        (value.startsWith('"') && value.endsWith('"')) ||
-        (value.startsWith("'") && value.endsWith("'"))
-      ) {
-        value = value.slice(1, -1);
-      }
-      if (key.endsWith("_BRIDGE") && value && !isAbsolute(value)) {
-        value = resolve(kitRoot, value);
-      }
-      if (!(key in process.env)) process.env[key] = value;
-    }
-  } catch {
-    // A missing or unreadable .env is not an error; explicit env vars still work.
-  }
-}
-
-loadKitEnv();
+const envStatus = loadKitEnv();
 
 const HELP = `research-orchestrator — grounded implementation research
 
 Usage:
+  research-orchestrator doctor
   research-orchestrator find --goal "<goal>" --out <dir> [options]
   research-orchestrator plan --request <request.json> --out <brief.json>
   research-orchestrator plan --brief <draft.json> --submit <submission.json> --out <revised.json>
@@ -148,6 +113,9 @@ async function main(): Promise<void> {
   }
 
   switch (command) {
+    case "doctor":
+      if (!await runDoctor(envStatus)) process.exitCode = 2;
+      break;
     case "plan":
       await commandPlan(flags);
       break;
@@ -181,7 +149,7 @@ async function main(): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     process.stdout.write("", (error) => (error ? reject(error) : resolve()));
   });
-  process.exit(0);
+  process.exit(process.exitCode ?? 0);
 }
 
 async function commandArtifacts(flags: Map<string, string | boolean>): Promise<void> {
@@ -265,6 +233,10 @@ async function commandFind(flags: Map<string, string | boolean>): Promise<void> 
           process.stderr.write("error [invalid_resume]: Resume requires a compatible Phase 5 v2 brief run.\n");
           process.exit(1);
         }
+        if (parent.providerName !== mode) {
+          process.stderr.write("error [invalid_resume]: Changing provider requires a fresh find. Keep --brief, remove --resume and use a new --out directory.\n");
+          process.exit(1);
+        }
         parentRunId = parent.id;
         resumeLedger = parent.budgetLedger;
         resumeRun = parent as ResearchRunV2;
@@ -299,6 +271,9 @@ async function commandFind(flags: Map<string, string | boolean>): Promise<void> 
     process.stdout.write(
       `  candidates: ${run.candidates.length}  selected: ${run.selectedRepos.length}  anchors: ${evidence.length}\n`,
     );
+    if (mode === "octocode" && status.status !== "complete" && status.reasons.includes("provider_transport_failed")) {
+      process.stdout.write("  hint: An Octocode request failed. Check doctor. If unavailable, use the same brief with --mode github, a new --out directory and no --resume.\n");
+    }
     for (const warning of run.warnings) process.stdout.write(`  warning: ${warning}\n`);
     if (run.budgetLedger?.cancelled) {
       process.stdout.write(`  warning: run deadline (${describeBudgets(run.budgetLedger.limits).split(",")[0]}) reached before research finished; raise it with --deadline-minutes <n>, or continue with --resume ${run.id} --brief <brief.json>\n`);

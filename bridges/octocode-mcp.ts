@@ -191,6 +191,24 @@ export function createTransport(
   }
 }
 
+/** A single bounded handshake and tools/list. No search, retries or package install. */
+export async function probeOctocode(env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
+  const config = readBridgeConfig(env);
+  if (config.transport === "stdio" && /^npx(?:\.cmd)?$/i.test(basename(config.command ?? ""))) {
+    config.args = ["--offline", "--no", ...config.args.filter(arg => arg !== "-y" && arg !== "--yes")];
+  }
+  const transport = createTransport(config, env);
+  const client = new Client({ name: config.clientName, version: "0.1.0" });
+  const options = { signal: AbortSignal.timeout(8_000), timeout: 8_000 };
+  try {
+    await client.connect(transport, options);
+    const { tools } = await client.listTools({}, options);
+    return ["ghSearchCode", "ghGetFileContent"].every(name => tools.some(tool => tool.name === name));
+  } finally {
+    await safeClose(client, transport);
+  }
+}
+
 /**
  * Create an {@link OctocodeToolCaller} backed by a live MCP client.
  *
@@ -441,7 +459,7 @@ function parseTransport(raw: string | undefined, fallback: OctocodeTransportKind
   const v = raw.trim().toLowerCase();
   if (v === "stdio" || v === "sse" || v === "http") return v;
   throw new ConfigError(
-    `RESEARCH_OCTOCODE_TRANSPORT="${raw}" is invalid; use one of: stdio, sse, http.`,
+    `RESEARCH_OCTOCODE_TRANSPORT is invalid; use one of: stdio, sse, http.`,
   );
 }
 
@@ -476,7 +494,7 @@ function toUrl(raw: string): URL {
   try {
     return new URL(raw);
   } catch {
-    throw new ConfigError(`RESEARCH_OCTOCODE_URL="${raw}" is not a valid URL.`);
+    throw new ConfigError(`RESEARCH_OCTOCODE_URL is not a valid URL.`);
   }
 }
 

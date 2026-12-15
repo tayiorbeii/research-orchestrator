@@ -27,11 +27,8 @@ export const OCTOCODE_BRIDGE_ENV = "RESEARCH_OCTOCODE_BRIDGE";
 export const DEEPWIKI_BRIDGE_ENV = "RESEARCH_DEEPWIKI_BRIDGE";
 
 export const OCTOCODE_WIRING_HINT =
-  "Wire a live Octocode bridge: pass callTool to new OctocodeEvidenceProvider({ callTool }), " +
-  "call setOctocodeToolCaller(callTool) from host code, or set " +
-  `${OCTOCODE_BRIDGE_ENV}=<path to a module exporting an OctocodeToolCaller> ` +
-  "(default export, `callTool`, or a `createOctocodeToolCaller` factory). " +
-  "Otherwise run with --mock. See docs/04_octocode_integration.md.";
+  "Set RESEARCH_OCTOCODE_BRIDGE to the built bridge module or supply callTool. " +
+  "Run doctor. With GitHub auth, use --mode github without --resume. See docs/RUNBOOK.md.";
 
 export const DEEPWIKI_WIRING_HINT =
   "Wire a DeepWiki bridge: pass askQuestion to new DeepWikiExplainer({ askQuestion }), " +
@@ -69,11 +66,11 @@ async function loadBridgeModule(spec: string, envName: string): Promise<Record<s
     : pathToFileURL(isAbsolute(spec) ? spec : resolve(spec)).href;
   try {
     return (await import(url)) as Record<string, unknown>;
-  } catch (error) {
+  } catch {
     throw new ResearchError(
       "provider_not_configured",
-      `Failed to load bridge module from ${envName}=${spec}: ${(error as Error).message}`,
-      { recoverable: true, suggestedAction: `Fix or unset ${envName}.` },
+      `Could not load the module named by ${envName}. Check its path and build.`,
+      { recoverable: true, suggestedAction: envName === OCTOCODE_BRIDGE_ENV ? OCTOCODE_WIRING_HINT : `Fix or unset ${envName}.` },
     );
   }
 }

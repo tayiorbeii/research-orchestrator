@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { planRequest } from "../src/cli.js";
@@ -137,6 +137,33 @@ const brief: ResearchBrief = {
 };
 
 describe("CLI entry point", () => {
+  it("recommends manual verification when no credential is available", () => {
+    const result = spawnSync(process.execPath, [CLI_ENTRY, "doctor"], {
+      env: { PATH: "", GITHUB_TOKEN: "", GH_TOKEN: "" }, encoding: "utf8",
+    });
+    expect(result.status).toBe(2);
+    expect(result.stdout).toContain("GitHub auth: missing");
+    expect(result.stdout).toContain("Recommended mode: manual");
+    expect(result.stdout).not.toContain("--mode mock");
+  });
+
+  it("explains how to switch providers without resuming or issuing live requests", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "research-switch-"));
+    tempDirs.push(cwd);
+    const ready = planRequest({ goal: "Build a Next.js + Convex app with email magic links via Resend." }).brief;
+    await writeFile(join(cwd, "brief.json"), JSON.stringify(ready));
+    const args = [CLI_ENTRY, "find", "--brief", "brief.json", "--out", "out"];
+    const parent = spawnSync(process.execPath, [...args, "--mock"], { cwd, encoding: "utf8" });
+    const id = parent.stdout.match(/Research run (\S+)/)?.[1];
+    expect(id).toBeTruthy();
+    const result = spawnSync(process.execPath, [...args, "--resume", id!, "--mode", "github"], {
+      cwd, encoding: "utf8", env: { GITHUB_TOKEN: "fake" },
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("remove --resume and use a new --out directory");
+    expect(result.stderr).not.toContain("fatal:");
+  });
+
   // Regression: the global bin (npm link) runs dist/cli.js through a symlink; a lexical
   // argv[1] comparison skipped main(), so `research-orchestrator --help` printed nothing.
   it("runs when invoked through a symlink, as the installed global binary is", async () => {

@@ -66,13 +66,19 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
     return Boolean(this.token);
   }
 
+  /** Check the same credential used by live requests. Never return account data. */
+  async checkAuth(): Promise<void> {
+    await this.request("/user", undefined, AbortSignal.timeout(5_000));
+  }
+
   private assertConfigured(): void {
     if (!this.configured) throw providerNotConfigured("GitHub", NOT_CONFIGURED_HINT);
   }
 
-  private async request<T>(path: string, accept?: string): Promise<T> {
+  private async request<T>(path: string, accept?: string, signal?: AbortSignal): Promise<T> {
     this.assertConfigured();
     const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+      signal,
       headers: {
         Authorization: `Bearer ${this.token}`,
         Accept: accept ?? "application/vnd.github+json",
