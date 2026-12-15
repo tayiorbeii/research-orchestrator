@@ -319,7 +319,12 @@ async function commandPlan(flags: Map<string, string | boolean>): Promise<void> 
       process.exit(1);
     }
     if (typeof request.goal !== "string" || !request.goal.trim()) fail("request.goal must be a non-empty string");
-    try { request = await addLocalArtifactFingerprints(request); } catch (error) {
+    try {
+      request = await addLocalArtifactFingerprints(request, process.cwd(), {
+        requestPath: String(requestPath),
+        onSelfReference: () => process.stderr.write("warning: ignored the request file in localArtifacts. List only actual source or config files.\n"),
+      });
+    } catch (error) {
       process.stderr.write(`error [local_artifact_unavailable]: ${(error as Error).message}\n`);
       process.exit(1);
     }

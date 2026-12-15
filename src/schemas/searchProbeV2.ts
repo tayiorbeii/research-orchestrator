@@ -27,7 +27,7 @@ export const ProbeOutcomeSchema = z.object({
   resultClass: z.enum(["empty", "relevant_leads", "noisy", "pagination_limit"]).optional(),
   basis: z.string().optional(),
   errorClass: z.string().optional(),
-  failureKind: z.enum(["transport_failure", "access_denied", "pagination_limit"]).optional(),
+  failureKind: z.enum(["transport_failure", "access_denied", "rate_limited", "pagination_limit"]).optional(),
   truncated: z.boolean().optional(),
   resultIds: z.array(z.string()),
   queryUnits: z.number().int().nonnegative(),

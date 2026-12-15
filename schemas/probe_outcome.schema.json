@@ -10,7 +10,7 @@
     "resultClass": { "enum": ["empty", "relevant_leads", "noisy", "pagination_limit"] },
     "basis": { "type": "string" },
     "errorClass": { "type": "string" },
-    "failureKind": { "enum": ["transport_failure", "access_denied", "pagination_limit"] },
+    "failureKind": { "enum": ["transport_failure", "access_denied", "rate_limited", "pagination_limit"] },
     "truncated": { "type": "boolean" },
     "resultIds": { "type": "array", "items": { "type": "string" } },
     "queryUnits": { "type": "integer", "minimum": 0 },

@@ -278,6 +278,15 @@ describe("executeBrief", () => {
     expect(run.outcome.reasons).toContain("provider_access_denied");
   });
 
+  it("reports an exhausted search quota separately from a broken connection", async () => {
+    const provider = new MockEvidenceProvider();
+    vi.spyOn(provider, "searchCode").mockRejectedValue(new ResearchError("rate_limited", "Quota exhausted."));
+    const run = await executeBrief(baseBrief, { provider, validateBrief: fakeValidation, compileProbes: fakeCompile });
+    expect(run.probeOutcomes?.[0]?.failureKind).toBe("rate_limited");
+    expect(run.outcome.reasons).toContain("provider_rate_limited");
+    expect(run.outcome.reasons).not.toContain("provider_transport_failed");
+  });
+
   it("keeps pagination truncation distinct from an empty search", async () => {
     const provider = new MockEvidenceProvider();
     vi.spyOn(provider, "searchCode").mockResolvedValue([{ repo: "owner/repo", path: "src/lint.ts", probeId: "p1", truncated: true }]);

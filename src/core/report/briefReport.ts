@@ -292,6 +292,9 @@ function coverageNote(report: BriefReport): string {
     const passed = required.filter(question => question.status === "satisfied").length;
     notes.push(`Required questions satisfied: ${passed}/${required.length}. The total includes optional questions. Only required questions determine completion.`);
   }
+  if (report.reasons.includes("provider_rate_limited")) {
+    notes.push("Search quota was exhausted. Verify gaps at source or wait for quota to reset before another search.");
+  }
   if (report.reasons.includes("provider_transport_failed")) {
     notes.push("At least one provider request failed. Check Diagnostics and verify affected claims at source.");
   }

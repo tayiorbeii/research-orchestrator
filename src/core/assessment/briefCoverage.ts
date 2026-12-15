@@ -54,6 +54,7 @@ export function deriveBriefCoverage(input: BriefCoverageInput): { coverage: Ques
       ...(complete ? [] : [required.every((question) => question.status === "not_attempted") ? "Required questions were not attempted." : "Required questions remain unsatisfied."]),
       ...(input.providerName === "mock" ? ["synthetic_evidence"] : []),
       ...(probeOutcomes.some((item) => item.failureKind === "transport_failure") ? ["provider_transport_failed"] : []),
+      ...(probeOutcomes.some((item) => item.failureKind === "rate_limited") ? ["provider_rate_limited"] : []),
       ...(probeOutcomes.some((item) => item.failureKind === "access_denied") ? ["provider_access_denied"] : []),
       ...(probeOutcomes.some((item) => item.failureKind === "pagination_limit" || item.resultClass === "pagination_limit") ? ["provider_pagination_limit"] : []),
     ],

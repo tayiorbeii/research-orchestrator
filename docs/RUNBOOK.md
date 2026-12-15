@@ -94,7 +94,10 @@ is unavailable, use authorized primary sources and report the limitation.
 
 A partial 2/6 means two questions passed and some required questions remain open.
 Complete 5/6 is possible when one is optional. A transport warning can refer to
-a single request. Check decisive findings at their cited revisions and use
+a single request. `provider_rate_limited` means the provider rejected a query
+for lack of quota. Use primary sources or wait for the quota to reset. Keep
+the request itself out of `localArtifacts`. The CLI ignores self-references
+so JSON keys do not become search terms. Check decisive findings at their cited revisions and use
 unsatisfied facts and next reads to target gaps. Preserve the original status.
 Finish with a citation or an explicit unresolved decision and next step for
 each required question.

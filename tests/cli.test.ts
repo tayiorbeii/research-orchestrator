@@ -185,6 +185,23 @@ describe("CLI entry point", () => {
 });
 
 describe("CLI brief planning", () => {
+  it("ignores the request itself as local evidence, including through a symlink", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "research-self-reference-"));
+    tempDirs.push(cwd);
+    await writeFile(join(cwd, "req.json"), JSON.stringify({
+      goal: brief.goal, questions: brief.questions,
+      localArtifacts: [{ path: "alias.json" }, { path: "actual.json" }],
+    }));
+    await symlink("req.json", join(cwd, "alias.json"));
+    await writeFile(join(cwd, "actual.json"), '{"actualSetting":true}');
+    const result = await runPlanCli(["--request", "req.json", "--out", "brief.json"], cwd);
+    expect(result.code).toBe(0);
+    const terms = JSON.parse(result.stdout).brief.vocabulary.map((term: {text: string}) => term.text);
+    expect(terms).toContain("actualSetting");
+    expect(terms).not.toContain("intentHints");
+    expect(result.stderr).toContain("ignored the request file");
+  });
+
   it("plans a request without suggesting that research has already happened", () => {
     const result = planRequest({ goal: brief.goal, questions: brief.questions }, {
       draftBriefFromGoal: () => brief,

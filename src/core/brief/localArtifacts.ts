@@ -6,13 +6,18 @@ import type { VocabularyTerm } from "../../schemas/researchBrief.js";
 type ArtifactInput = { path?: string; snippet?: string; content?: string };
 
 /** Read only explicitly listed files and turn code fingerprints into redacted terms. */
-export async function addLocalArtifactFingerprints(request: Record<string, unknown>, cwd = process.cwd()): Promise<Record<string, unknown>> {
+export async function addLocalArtifactFingerprints(
+  request: Record<string, unknown>,
+  cwd = process.cwd(),
+  input?: { requestPath: string; onSelfReference: () => void },
+): Promise<Record<string, unknown>> {
   const artifacts = [
     ...(Array.isArray(request.localArtifacts) ? request.localArtifacts as ArtifactInput[] : []),
     ...(Array.isArray(request.snippets) ? request.snippets.map((snippet): ArtifactInput => typeof snippet === "string" ? { snippet } : snippet as ArtifactInput) : []),
   ];
   if (!artifacts.length) return request;
   const projectRoot = await realpath(cwd);
+  const requestFile = input && await realpath(resolve(cwd, input.requestPath));
   const listedRoots = Array.isArray(request.localArtifactRoots)
     ? (request.localArtifactRoots as unknown[]).filter((root): root is string => typeof root === "string")
     : [];
@@ -35,6 +40,11 @@ export async function addLocalArtifactFingerprints(request: Record<string, unkno
       if (isCredentialPath(requestedPath) || isCredentialPath(path)) throw new Error("Credential-like local artifact paths are not allowed.");
       if (!allowedRoots.some((root) => isInside(root, path))) throw new Error("Local artifact path is outside the project root and explicitly listed localArtifactRoots.");
       if (!(await stat(path)).isFile()) throw new Error("Local artifact paths must name regular files.");
+      // A request is control data. Its JSON keys would otherwise become public search terms.
+      if (path === requestFile) {
+        input?.onSelfReference();
+        continue;
+      }
       text = await readFile(path, "utf8");
       label = `artifact-${index + 1}${extname(path)}`;
     } else {

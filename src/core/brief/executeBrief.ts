@@ -28,6 +28,13 @@ export interface ExecuteBriefDeps {
   parentRunId?: string;
 }
 
+function probeFailureKind(error: unknown): ProbeOutcome["failureKind"] {
+  if (error && typeof error === "object" && "code" in error) {
+    if (error.code === "access_denied" || error.code === "rate_limited") return error.code;
+  }
+  return "transport_failure";
+}
+
 const DEFAULT_TIME = "2026-06-30T00:00:00.000Z";
 /** Bounds for budget reinvestment after the first proving pass. */
 const REINVESTMENT_ROUNDS = 12;
@@ -134,7 +141,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
     } catch (error) {
       ledger.consumed.queryUnits += 1;
       ledger.consumed.rpcCount += 1;
-      const failureKind = error && typeof error === "object" && "code" in error && (error as { code?: string }).code === "access_denied" ? "access_denied" as const : "transport_failure" as const;
+      const failureKind = probeFailureKind(error);
       outcomes.push({ probeId: probe.id, status: "failed", errorClass: error instanceof Error ? error.name : "ProviderError", failureKind, reason: error instanceof Error ? error.message : String(error), resultIds: [], queryUnits: 1, requestCount: 1, durationMs: elapsedSince(started), predecessorProbeIds: probe.predecessorProbeIds });
       warnings.push(`Probe ${probe.id} failed: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -184,7 +191,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
           ledger.consumed.queryUnits += 1;
           ledger.consumed.rpcCount += 1;
           ledger.consumed.refinementProbes += 1;
-          const failureKind = error && typeof error === "object" && "code" in error && (error as { code?: string }).code === "access_denied" ? "access_denied" as const : "transport_failure" as const;
+          const failureKind = probeFailureKind(error);
           outcomes.push({ probeId: probe.id, status: "failed", failureKind, errorClass: error instanceof Error ? error.name : "ProviderError", reason: error instanceof Error ? error.message : String(error), resultIds: [], queryUnits: 1, requestCount: 1, durationMs: elapsedSince(started), predecessorProbeIds: probe.predecessorProbeIds });
         }
       }
