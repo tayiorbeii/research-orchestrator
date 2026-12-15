@@ -53,6 +53,8 @@ import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { McpError } from "@modelcontextprotocol/sdk/types.js";
+import { basename, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 
 /**
@@ -114,11 +116,14 @@ export function readBridgeConfig(env: NodeJS.ProcessEnv = process.env): Octocode
   const apiKey = env.RESEARCH_OCTOCODE_API_KEY;
   const url = env.RESEARCH_OCTOCODE_URL;
 
+  // npx reads the nearest package.json before starting the server. A caller's
+  // workspace overrides can kill npm (EOVERRIDE) before the MCP handshake.
+  const npx = /^npx(?:\.cmd)?$/i.test(basename(env.RESEARCH_OCTOCODE_COMMAND ?? ""));
   const config: OctocodeBridgeConfig = {
     transport,
     command: env.RESEARCH_OCTOCODE_COMMAND,
     args,
-    cwd: env.RESEARCH_OCTOCODE_CWD,
+    cwd: env.RESEARCH_OCTOCODE_CWD || (npx ? dirname(fileURLToPath(import.meta.url)) : undefined),
     githubToken: env.GITHUB_TOKEN?.trim() || env.GH_TOKEN?.trim(),
     url,
     apiKey: apiKey && apiKey.trim() !== "" ? apiKey : undefined,
@@ -277,7 +282,11 @@ export function createOctocodeToolCaller(
           await backoff(attempt, config.baseBackoffMs);
           continue;
         }
-        throw wrap(err, name, `connect failed after ${attempt + 1} attempt(s)`);
+        const reason = config.transport === "stdio"
+          ? "Octocode stdio server closed or could not start. Check RESEARCH_OCTOCODE_COMMAND, _ARGS and _CWD."
+          : "Octocode did not connect. Check RESEARCH_OCTOCODE_URL and server access.";
+        throw wrap(new Error(reason + " Run doctor or start a fresh --mode github run without --resume."),
+          name, `connect failed after ${attempt + 1} attempt(s)`);
       }
 
       try {

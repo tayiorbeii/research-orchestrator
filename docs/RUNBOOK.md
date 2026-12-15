@@ -326,7 +326,7 @@ All settings are read from `process.env` at first call (lazy connect).
 | `RESEARCH_OCTOCODE_TRANSPORT` | `stdio` \| `sse` \| `http` | `stdio` | |
 | `RESEARCH_OCTOCODE_COMMAND` | executable (stdio) | — | e.g. `npx`, `node`. |
 | `RESEARCH_OCTOCODE_ARGS` | JSON array `["-y","pkg"]` **or** space-split string | `[]` | |
-| `RESEARCH_OCTOCODE_CWD` | working dir (stdio) | inherited | |
+| `RESEARCH_OCTOCODE_CWD` | working dir (stdio) | bridge directory for npx, inherited otherwise | |
 | `RESEARCH_OCTOCODE_URL` | server URL (sse/http) | — | |
 | `RESEARCH_OCTOCODE_API_KEY` | bearer token | — | Sent as `Authorization: Bearer …`. |
 | `RESEARCH_OCTOCODE_MAX_RETRIES` | int ≥ 0 | `3` | Transient failures only. |

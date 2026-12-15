@@ -38,7 +38,7 @@ All settings are read from `process.env` at first call.
 | `RESEARCH_OCTOCODE_TRANSPORT` | `stdio` \| `sse` \| `http` | `stdio` |
 | `RESEARCH_OCTOCODE_COMMAND` | executable for stdio (e.g. `npx`) | — |
 | `RESEARCH_OCTOCODE_ARGS` | JSON array `["-y","pkg"]` or space-split | `[]` |
-| `RESEARCH_OCTOCODE_CWD` | working dir for the subprocess | inherited |
+| `RESEARCH_OCTOCODE_CWD` | working dir for the subprocess | bridge directory for npx, inherited otherwise |
 | `RESEARCH_OCTOCODE_URL` | server URL for sse/http | — |
 | `RESEARCH_OCTOCODE_API_KEY` | bearer token (optional) | — |
 | `RESEARCH_OCTOCODE_MAX_RETRIES` | int ≥ 0 | `3` |
