@@ -271,7 +271,7 @@ function compileOne(candidate: Candidate, brief: ResearchBrief, capabilities: Pr
     alternativesLeftOpen: dropped ? [`The intended qualifier ${dropped} remains unresolved.`] : [],
     predecessorProbeIds: [],
   };
-  return { probe, ...(dropped ? { failure: { questionId: question.id, qualifier: dropped, reason: `Degraded query explicitly omits unsupported scope; intended scope ${dropped}, actual scope ${term.text}.`, degraded: true } } : {}) };
+  return { probe, ...(dropped ? { failure: { questionId: question.id, qualifier: dropped, probeId: probe.id, reason: `Degraded query explicitly omits unsupported scope; intended scope ${dropped}, actual scope: none (unqualified query "${query}").`, degraded: true } } : {}) };
 }
 
 function isProposedQuestion(question: ResearchBrief["questions"][number]): boolean {

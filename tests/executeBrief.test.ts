@@ -389,4 +389,63 @@ describe("executeBrief", () => {
     expect(run.budgetLedger?.exhaustion?.questions.length).toBeGreaterThan(0);
     expect(run.outcome.status).not.toBe("complete");
   });
+  describe("degraded compile diagnostics", () => {
+    const guardBrief: ResearchBrief = {
+      ...baseBrief, seeds: [],
+      questions: [{ ...baseBrief.questions[0]!, id: "guard", statement: "Does the guard never get worse?", obligations: [{ facts: [{ kind: "quotation", path: "src/core/guard.rs", signals: ["pub fn never_worse"] }], combine: "all", scope: "same_repository" }] }],
+      vocabulary: [{ id: "t-guard", text: "pub fn never_worse", questionIds: ["guard"], kind: "symbol", origin: "user_supplied", status: "observed" }],
+    };
+
+    it("reports a degraded probe that ran with its intended and actual scope, never as a compile failure", async () => {
+      const provider = new MockEvidenceProvider();
+      const code = vi.spyOn(provider, "searchCode").mockResolvedValue([]);
+      const run = await executeBrief(guardBrief, { provider, validateBrief: fakeValidation, deterministic: true });
+      const probeIds = (run.compiledProbes ?? []).map((item) => item.id);
+      expect(probeIds.length).toBeGreaterThan(0);
+      expect(code).toHaveBeenCalled();
+      expect(run.warnings.some((warning) => warning.includes("could not compile"))).toBe(false);
+      const degraded = run.warnings.filter((warning) => warning.includes("degraded"));
+      expect(degraded).toHaveLength(1);
+      expect(degraded[0]).toContain(`Probe ${probeIds[0]}`);
+      expect(degraded[0]).toContain("ran");
+      expect(degraded[0]).toContain("intended scope path:src/core/guard.rs");
+      expect(degraded[0]).toContain('actual scope: none (unqualified query "pub fn never_worse")');
+      expect(degraded[0]).not.toContain("actual scope pub fn");
+    });
+
+    it("does not claim a degraded probe ran when it was never attempted", async () => {
+      const provider = new MockEvidenceProvider();
+      const code = vi.spyOn(provider, "searchCode").mockResolvedValue([]);
+      const run = await executeBrief(guardBrief, { provider, validateBrief: fakeValidation, deterministic: true, compileProbes: (brief, caps, ledger, options) => {
+        const compiled = compileProbes(brief, caps, ledger, options);
+        // Exhaust the query budget so the compiled probe is scheduled but not attempted.
+        return { ...compiled, ledger: { ...compiled.ledger, consumed: { ...compiled.ledger.consumed, queryUnits: compiled.ledger.limits.queryUnits } } };
+      } });
+      expect(code).not.toHaveBeenCalled();
+      const degraded = run.warnings.filter((warning) => warning.includes("degraded"));
+      expect(degraded).toHaveLength(1);
+      expect(degraded[0]).not.toContain(" ran ");
+      expect(degraded[0]).toContain("not attempted (query budget exhausted)");
+      expect(degraded[0]).toContain("intended scope path:src/core/guard.rs");
+    });
+
+    it("says a resumed degraded probe was reused, not re-run", async () => {
+      const provider = new MockEvidenceProvider();
+      vi.spyOn(provider, "searchCode").mockResolvedValue([]);
+      const first = await executeBrief(guardBrief, { provider, validateBrief: fakeValidation, deterministic: true });
+      const code = vi.spyOn(provider, "searchCode").mockClear();
+      const resumed = await executeBrief(guardBrief, { provider, validateBrief: fakeValidation, deterministic: true, resumeRun: first });
+      const degraded = resumed.warnings.filter((warning) => warning.includes("degraded"));
+      expect(degraded).toHaveLength(1);
+      expect(degraded[0]).toContain("reused from the previous run without a new search");
+      expect(code.mock.calls.flat(2).some((item) => (item as { query?: string }).query === "pub fn never_worse")).toBe(false);
+    });
+
+    it("keeps true compile failures reported as could not compile", async () => {
+      const provider = new MockEvidenceProvider();
+      vi.spyOn(provider, "searchCode").mockResolvedValue([]);
+      const run = await executeBrief({ ...guardBrief, vocabulary: [] }, { provider, validateBrief: fakeValidation, deterministic: true });
+      expect(run.warnings).toContain("Probe guard could not compile: not_attempted: this required question has no associated search vocabulary");
+    });
+  });
 });

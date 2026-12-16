@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { candidateShell } from "../../adapters/EvidenceProvider.js";
 import type { ResearchBrief, BriefFact } from "../../schemas/researchBrief.js";
 import type { ResearchRunV2 } from "../../schemas/researchRun.js";
-import type { BudgetLedger, ProbeOutcome, SearchProbeV2 } from "../../schemas/searchProbeV2.js";
+import type { BudgetLedger, CompileFailure, ProbeOutcome, SearchProbeV2 } from "../../schemas/searchProbeV2.js";
 import type { CandidateRepo, ScoredCandidate } from "../../schemas/index.js";
 import { collectEvidence } from "../collectEvidence.js";
 import { assessBriefClaims } from "../assessment/claimLedger.js";
@@ -104,7 +104,9 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
   const historyProbes = previous?.compiledProbes ?? [];
   const outcomes: ProbeOutcome[] = [...(previous?.probeOutcomes ?? [])];
   const results: NormalizedSearchResult[] = [];
-  const warnings = compiled.failures.map((failure) => `Probe ${failure.questionId} could not compile: ${failure.reason}`);
+  // A degraded compile still yields a usable probe; its diagnostic is written
+  // once the search passes finish, so it states what actually happened to it.
+  const warnings = compiled.failures.map((failure) => failure.degraded ? "" : `Probe ${failure.questionId} could not compile: ${failure.reason}`);
   warnings.push(...seedPathWarnings(brief));
 
   const attemptProbe = async (probe: SearchProbeV2): Promise<void> => {
@@ -198,6 +200,10 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
     }
   }
   if (now().getTime() >= Date.parse(ledger.deadlineAt ?? createdAt)) ledger.cancelled = true;
+  const reusedProbeIds = new Set(compiled.probes.filter((probe) => !compiledFresh.includes(probe)).map((probe) => probe.id));
+  compiled.failures.forEach((failure, index) => {
+    if (failure.degraded) warnings[index] = degradedProbeWarning(failure, outcomes, reusedProbeIds);
+  });
 
   // Completed probe leads are reusable; every resumed source is re-read below
   // before it can support a current claim.
@@ -504,6 +510,23 @@ function expectedPaths(brief: ResearchBrief): string[] {
 
 function toLegacyProbe(probe: SearchProbeV2) {
   return { id: probe.id, kind: probe.purpose === "source_location" ? "path_targeted" as const : "high_precision" as const, query: probe.providerQuery, rationale: probe.rationale, expectedSignals: [] };
+}
+
+/**
+ * A degraded compile produced a usable probe that omits an unsupported
+ * qualifier. Say what happened to that probe this run (ran, was skipped,
+ * was reused, or never scheduled) instead of calling it a compile failure.
+ */
+function degradedProbeWarning(failure: CompileFailure, outcomes: ProbeOutcome[], reused: Set<string>): string {
+  const label = failure.probeId ? `Probe ${failure.probeId} (question ${failure.questionId})` : `Probe for question ${failure.questionId}`;
+  const outcome = failure.probeId ? outcomes.filter((item) => item.probeId === failure.probeId).at(-1) : undefined;
+  const fate = !failure.probeId ? "compiled degraded"
+    // Resumed outcomes carry the previous run's record; this run issued no search.
+    : reused.has(failure.probeId) ? "compiled degraded and was reused from the previous run without a new search"
+    : outcome?.status === "succeeded" || outcome?.status === "failed" ? `ran degraded (${outcome.status})`
+    : outcome?.status === "not_attempted" ? `compiled degraded but was not attempted (${outcome.reason ?? "not attempted"})`
+    : "compiled degraded but was not scheduled";
+  return `${label} ${fate}: ${failure.reason}`;
 }
 
 function runId(briefId: string, now: () => Date, deterministic = false, parentRunId?: string): string {

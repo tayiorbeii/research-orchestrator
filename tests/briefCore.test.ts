@@ -144,7 +144,9 @@ describe("brief adapter and compiler", () => {
     expect(failed.failures[0]).toMatchObject({ qualifier: "language:python", degraded: false });
     expect(failed.probes).toHaveLength(0);
     const degraded = compileProbes(brief, capabilities, ledger(), { allowDegraded: true });
-    expect(degraded.failures[0]).toMatchObject({ qualifier: "language:python", degraded: true });
+    expect(degraded.failures[0]).toMatchObject({ qualifier: "language:python", degraded: true, probeId: degraded.probes[0]!.id });
+    expect(degraded.failures[0]!.reason).toContain('intended scope language:python, actual scope: none (unqualified query "pyright")');
+    expect(failed.failures[0]!.probeId).toBeUndefined();
     expect(degraded.probes[0]).toMatchObject({ intent: brief.questions[0]!.statement, providerQuery: "pyright" });
     expect(degraded.probes[0]!.rationale).toContain("Intended scope");
   });

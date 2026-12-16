@@ -97,5 +97,7 @@ export const CompileFailureSchema = z.object({
   qualifier: z.string().min(1),
   reason: z.string().min(1),
   degraded: z.boolean(),
+  /** The usable probe a degraded compile produced; absent for true failures. */
+  probeId: z.string().min(1).optional(),
 });
 export type CompileFailure = z.infer<typeof CompileFailureSchema>;
