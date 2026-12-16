@@ -148,7 +148,7 @@ describe("brief adapter and compiler", () => {
     expect(degraded.failures[0]!.reason).toContain('intended scope language:python, actual scope: none (unqualified query "pyright")');
     expect(failed.failures[0]!.probeId).toBeUndefined();
     expect(degraded.probes[0]).toMatchObject({ intent: brief.questions[0]!.statement, providerQuery: "pyright" });
-    expect(degraded.probes[0]!.rationale).toContain("Intended scope");
+    expect(degraded.probes[0]!.rationale).toBe('Degraded from intended qualifier language:python; actual query omits that scope. Intended scope: language:python. Actual scope: none (unqualified query "pyright").');
   });
 
   it("retains every required question and returns needs_input when there are more than six", () => {

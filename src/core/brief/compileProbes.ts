@@ -73,7 +73,8 @@ export function compileProbes(
     const outcome = compileOne(candidate, brief, capabilities, options.allowDegraded === true, probes.length);
     if (outcome.failure) failures.push(outcome.failure);
     if (outcome.probe) {
-      outcome.probe.rationale = `Search for all of question ${candidate.question.id}'s quotation signals together (${candidate.queryText}).`;
+      const together = `Search for all of question ${candidate.question.id}'s quotation signals together (${candidate.queryText}).`;
+      outcome.probe.rationale = outcome.failure?.degraded ? `${together} ${outcome.probe.rationale}` : together;
       probes.push(outcome.probe);
       available -= 1;
       updatedLedger.reserved = { queryUnits: (updatedLedger.reserved?.queryUnits ?? 0) + 1 };
@@ -266,12 +267,17 @@ function compileOne(candidate: Candidate, brief: ResearchBrief, capabilities: Pr
     expectedPaths: [...new Set(factPaths)],
     capabilityVersion: capabilities.capabilityVersion,
     rationale: dropped
-      ? `Degraded from intended qualifier ${dropped}; actual query omits that scope. Intended scope: ${candidate.qualifier}. Actual scope: ${term.text}.`
+      ? degradedScopeNote(dropped, query)
       : `Search for question-scoped anchor ${queryText}${term.relation === "alternative-to" ? " as an alternative mechanism" : ""} for question ${question.id}.`,
     alternativesLeftOpen: dropped ? [`The intended qualifier ${dropped} remains unresolved.`] : [],
     predecessorProbeIds: [],
   };
   return { probe, ...(dropped ? { failure: { questionId: question.id, qualifier: dropped, probeId: probe.id, reason: `Degraded query explicitly omits unsupported scope; intended scope ${dropped}, actual scope: none (unqualified query "${query}").`, degraded: true } } : {}) };
+}
+
+/** Audit wording for a probe whose unsupported qualifier was dropped; matches the run warning. */
+function degradedScopeNote(dropped: string, query: string): string {
+  return `Degraded from intended qualifier ${dropped}; actual query omits that scope. Intended scope: ${dropped}. Actual scope: none (unqualified query "${query}").`;
 }
 
 function isProposedQuestion(question: ResearchBrief["questions"][number]): boolean {

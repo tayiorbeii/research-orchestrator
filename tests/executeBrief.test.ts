@@ -413,6 +413,31 @@ describe("executeBrief", () => {
       expect(degraded[0]).not.toContain("actual scope pub fn");
     });
 
+    it("records the same intended and actual scope in the probe rationale as in the warning", async () => {
+      const provider = new MockEvidenceProvider();
+      vi.spyOn(provider, "searchCode").mockResolvedValue([]);
+      const run = await executeBrief(guardBrief, { provider, validateBrief: fakeValidation, deterministic: true });
+      const compiledProbe = run.compiledProbes![0]!;
+      expect(compiledProbe.providerQuery).toBe("pub fn never_worse");
+      expect(compiledProbe.rationale).toBe('Degraded from intended qualifier path:src/core/guard.rs; actual query omits that scope. Intended scope: path:src/core/guard.rs. Actual scope: none (unqualified query "pub fn never_worse").');
+      const warning = run.warnings.find((item) => item.includes("degraded"))!;
+      for (const text of ["path:src/core/guard.rs", 'none (unqualified query "pub fn never_worse")']) {
+        expect(compiledProbe.rationale).toContain(text);
+        expect(warning).toContain(text);
+      }
+    });
+
+    it("keeps the degradation note on a combined-signal probe's rationale", () => {
+      const brief: ResearchBrief = { ...guardBrief, questions: [{ ...guardBrief.questions[0]!, obligations: [{ facts: [{ kind: "quotation", path: "src/core/guard.rs", signals: ["never_worse", "guard_score"] }], combine: "all", scope: "same_repository" }] }],
+        vocabulary: [{ id: "t-a", text: "never_worse", questionIds: ["guard"], kind: "symbol", origin: "user_supplied", status: "proposed" }, { id: "t-b", text: "guard_score", questionIds: ["guard"], kind: "symbol", origin: "user_supplied", status: "proposed" }] };
+      const ledger: BudgetLedger = { limits: budgets, consumed: { queryUnits: 0, rpcCount: 0, reconnaissanceReads: 0, fileReads: 0, fileReadsByRepo: {}, refinementRounds: 0, refinementProbes: 0 }, cancelled: false };
+      const compiled = compileProbes(brief, new MockEvidenceProvider().searchCapabilities(), ledger, { allowDegraded: true });
+      const combined = compiled.probes.find((item) => item.rationale.includes("quotation signals together"));
+      expect(combined).toBeDefined();
+      expect(combined!.rationale).toContain("Intended scope: path:src/core/guard.rs.");
+      expect(combined!.rationale).toContain(`Actual scope: none (unqualified query "${combined!.providerQuery}").`);
+    });
+
     it("does not claim a degraded probe ran when it was never attempted", async () => {
       const provider = new MockEvidenceProvider();
       const code = vi.spyOn(provider, "searchCode").mockResolvedValue([]);
