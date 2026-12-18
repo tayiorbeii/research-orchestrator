@@ -7,6 +7,7 @@ import { collectEvidence } from "../src/core/collectEvidence.js";
 import { writeArtifacts } from "../src/core/writeArtifacts.js";
 import { writePlanArtifact } from "../src/core/contracts/writePlanArtifact.js";
 import { findImplementations } from "../src/core/contracts/findImplementations.js";
+import { trackRepoVisibility } from "../src/core/ports/ResearchRuntime.js";
 import { redactSecrets } from "../src/core/redact.js";
 import { MockEvidenceProvider } from "../src/adapters/MockEvidenceProvider.js";
 import type { ResearchRunV2 } from "../src/schemas/index.js";
@@ -508,5 +509,125 @@ describe("writePlanArtifact unconfirmed visibility guard", () => {
     expect(returnedRefWarnings.length).toBeGreaterThanOrEqual(1);
     expect(returnedRefWarnings.join("\n")).toContain("references scripts/helper-a.sh; scheduled within the file-read budget.");
     expect(returnedRefWarnings.join("\n")).not.toContain("node ./scripts/helper-a.sh");
+  });
+
+  it("downgrades stale cached public visibility when getRepoMetadata fails and sanitizes runId evidence and spaced obs ids", async () => {
+    const sha = "d".repeat(40);
+    const searchPublicProvider = {
+      name: "github" as const,
+      searchCapabilities: () => ({
+        capabilityVersion: "v1",
+        revisionPinning: true,
+        supportedQualifiers: { codeSearch: [], repoSearch: [] },
+        codeSearch: true,
+        repoSearch: true,
+        issues: false,
+        batch: { codeSearch: false, repoSearch: false },
+      }),
+      searchCode: async () => [
+        { repo: "acme/flipped", path: "package.json", probeId: "p1", visibility: "public" as const },
+      ],
+      searchRepos: async () => [],
+      getRepoMetadata: async () => { throw new Error("not found after privatization"); },
+      resolveRevision: async () => ({ sha, status: "immutable" as const }),
+      getFile: async ({ repo, path }: { repo: string; path: string }) => ({
+        provider: "github" as const,
+        repo,
+        path,
+        readStatus: "complete" as const,
+        resolvedRevision: sha,
+        content: path === "package.json"
+          ? '{"scripts":{"a":"echo 1 && node ./scripts/flipped-helper.sh"}}'
+          : "console.log('ok');",
+      }),
+    };
+    const tracked = trackRepoVisibility(searchPublicProvider as never);
+    await tracked.provider.searchCode([]);
+    expect(tracked.visibility.get("acme/flipped")).toBe("public");
+    await expect(tracked.provider.getRepoMetadata({ repo: "acme/flipped" })).rejects.toThrow(/privatization/);
+    expect(tracked.visibility.get("acme/flipped")).toBe("unknown");
+    // Non-authoritative cached search hit must not upgrade "unknown" back to "public".
+    await tracked.provider.searchCode([]);
+    expect(tracked.visibility.get("acme/flipped")).toBe("unknown");
+
+    const flippedBrief: ResearchBrief = {
+      id: "flipped-visibility-test",
+      revision: 1,
+      goal: "Check flipped repo visibility.",
+      questions: [{
+        id: "q1",
+        statement: "Does package.json declare example-pkg?",
+        intentHints: ["library_usage"],
+        required: true,
+        answerScope: "one declaration",
+        obligations: [{ facts: [{ kind: "dependency", packageName: "example-pkg", file: "package.json" }], combine: "all", scope: "same_repository" }],
+      }],
+      mechanisms: [],
+      vocabulary: [{ id: "v1", text: "example-pkg", questionIds: ["q1"], kind: "package", origin: "user_supplied", status: "observed", sourceRefs: ["operator-request"] }],
+      seeds: [],
+      allowedSourceKinds: ["repository_file"],
+      budgets: { maxQuestions: 2, queryUnits: 2, reconnaissanceReads: 0, fileReads: 4, fileReadsPerRepo: 4, refinementRounds: 0, refinementProbes: 0, deadlineMs: 60_000 },
+      readiness: { status: "ready" },
+      lookupOutcomes: [],
+    };
+    const flippedFound = await findImplementations(
+      { brief: flippedBrief, mode: "github" },
+      { provider: searchPublicProvider as never, runs: { loadRun: async () => { throw new Error("unused"); }, saveRun: async () => "" }, noCache: true },
+    );
+    expect(flippedFound.warnings.join("\n")).toContain("references scripts/flipped-helper.sh; scheduled within the file-read budget.");
+    expect(flippedFound.warnings.join("\n")).not.toContain("node ./scripts/flipped-helper.sh");
+
+    const root = await mkdtemp(join(tmpdir(), "ro-runid-evidence-"));
+    try {
+      const mockRun = await runPipeline({ goal: GOAL, provider: new MockEvidenceProvider(), deterministic: true });
+      const baseAnchor = runAnchors(mockRun)[0]!;
+      const callerAnchor = {
+        ...baseAnchor,
+        id: "caller-ext-1",
+        provider: "github" as const,
+        repo: "unlisted/caller-repo",
+        ref: sha,
+        path: "package.json",
+        matchText: "RESTRICTED_RUNID_MATCH_456",
+      };
+      const spacedWarnRun = {
+        ...mockRun,
+        candidates: [
+          { ...mockRun.candidates[0]!, repo: "acme/private-warn-repo", owner: "acme", name: "private-warn-repo", raw: { private: true } },
+        ],
+        warnings: [
+          "source reference: acme/private-warn-repo:package.json (external obs 1) references scripts/h1.sh (node ./scripts/h1.sh); scheduled within the file-read budget.",
+          "source reference: acme/private-warn-repo:package.json (external obs (1)) references scripts/h2.sh (node ./scripts/h2.sh (arg)); not read because the repository file-read budget was exhausted.",
+          "source reference: acme/private-warn-repo: non-standard warning with RESTRICTED_RAW_WARN",
+          "source reference: acme/private-warn-repo:package.json (external obs 2) references scripts/h3.sh; scheduled within the file-read budget.",
+        ],
+      };
+      const runStore = { loadRun: async () => spacedWarnRun };
+
+      const redactedDir = join(root, "redacted");
+      await writePlanArtifact(
+        { runId: spacedWarnRun.id, evidence: [callerAnchor], outDir: redactedDir },
+        runStore,
+      );
+      const redactedJson = await readFile(join(redactedDir, "evidence.json"), "utf8");
+      expect(redactedJson).not.toContain("RESTRICTED_RUNID_MATCH_456");
+      expect(redactedJson).not.toContain("node ./scripts/h1.sh");
+      expect(redactedJson).not.toContain("node ./scripts/h2.sh");
+      expect(redactedJson).not.toContain("RESTRICTED_RAW_WARN");
+      expect(redactedJson).toContain("source reference: acme/private-warn-repo:package.json (external obs 1) references scripts/h1.sh; scheduled within the file-read budget.");
+      expect(redactedJson).toContain("source reference: acme/private-warn-repo:package.json (external obs (1)) references scripts/h2.sh; not read because the repository file-read budget was exhausted.");
+      expect(redactedJson).toContain("source reference: acme/private-warn-repo: details omitted for private or unconfirmed-visibility repository.");
+      expect(redactedJson).toContain("source reference: acme/private-warn-repo:package.json (external obs 2) references scripts/h3.sh; scheduled within the file-read budget.");
+
+      const optedInDir = join(root, "opted-in");
+      await writePlanArtifact(
+        { runId: spacedWarnRun.id, evidence: [callerAnchor], outDir: optedInDir, persistPrivateEvidence: true },
+        runStore,
+      );
+      const optedInJson = await readFile(join(optedInDir, "evidence.json"), "utf8");
+      expect(optedInJson).toContain("RESTRICTED_RUNID_MATCH_456");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

@@ -45,8 +45,15 @@ export async function writePlanArtifact(input: unknown, runs: Pick<RunStore, "lo
     );
   }
 
+  const importedEvidence = parsed.evidence?.map((anchor) => {
+    const downgraded = downgradeImportedAnchor(anchor);
+    if (parsed.persistPrivateEvidence === true) return downgraded;
+    const { matchText: _omitted, ...rest } = downgraded;
+    return rest;
+  });
+
   const artifacts = await writeArtifacts(run, parsed.outDir, {
-    evidence: parsed.evidence?.map(downgradeImportedAnchor),
+    evidence: importedEvidence,
     formats: parsed.formats,
     ...(parsed.researchRun ? { repoVisibility: new Map() } : {}),
     ...(parsed.persistPrivateEvidence !== undefined ? { persistPrivateEvidence: parsed.persistPrivateEvidence } : {}),

@@ -52,7 +52,7 @@ export function trackRepoVisibility(provider: EvidenceProvider): {
   visibility: ReadonlyMap<string, RepoVisibilityState>;
 } {
   const visibility = new Map<string, RepoVisibilityState>();
-  const record = (repo: string | undefined, state: RepoVisibilityState | undefined): void => {
+  const record = (repo: string | undefined, state: RepoVisibilityState | undefined, authoritative = false): void => {
     if (!repo || !state) return;
     const key = repo.toLowerCase();
     const prev = visibility.get(key);
@@ -60,10 +60,14 @@ export function trackRepoVisibility(provider: EvidenceProvider): {
       visibility.set(key, state);
       return;
     }
-    if (state === "public" && prev !== "private" && prev !== "internal") {
+    if (state === "unknown") {
+      if (authoritative ? prev !== "private" && prev !== "internal" : !prev) {
+        visibility.set(key, "unknown");
+      }
+      return;
+    }
+    if (state === "public" && prev !== "private" && prev !== "internal" && (!prev || authoritative)) {
       visibility.set(key, "public");
-    } else if (state === "unknown" && !prev) {
-      visibility.set(key, "unknown");
     }
   };
   const wrapped = new Proxy(provider, {
@@ -84,9 +88,14 @@ export function trackRepoVisibility(provider: EvidenceProvider): {
       }
       if (prop === "getRepoMetadata") {
         return async (...args: Parameters<EvidenceProvider["getRepoMetadata"]>) => {
-          const meta = await target.getRepoMetadata(...args);
-          record(meta.repo ?? args[0]?.repo, inferRepoVisibility(meta));
-          return meta;
+          try {
+            const meta = await target.getRepoMetadata(...args);
+            record(meta.repo ?? args[0]?.repo, inferRepoVisibility(meta), true);
+            return meta;
+          } catch (error) {
+            record(args[0]?.repo, "unknown", true);
+            throw error;
+          }
         };
       }
       const value = Reflect.get(target, prop, receiver);
