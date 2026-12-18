@@ -169,7 +169,7 @@ export async function findImplementations(parsed: FindImplementationsInput, deps
 }
 
 const SOURCE_REF_PREFIX_RE = /^\s*source reference\s*:\s*([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)\s*:/i;
-const QUOTED_SOURCE_REF_RE = /\breferences \S+ \(.+\); (?:scheduled within the file-read budget|not read because the repository file-read budget was exhausted)\.\s*$/;
+const QUOTED_SOURCE_REF_RE = /\breferences \S+ \([\s\S]+\); (?:scheduled within the file-read budget|not read because the repository file-read budget was exhausted)\.\s*$/;
 
 function isValidRepoSlug(repo: string): boolean {
   const [owner, name, extra] = repo.split("/");
