@@ -296,8 +296,8 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
   }
 
   async searchIssues(input: IssueSearchQuery): Promise<IssueProposal[]> {
-    if (input.repo) repositoryPath(input.repo);
-    const query = [input.query, input.repo ? `repo:${input.repo}` : undefined].filter(Boolean).join(" ");
+    if (input.repo !== undefined) repositoryPath(input.repo);
+    const query = [input.query, input.repo !== undefined ? `repo:${input.repo}` : undefined].filter(Boolean).join(" ");
     const data = await this.request<{ items?: Array<GitHubIssue & { pull_request?: unknown }> }>(
       `/search/issues?q=${encodeURIComponent(query)}+is%3Aissue&per_page=${input.maxResults}`,
       { resource: "search" },
@@ -501,15 +501,15 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
         };
       }
       // GitHub Contents API dereferences symlinks to target bytes while keeping the
-      // symlink's path and type:"file"; verify the git blob hash matches data.sha
-      // before binding an immutable resolvedRevision.
-      if (typeof data.sha === "string" && isFullCommitSha(data.sha)
-          && gitBlobSha(bytes) !== data.sha.toLowerCase()) {
+      // symlink's path and type:"file"; require a valid committed git blob SHA
+      // before binding an immutable resolvedRevision or returning content.
+      if (typeof data.sha !== "string" || !isFullCommitSha(data.sha)
+          || gitBlobSha(bytes) !== data.sha.toLowerCase()) {
         return {
           ...base,
           readStatus: "unavailable",
           unavailableReason:
-            "GitHub returned dereferenced content whose blob SHA does not match the committed path (for example, a symlink).",
+            "GitHub returned file content without a matching committed git blob SHA (for example, a dereferenced symlink).",
         };
       }
       return {

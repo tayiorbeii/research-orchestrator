@@ -332,6 +332,31 @@ describe("cached evidence provider", () => {
     expect(handle.db.prepare("SELECT * FROM public_blobs").all()).toHaveLength(0);
   });
 
+  it("ignores legacy unversioned getFile cache keys so updated verification rules re-run cleanly", async () => {
+    const provider = mockProvider();
+    vi.spyOn(provider, "getRepoMetadata").mockResolvedValue({ repo, owner: "example", name: "source", visibility: "public" });
+    const file = vi.spyOn(provider, "getFile").mockResolvedValue({
+      provider: "github", repo, path: "README.md", ref: sha, resolvedRevision: sha, readStatus: "complete", content: "fresh verified body",
+    });
+
+    const cached = new CachedEvidenceProvider(provider, cache, quota);
+    await cached.getRepoMetadata({ repo });
+    // Seed a legacy "getFile" key matching pre-v2 cache format.
+    const legacyKey = hashSearchCacheKey([provider.name, quota.authScopeHash, "getFile", { repo, ref: sha, path: "README.md" }]);
+    await Effect.runPromise(cache.putFileExcerpt(legacyKey, {
+      repo,
+      repoIsPrivate: false,
+      value: {
+        file: { provider: "github", repo, path: "README.md", ref: sha, resolvedRevision: sha, readStatus: "complete" },
+        visibility: "public",
+      },
+    }, "stale unverified symlink body"));
+
+    const read = await cached.getFile({ repo, ref: sha, path: "README.md" });
+    expect(file).toHaveBeenCalledTimes(1);
+    expect(read.content).toBe("fresh verified body");
+  });
+
   it("expires metadata and branch lookups while keeping pinned revisions and complete trees", async () => {
     const provider = mockProvider();
     const metadata = vi.spyOn(provider, "getRepoMetadata");

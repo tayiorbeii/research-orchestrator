@@ -13,6 +13,7 @@ import { downgradeAnchorsForRedactedObservations, redactArtifactContent, redactR
 import { EVIDENCE_POLICY_VERSION, isExactQuotationSupport } from "./evidencePolicy.js";
 import { deriveCoverage } from "./assessment/coverage.js";
 import { deriveBriefCoverage } from "./assessment/briefCoverage.js";
+import type { RepoVisibilityState } from "./ports/ResearchRuntime.js";
 import { deriveBriefReport, isBriefRun, renderBriefChecklistMd, renderBriefPlanMd, renderBriefResearchMd } from "./report/briefReport.js";
 
 export interface WriteArtifactsOptions {
@@ -21,6 +22,8 @@ export interface WriteArtifactsOptions {
   /** @deprecated Phase 1 ignores imported patterns and recomputes a conservative view. */
   pattern?: ExtractedPattern;
   formats?: Array<"research_md" | "plan_md" | "evidence_json" | "checklist_md">;
+  repoVisibility?: ReadonlyMap<string, RepoVisibilityState>;
+  persistPrivateEvidence?: boolean;
 }
 
 const ALL_FORMATS = ["research_md", "plan_md", "evidence_json", "checklist_md"] as const;
@@ -36,6 +39,8 @@ export async function writeArtifacts(
   options: WriteArtifactsOptions = {},
 ): Promise<ArtifactRef[]> {
   run = redactResearchRun(run);
+  const visibilityFiltered = omitPrivateRepoContent(run, options.evidence, options);
+  run = visibilityFiltered.run;
   // Brief runs re-derive coverage from the brief's own questions, exactly as the engine
   // did; the FeatureSpec projection has different question ids and would disagree.
   const derived = run.schemaVersion !== 2 ? undefined : run.brief ? deriveBriefCoverage({
@@ -52,7 +57,10 @@ export async function writeArtifacts(
   const receiptRun: ResearchRun = derived && run.schemaVersion === 2
     ? { ...run, coverage: derived.coverage, outcome: outcome! } : run;
   const formats = options.formats ?? [...ALL_FORMATS];
-  const evidence = downgradeAnchorsForRedactedObservations(options.evidence ?? collectRunAnchors(run), run.observations ?? []);
+  const evidence = downgradeAnchorsForRedactedObservations(
+    visibilityFiltered.evidence ?? collectRunAnchors(run),
+    run.observations ?? [],
+  );
   const pattern = extractPattern(receiptRun.featureSpec, receiptRun.scoredCandidates, evidence);
 
   try {
@@ -114,6 +122,121 @@ function hasMockOrigin(run: ResearchRun, evidence: EvidenceAnchor[]): boolean {
     run.candidates.some((candidate) => candidate.candidateSignals.some((signal) => signal.source === "mock")) ||
     run.explanations.some((explanation) => explanation.source === "mock")
   );
+}
+
+const PRIVATE_EXCERPT_NOTE =
+  "Private or unconfirmed-visibility repository source excerpt omitted from written artifacts by default.";
+const PRIVATE_WARNING =
+  "Private or unconfirmed-visibility repository source excerpts were omitted from written artifacts.";
+
+function omitPrivateRepoContent(
+  run: ResearchRun,
+  evidence: EvidenceAnchor[] | undefined,
+  options: Pick<WriteArtifactsOptions, "repoVisibility" | "persistPrivateEvidence">,
+): { run: ResearchRun; evidence: EvidenceAnchor[] | undefined } {
+  if (options.persistPrivateEvidence === true || run.evidenceOrigin === "synthetic_mock") {
+    return { run, evidence };
+  }
+  const flaggedPrivate = new Set<string>();
+  const recordIfFlagged = (repo: string | undefined, item: unknown) => {
+    if (!repo || !item || typeof item !== "object") return;
+    const flags = item as { private?: unknown; visibility?: unknown };
+    if (flags.private === true || flags.visibility === "private" || flags.visibility === "internal") {
+      flaggedPrivate.add(repo.toLowerCase());
+    }
+  };
+  for (const candidate of run.candidates) recordIfFlagged(candidate.repo, candidate);
+  for (const observation of run.observations ?? []) recordIfFlagged(observation.repo, observation);
+
+  const isNonPublic = (repo: string | undefined): boolean => {
+    if (!repo) return false;
+    const key = repo.toLowerCase();
+    if (flaggedPrivate.has(key)) return true;
+    if (options.repoVisibility !== undefined) return options.repoVisibility.get(key) !== "public";
+    return false;
+  };
+
+  let omittedAny = false;
+  const scrubAnchor = (anchor: EvidenceAnchor, fallbackRepo?: string): EvidenceAnchor => {
+    if (!isNonPublic(anchor.repo ?? fallbackRepo)) return anchor;
+    if (anchor.matchText !== undefined) omittedAny = true;
+    const { matchText: _omitted, ...rest } = anchor;
+    return rest;
+  };
+  const scrubAnchors = (anchors: EvidenceAnchor[] | undefined, fallbackRepo?: string) =>
+    anchors?.map((anchor) => scrubAnchor(anchor, fallbackRepo));
+  const scrubExplanation = (explanation: ResearchRun["explanations"][number]) => ({
+    ...explanation,
+    answers: explanation.answers.map((answer) => ({
+      ...answer,
+      evidence: scrubAnchors(answer.evidence, explanation.repo) ?? [],
+    })),
+    implementationMap: {
+      ...explanation.implementationMap,
+      files: explanation.implementationMap.files.map((file) => ({
+        ...file,
+        evidence: scrubAnchors(file.evidence, explanation.repo) ?? [],
+      })),
+    },
+  });
+
+  const observations = run.observations?.map((observation) => {
+    if (!isNonPublic(observation.repo)) return observation;
+    if (observation.excerpt !== undefined) omittedAny = true;
+    const { excerpt: _omittedExcerpt, ...rest } = observation;
+    return {
+      ...rest,
+      ...(observation.anchor ? { anchor: scrubAnchor(observation.anchor, observation.repo) } : {}),
+      redacted: true,
+      redactionNotes: [...new Set([...(observation.redactionNotes ?? []), PRIVATE_EXCERPT_NOTE])],
+    };
+  });
+  const candidates = run.candidates.map((candidate) => {
+    const nonPublic = isNonPublic(candidate.repo);
+    if (nonPublic && candidate.raw !== undefined) omittedAny = true;
+    const { raw: _omittedRaw, ...rest } = candidate;
+    return {
+      ...(nonPublic ? rest : candidate),
+      candidateSignals: candidate.candidateSignals.map((signal) => ({
+        ...signal,
+        ...(signal.evidence ? { evidence: scrubAnchors(signal.evidence, candidate.repo) } : {}),
+      })),
+    };
+  });
+  const scoredCandidates = run.scoredCandidates.map((scored) => ({
+    ...scored,
+    positiveSignals: scored.positiveSignals.map((signal) => ({
+      ...signal,
+      ...(signal.evidence ? { evidence: scrubAnchors(signal.evidence, scored.repo) } : {}),
+    })),
+    negativeSignals: scored.negativeSignals.map((signal) => ({
+      ...signal,
+      ...(signal.evidence ? { evidence: scrubAnchors(signal.evidence, scored.repo) } : {}),
+    })),
+  }));
+  const explanations = run.explanations.map(scrubExplanation);
+  const explanationResults = run.explanationResults?.map((entry) =>
+    entry.status === "succeeded"
+      ? { ...entry, explanation: scrubExplanation(entry.explanation) }
+      : entry,
+  );
+  const filteredEvidence = evidence?.map((anchor) => scrubAnchor(anchor));
+  const warnings = omittedAny
+    ? [...new Set([...run.warnings, PRIVATE_WARNING])]
+    : run.warnings;
+
+  return {
+    run: {
+      ...run,
+      ...(observations !== undefined ? { observations } : {}),
+      candidates,
+      scoredCandidates,
+      explanations,
+      ...(explanationResults !== undefined ? { explanationResults } : {}),
+      warnings,
+    },
+    evidence: filteredEvidence,
+  };
 }
 
 function collectRunAnchors(run: ResearchRun): EvidenceAnchor[] {

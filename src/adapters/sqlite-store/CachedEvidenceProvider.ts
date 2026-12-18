@@ -105,7 +105,7 @@ export class CachedEvidenceProvider implements EvidenceProvider {
   }
 
   async getFile(input: FileReadRequest): Promise<FileEvidence> {
-    const key = this.key("getFile", input);
+    const key = this.key("getFile:v2", input);
     const immutable = isImmutableSha(input.ref);
     if (immutable && this.cache.persistPublicShaBlobs && this.cache.privacyPolicy !== "disabled"
         && this.classifyVisibility(input.repo, input, { recordPublic: false }) !== "private") {

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { repoVisibility } from "../githubVisibility.js";
 import { Layer } from "effect";
 import { ResearchError } from "../../core/errors.js";
@@ -75,6 +76,7 @@ interface GitHubContent {
   content?: string;
   sha?: string;
   size?: number;
+  target?: string | null;
   submodule_git_url?: string | null;
 }
 
@@ -234,8 +236,8 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
 
   async getFile(input: FileReadRequest): Promise<FileEvidence> {
     const base: FileEvidence = { provider: this.name, repo: input.repo, path: input.path, ref: input.ref };
-    const unavailable = (unavailableReason: string, byteLength?: number): FileEvidence => ({
-      ...base, readStatus: "unavailable", unavailableReason, byteLength,
+    const unavailable = (unavailableReason: string, byteLength?: number, extra?: Partial<FileEvidence>): FileEvidence => ({
+      ...base, ...extra, readStatus: "unavailable", unavailableReason, byteLength,
     });
     const pathParts = input.path.split("/");
     if (pathParts.some((part) => !part || part === "." || part === "..")) {
@@ -246,16 +248,17 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
     const root = repositoryPath(input.repo);
     const path = pathParts.map(encodeURIComponent).join("/");
     const endpoint = `${root}/contents/${path}?ref=${revision.sha}`;
-    base.resolvedRevision = revision.sha;
-    base.url = `https://${this.api.hostname}/${input.repo}/blob/${revision.sha}/${path}`;
+    const url = `https://${this.api.hostname}/${input.repo}/blob/${revision.sha}/${path}`;
 
     const frame = await this.api.request(endpoint, ["-H", "Accept: application/vnd.github.object+json"]);
-    if (reportsOversizedFile(frame)) return unavailable("The file exceeds GitHub's 100 MiB file read limit.");
+    if (reportsOversizedFile(frame)) {
+      return unavailable("The file exceeds GitHub's 100 MiB file read limit.", undefined, { resolvedRevision: revision.sha, url });
+    }
     const data = jsonResponse<GitHubContent>(frame);
     if (data.size !== undefined && data.size > MAX_FILE_BYTES) {
-      return unavailable("The file exceeds GitHub's 100 MiB file read limit.", data.size);
+      return unavailable("The file exceeds GitHub's 100 MiB file read limit.", data.size, { resolvedRevision: revision.sha, url });
     }
-    if (Array.isArray(data) || data.submodule_git_url || data.type !== undefined && data.type !== "file"
+    if (Array.isArray(data) || data.submodule_git_url || data.target || data.type !== undefined && data.type !== "file"
         || !(data.content !== undefined || data.sha)) {
       return unavailable("GitHub did not return readable file metadata.");
     }
@@ -264,8 +267,18 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
       bytes = await this.readRawFile(endpoint, root, data);
     }
     if (!bytes) return unavailable("GitHub did not return the full file content.", data.size);
-    if (bytes.length > MAX_FILE_BYTES) return unavailable("The file exceeds GitHub's 100 MiB file read limit.", bytes.length);
-    return { ...base, ...sliceFile(bytes, input) };
+    if (bytes.length > MAX_FILE_BYTES) {
+      return unavailable("The file exceeds GitHub's 100 MiB file read limit.", bytes.length, { resolvedRevision: revision.sha, url });
+    }
+    // GitHub Contents API dereferences symlinks to target bytes while keeping the
+    // symlink's path and type:"file"; require a matching committed git blob SHA
+    // before binding resolvedRevision or returning file content.
+    if (typeof data.sha !== "string" || !COMMIT_SHA.test(data.sha) || gitBlobSha(bytes) !== data.sha.toLowerCase()) {
+      return unavailable(
+        "GitHub returned file content without a matching committed git blob SHA (for example, a dereferenced symlink).",
+      );
+    }
+    return { ...base, resolvedRevision: revision.sha, url, ...sliceFile(bytes, input) };
   }
 
   private async readRawFile(endpoint: string, root: string, metadata: GitHubContent): Promise<Buffer | undefined> {
@@ -291,9 +304,9 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
 
   async searchIssues(input: IssueSearchQuery): Promise<IssueProposal[]> {
     const count = limitResults(input.maxResults, 30, 100);
+    if (input.repo !== undefined) repositoryPath(input.repo);
     if (count === 0) return [];
-    if (input.repo) repositoryPath(input.repo);
-    const query = [input.query.trim(), input.repo ? `repo:${input.repo}` : "", "is:issue"].filter(Boolean).join(" ");
+    const query = [input.query.trim(), input.repo !== undefined ? `repo:${input.repo}` : "", "is:issue"].filter(Boolean).join(" ");
     return this.api.search<GitHubIssue, IssueProposal>("search/issues", query, count, {
       isPublic: (item) => item.repository?.private === false,
       normalize: ({ items }) => (items ?? []).filter((issue) => !issue.pull_request).slice(0, count).map((issue) => normalizeIssue(issue, input.repo)),
@@ -339,6 +352,10 @@ function issueNumber(number: number): number {
 function quoteQualifier(value: string): string {
   const trimmed = value.trim();
   return /[\s"\\]/.test(trimmed) ? JSON.stringify(trimmed) : trimmed;
+}
+
+function gitBlobSha(bytes: Buffer): string {
+  return createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
 }
 
 function base64Content(data: GitHubContent): Buffer | undefined {

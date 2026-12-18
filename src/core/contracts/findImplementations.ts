@@ -105,7 +105,7 @@ export async function findImplementations(parsed: FindImplementationsInput, deps
     parentRunId: resumeRun?.id,
   });
   const evidence = runAnchors(run);
-  if (parsed.outDir) run.artifacts = await writeArtifacts(run, parsed.outDir, { evidence });
+  if (parsed.outDir) run.artifacts = await writeArtifacts(run, parsed.outDir, { evidence, repoVisibility: visibility });
   if (!parsed.noCache && !deps.noCache) {
     const savedPath = await runs.saveRun(run, { repoVisibility: visibility });
     if (!savedPath) {

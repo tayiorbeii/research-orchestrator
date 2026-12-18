@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { GitHubEvidenceProvider } from "../src/adapters/GitHubEvidenceProvider.js";
 import { GhGitHubEvidenceProvider, type GhCommandRunner } from "../src/adapters/github-gh/index.js";
@@ -86,7 +87,9 @@ describe("native SHA revision pinning", () => {
         return new Response(SHA, { status: 200, headers: { "content-type": "application/vnd.github.sha" } });
       }
       if (url.includes(`/repos/acme/lib/contents/src/alpha.ts?ref=${SHA}`)) {
-        return Response.json({ path: "src/alpha.ts", encoding: "base64", size: Buffer.byteLength(content), content: Buffer.from(content).toString("base64") });
+        const bytes = Buffer.from(content);
+        const sha = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+        return Response.json({ path: "src/alpha.ts", sha, encoding: "base64", size: bytes.length, content: bytes.toString("base64") });
       }
       return new Response("unexpected", { status: 404 });
     };
@@ -133,7 +136,9 @@ describe("native SHA revision pinning", () => {
           return { exitCode: 0, stdout: Buffer.from(`HTTP/2 200\r\nContent-Type: text/plain\r\n\r\n${SHA}`), stderrDiagnostic: false };
         }
         if (endpoint === `repos/acme/lib/contents/src/alpha.ts?ref=${SHA}`) {
-          return { exitCode: 0, stdout: jsonFrame({ type: "file", path: "src/alpha.ts", encoding: "base64", size: Buffer.byteLength(content), content: Buffer.from(content).toString("base64") }), stderrDiagnostic: false };
+          const bytes = Buffer.from(content);
+          const blobSha = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+          return { exitCode: 0, stdout: jsonFrame({ type: "file", path: "src/alpha.ts", sha: blobSha, encoding: "base64", size: bytes.length, content: bytes.toString("base64") }), stderrDiagnostic: false };
         }
         return { exitCode: 1, stdout: Buffer.from("HTTP/2 404\r\nContent-Type: application/json\r\n\r\n{}"), stderrDiagnostic: false };
       },
