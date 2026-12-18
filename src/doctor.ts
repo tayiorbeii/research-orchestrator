@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -24,20 +25,59 @@ async function checkOctocode(): Promise<string> {
   }
 }
 
+function checkGhCli(): { status: string; authenticated: boolean } {
+  const version = spawnSync("gh", ["--version"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+    timeout: 5_000,
+  });
+  if (version.status !== 0) return { status: "not found", authenticated: false };
+
+  const cliVersion = /^gh version (\d+\.\d+\.\d+(?:-[\w.-]+)?)(?:\s|$)/.exec(version.stdout)?.[1] ?? "version unknown";
+  const env = { ...process.env };
+  delete env.GITHUB_TOKEN;
+  delete env.GH_TOKEN;
+  const authenticated = spawnSync("gh", ["auth", "status"], {
+    env,
+    stdio: "ignore",
+    timeout: 5_000,
+  }).status === 0;
+  return {
+    status: authenticated ? `ready (${cliVersion})` : "installed (unauthenticated)",
+    authenticated,
+  };
+}
+
 export async function runDoctor(file: ReturnType<typeof loadKitEnv>): Promise<boolean> {
-  const github = new GitHubEvidenceProvider();
+  console.log(`Node ${process.versions.node} | dist/cli.js loaded | .env: ${file}`);
+  if (Number(process.versions.node.split(".")[0]) < 24) {
+    console.log("Node 24+ required.");
+    return false;
+  }
+  try {
+    await import("node:sqlite");
+    console.log("SQLite: node:sqlite ready");
+  } catch (error) {
+    console.log(`SQLite: node:sqlite unavailable (${error instanceof Error ? error.message : "import failed"})`);
+    return false;
+  }
+
+  const gh = checkGhCli();
+  console.log(`gh CLI: ${gh.status}`);
   let auth = "missing (gh auth or GITHUB_TOKEN/GH_TOKEN required)";
-  if (github.configured) {
+  if (process.env.GITHUB_TOKEN?.trim() || process.env.GH_TOKEN?.trim()) {
+    const github = new GitHubEvidenceProvider();
     try {
       await github.checkAuth();
       auth = "ready";
     } catch (error) {
       auth = error instanceof ResearchError ? error.code : "unreachable or timed out";
     }
+  } else if (gh.authenticated) {
+    auth = "ready";
   }
   const bridge = auth === "ready" ? await checkOctocode() : "skipped (GitHub auth unavailable)";
   const mode = bridge === "ready" ? "octocode" : auth === "ready" ? "github" : "manual";
-  console.log(`Node ${process.versions.node} | dist/cli.js loaded | .env: ${file}`);
   console.log(`GitHub auth: ${auth}\nOctocode: ${bridge}\nRecommended mode: ${mode}`);
   if (mode === "manual") {
     console.log("Next: verify at primary sources manually. No live query is ready. Mock output is synthetic.");

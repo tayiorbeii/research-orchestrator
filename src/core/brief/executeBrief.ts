@@ -1,6 +1,6 @@
-import type { EvidenceProvider, FileEvidence, FileReadRequest, NormalizedSearchResult, RepoSearchResult } from "../../adapters/EvidenceProvider.js";
+import type { EvidenceProvider, FileEvidence, FileReadRequest, NormalizedSearchResult, RepoSearchResult } from "../ports/EvidenceProvider.js";
 import { randomUUID } from "node:crypto";
-import { candidateShell } from "../../adapters/EvidenceProvider.js";
+import { candidateShell } from "../ports/EvidenceProvider.js";
 import type { ResearchBrief, BriefFact } from "../../schemas/researchBrief.js";
 import type { ResearchRunV2 } from "../../schemas/researchRun.js";
 import type { BudgetLedger, CompileFailure, ProbeOutcome, SearchProbeV2 } from "../../schemas/searchProbeV2.js";

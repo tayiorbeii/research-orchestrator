@@ -1,4 +1,4 @@
-import type { ProviderSearchCapabilities, SearchQualifier } from "../../adapters/EvidenceProvider.js";
+import type { ProviderSearchCapabilities, SearchQualifier } from "../ports/EvidenceProvider.js";
 import type { ResearchBrief, VocabularyTerm } from "../../schemas/researchBrief.js";
 import type { BudgetLedger, CompileFailure, SearchProbeV2 } from "../../schemas/searchProbeV2.js";
 import { dedupeProbeTokens, isDistinctiveVocabularyTerm } from "./probeTerms.js";

@@ -1,5 +1,5 @@
 import type { CandidateRepo, EvidenceAnchor, FeatureSpec, ProofRequirement } from "../schemas/index.js";
-import type { EvidenceProvider } from "../adapters/EvidenceProvider.js";
+import type { EvidenceProvider } from "./ports/EvidenceProvider.js";
 import { EVIDENCE_POLICY_VERSION } from "./evidencePolicy.js";
 import { createHash } from "node:crypto";
 import type { SourceObservation } from "../schemas/researchContracts.js";

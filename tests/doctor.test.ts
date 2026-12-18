@@ -14,6 +14,22 @@ function scratch() {
   return dir;
 }
 
+function fakeGh(authStatus: number): string {
+  const dir = scratch();
+  writeFileSync(join(dir, "gh"), `#!/bin/sh
+case "$*" in
+  --version) printf '%s\n' 'gh version 2.99.0 (test build)' ;;
+  'auth status')
+    printf '%s\n' 'sentinel-account' 'sentinel-secret'
+    printf '%s\n' 'sentinel-stderr' >&2
+    exit ${authStatus}
+    ;;
+  *) exit 99 ;;
+esac
+`, { mode: 0o755 });
+  return dir;
+}
+
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -50,8 +66,69 @@ describe("kit preflight", () => {
     expect(loadKitEnv(dir, {})).toBe("missing");
   });
 
+  it("requires Node 24+ before attempting the build check", () => {
+    const dir = scratch();
+    writeFileSync(join(dir, "node"), `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  printf '%s\n' 'v20.10.0'
+else
+  exit 1
+fi
+`, { mode: 0o755 });
+    for (const [path, version] of [[dir, "v20.10.0"], ["", "missing"]]) {
+      const result = spawnSync("/bin/bash", ["scripts/doctor.sh"], {
+        env: { PATH: path }, encoding: "utf8",
+      });
+      expect(result.status).toBe(1);
+      expect(result.stdout).toContain(`Node 24+ required (found ${version})`);
+      expect(result.stdout).not.toContain("Kit build missing");
+    }
+  });
+
+  it("fails both doctor entry points when Node's SQLite support is disabled", () => {
+    const env = { PATH: process.env.PATH, NODE_OPTIONS: "--no-experimental-sqlite" };
+    const shell = spawnSync("bash", ["scripts/doctor.sh"], { env, encoding: "utf8" });
+    expect(shell.status).toBe(1);
+    expect(shell.stdout).toContain("SQLite: node:sqlite unavailable");
+    expect(shell.stdout).not.toContain("Kit build missing");
+
+    const cli = spawnSync(process.execPath, [join(kitRoot, "dist/cli.js"), "doctor"], { env, encoding: "utf8" });
+    expect(cli.status).toBe(2);
+    expect(cli.stdout).toContain("SQLite: node:sqlite unavailable");
+  });
+
+  it.each([0, 1])("uses only the gh auth exit status when no token is configured (%i)", async (status) => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.stubEnv("PATH", fakeGh(status));
+    vi.stubEnv("GITHUB_TOKEN", undefined);
+    vi.stubEnv("GH_TOKEN", undefined);
+    vi.stubEnv("RESEARCH_OCTOCODE_BRIDGE", undefined);
+    const request = vi.fn();
+    vi.stubGlobal("fetch", request);
+
+    expect(await runDoctor("missing")).toBe(status === 0);
+    expect(request).not.toHaveBeenCalled();
+    const output = log.mock.calls.flat().join("\n");
+    expect(output).toContain("SQLite: node:sqlite ready");
+    expect(output).toContain(status === 0
+      ? "gh CLI: ready (2.99.0)"
+      : "gh CLI: installed (unauthenticated)");
+    expect(output).toContain(`Recommended mode: ${status === 0 ? "github" : "manual"}`);
+    expect(output).not.toContain("sentinel");
+  });
+
+  it("reports an absent gh executable without probing it", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.stubEnv("PATH", "");
+    vi.stubEnv("GITHUB_TOKEN", undefined);
+    vi.stubEnv("GH_TOKEN", undefined);
+    expect(await runDoctor("missing")).toBe(false);
+    expect(log.mock.calls.flat().join("\n")).toContain("gh CLI: not found");
+  });
+
   it.each([200, 401, 503])("checks GitHub with the effective credential and redacts errors (%i)", async status => {
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.stubEnv("PATH", fakeGh(0));
     vi.stubEnv("GITHUB_TOKEN", "sentinel-secret");
     vi.stubEnv("RESEARCH_OCTOCODE_BRIDGE", "/missing/sentinel-path");
     vi.stubEnv("RESEARCH_OCTOCODE_TRANSPORT", "stdio");
@@ -74,6 +151,7 @@ describe("kit preflight", () => {
 
   it("names a missing command before attempting any MCP connection", async () => {
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.stubEnv("PATH", "");
     vi.stubEnv("GITHUB_TOKEN", "fake");
     vi.stubGlobal("fetch", async () => new Response("{}"));
     vi.stubEnv("RESEARCH_OCTOCODE_BRIDGE", join(kitRoot, "dist/bridges/octocode-mcp.js"));

@@ -1,5 +1,5 @@
 import type { ResearchRunV2 } from "../schemas/index.js";
-import type { EvidenceProvider } from "../adapters/EvidenceProvider.js";
+import type { EvidenceProvider } from "./ports/EvidenceProvider.js";
 import type { ResearchBrief } from "../schemas/researchBrief.js";
 import { draftBriefFromGoal } from "./brief/draftBriefFromGoal.js";
 import { validateBrief } from "./brief/validateBrief.js";
