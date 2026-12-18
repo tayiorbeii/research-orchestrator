@@ -43,6 +43,7 @@
     "build": "tsc -p tsconfig.json && npm run build:bridges",
     "build:core": "tsc -p tsconfig.json",
     "build:bridges": "tsc -p bridges/tsconfig.json",
+    "pretest": "npm run build",
     "test": "vitest run",
     "test:watch": "vitest",
     "cli": "tsx src/cli.ts",

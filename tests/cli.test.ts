@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFile, spawn, spawnSync } from "node:child_process";
@@ -13,6 +13,7 @@ import type { ResearchBrief } from "../src/schemas/researchBrief.js";
 const CLI_ENTRY = join(process.cwd(), "dist/cli.js");
 
 beforeAll(async () => {
+  if (await access(CLI_ENTRY).then(() => true, () => false)) return;
   await promisify(execFile)(process.execPath, [join(process.cwd(), "node_modules/typescript/bin/tsc"), "-p", "tsconfig.json"], { cwd: process.cwd() });
 }, 120_000);
 
