@@ -518,4 +518,28 @@ describe("cached evidence provider", () => {
     await tracked.provider.getRepoMetadata({ repo: "example/cached-public" });
     expect(tracked.visibility.get("example/cached-public")).toBeUndefined();
   });
+
+  it("downgrades both requested and canonical alias names when metadata recheck fails", async () => {
+    const provider = mockProvider();
+    vi.spyOn(provider, "getRepoMetadata")
+      .mockResolvedValueOnce({ repo: "new/canonical", owner: "new", name: "canonical", visibility: "public" })
+      .mockRejectedValueOnce(new ResearchError("access_denied", "gone private"));
+    vi.spyOn(provider, "getFile").mockResolvedValue({
+      provider: "mock", repo: "new/canonical", path: "secret.ts", ref: sha, resolvedRevision: sha,
+      readStatus: "complete", content: "private content after rename",
+    });
+
+    const cached = new CachedEvidenceProvider(provider, cache, quota, { metadataTtlMs: 0 });
+    const tracked = trackRepoVisibility(cached);
+    await tracked.provider.getRepoMetadata({ repo: "old/alias" });
+    expect(tracked.visibility.get("old/alias")).toBe("public");
+    expect(tracked.visibility.get("new/canonical")).toBe("public");
+
+    await expect(tracked.provider.getRepoMetadata({ repo: "old/alias" })).rejects.toMatchObject({ code: "access_denied" });
+    expect(tracked.visibility.get("old/alias")).toBe("unknown");
+    expect(tracked.visibility.get("new/canonical")).toBe("unknown");
+
+    await tracked.provider.getFile({ repo: "new/canonical", path: "secret.ts", ref: sha });
+    expect(handle.db.prepare("SELECT * FROM public_blobs WHERE LOWER(repo) IN ('old/alias', 'new/canonical')").all()).toHaveLength(0);
+  });
 });

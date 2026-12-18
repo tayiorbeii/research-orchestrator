@@ -611,9 +611,10 @@ describe("writePlanArtifact unconfirmed visibility guard", () => {
         ],
         warnings: [
           "source reference: acme/private-warn-repo:package.json (external obs 1) references scripts/h1.sh (node ./scripts/h1.sh); scheduled within the file-read budget.",
-          "source reference: acme/private-warn-repo:package.json (external obs (1)) references scripts/h2.sh (node ./scripts/h2.sh (arg)); not read because the repository file-read budget was exhausted.",
-          "source reference: acme/private-warn-repo: non-standard warning with RESTRICTED_RAW_WARN",
+          "  source reference: acme/private-warn-repo:package.json (external obs (1)) references scripts/h2.sh (node ./scripts/h2.sh (arg)); not read because the repository file-read budget was exhausted.",
+          "source reference: acme/private-warn-repo : non-standard warning with RESTRICTED_RAW_WARN",
           "source reference: acme/private-warn-repo:package.json (obs-unparen) references scripts/h4.sh RESTRICTED_UNPAREN_DETAIL; scheduled within the file-read budget.",
+          "  source reference: missing-colon RESTRICTED_UNPREFIXED_DETAIL",
         ],
       };
       const runStore = { loadRun: async () => spacedWarnRun };
@@ -629,7 +630,16 @@ describe("writePlanArtifact unconfirmed visibility guard", () => {
       expect(redactedJson).not.toContain("node ./scripts/h2.sh");
       expect(redactedJson).not.toContain("RESTRICTED_RAW_WARN");
       expect(redactedJson).not.toContain("RESTRICTED_UNPAREN_DETAIL");
+      expect(redactedJson).not.toContain("RESTRICTED_UNPREFIXED_DETAIL");
       expect(redactedJson).toContain("source reference: acme/private-warn-repo: details omitted for private or unconfirmed-visibility repository.");
+
+      // Even without repoVisibility (only flaggedPrivate), whitespace-prefixed/spaced warnings still redact.
+      const flaggedOnlyDir = join(root, "flagged-only-warn");
+      await writeArtifacts(spacedWarnRun, flaggedOnlyDir, { evidence: [callerAnchor] });
+      const flaggedOnlyJson = await readFile(join(flaggedOnlyDir, "evidence.json"), "utf8");
+      expect(flaggedOnlyJson).not.toContain("node ./scripts/h2.sh");
+      expect(flaggedOnlyJson).not.toContain("RESTRICTED_RAW_WARN");
+      expect(flaggedOnlyJson).not.toContain("RESTRICTED_UNPREFIXED_DETAIL");
 
       const optedInDir = join(root, "opted-in");
       await writePlanArtifact(

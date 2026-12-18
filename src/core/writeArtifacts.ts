@@ -132,8 +132,8 @@ const PRIVATE_EXPLANATION_NOTE =
   "Private or unconfirmed-visibility repository explanation omitted from written artifacts.";
 const PRIVATE_WARNING =
   "Private or unconfirmed-visibility repository source excerpts were omitted from written artifacts.";
-const SOURCE_REF_PREFIX_RE = /^source reference:\s*([^:\s]+):/i;
-const SOURCE_REF_ANY_RE = /^source reference:/i;
+const SOURCE_REF_PREFIX_RE = /^\s*source reference:\s*([^:\s]+)\s*:/i;
+const SOURCE_REF_ANY_RE = /^\s*source reference:/i;
 
 function hasExternalOrigin(run: ResearchRun): boolean {
   return (
@@ -277,7 +277,7 @@ function omitPrivateRepoContent(
       omittedAny = true;
       return `source reference: ${prefix[1]}: details omitted for private or unconfirmed-visibility repository.`;
     }
-    if (SOURCE_REF_ANY_RE.test(warning) && isNonPublic(undefined)) {
+    if (SOURCE_REF_ANY_RE.test(warning) && (isNonPublic(undefined) || flaggedPrivate.size > 0)) {
       omittedAny = true;
       return "source reference: details omitted for private or unconfirmed-visibility repository.";
     }

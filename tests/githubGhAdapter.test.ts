@@ -24,6 +24,7 @@ import {
 import type { CacheStore, SearchCacheEntry } from "../src/core/ports/CacheStore.js";
 import { EvidenceProviderPort } from "../src/core/ports/EvidenceProvider.js";
 import type { QuotaCoordinator, QuotaResource, RateLimitHeaderUpdate } from "../src/core/ports/QuotaCoordinator.js";
+import { isCachedVisibilityResult, trackRepoVisibility } from "../src/core/ports/ResearchRuntime.js";
 import type { SearchProbe } from "../src/schemas/index.js";
 
 const REPO = "sample/project";
@@ -737,6 +738,49 @@ describe("pull request GraphQL and REST routes", () => {
     await expect(new GhGitHubEvidenceProvider({ runner }).getPullRequest({ repo: REPO, number: 5 }))
       .rejects.toMatchObject({ code: "rate_limited", retryAfterMs: 8_000 });
     expect(run).toHaveBeenCalledOnce();
+  });
+
+  it("supports metadataTtlMs: 0 for live metadata checks and marks inner GhApi search cache hits", async () => {
+    const { runner, run } = fixture(
+      json({ full_name: REPO, owner: { login: "sample" }, name: "project", private: false, visibility: "public" }),
+      json({ full_name: REPO, owner: { login: "sample" }, name: "project", private: true, visibility: "private" }),
+    );
+    const liveOnly = new GhGitHubEvidenceProvider({ runner, metadataTtlMs: 0, mutableRefTtlMs: 60_000 });
+    expect((await liveOnly.getRepoMetadata({ repo: REPO })).visibility).toBe("public");
+    expect((await liveOnly.getRepoMetadata({ repo: REPO })).visibility).toBe("private");
+    expect(run).toHaveBeenCalledTimes(2);
+
+    const { cache } = makeCache();
+    const searchFixture = fixture(
+      json({ items: [{ repository: { full_name: REPO, private: false, visibility: "public" }, path: "src/index.ts" }] }),
+    );
+    let now = 0;
+    const inner = new GhGitHubEvidenceProvider({ runner: searchFixture.runner, cache, metadataTtlMs: 0, now: () => new Date(now) });
+    const dir = mkdtempSync(join(tmpdir(), "ro-gh-inner-cache-"));
+    try {
+      const db = openResearchDb({ rootDir: dir });
+      try {
+        const sqliteCache = new SqliteCacheStore(db, { now: () => now });
+        const sqliteQuota = new SqliteQuotaCoordinator(db, { now: () => now });
+        const outer = new CachedEvidenceProvider(inner, sqliteCache, sqliteQuota, { metadataTtlMs: 0 });
+
+        const liveRows = await outer.searchCode([probe("p1", "needle")]);
+        expect(isCachedVisibilityResult(liveRows[0])).toBe(false);
+
+        // New outer session with empty outer search cache hits inner GhApi search cache:
+        // returned rows must stay tagged cached and not authorize trackRepoVisibility.
+        const secondOuter = new CachedEvidenceProvider(inner, sqliteCache, sqliteQuota, { metadataTtlMs: 0 });
+        const tracked = trackRepoVisibility(secondOuter);
+        const innerCachedRows = await tracked.provider.searchCode([probe("p2", "needle")]);
+        expect(innerCachedRows).toHaveLength(1);
+        expect(isCachedVisibilityResult(innerCachedRows[0])).toBe(true);
+        expect(tracked.visibility.get(REPO)).toBeUndefined();
+      } finally {
+        db.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

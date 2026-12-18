@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { repoVisibility } from "../githubVisibility.js";
 import { Layer } from "effect";
 import { ResearchError } from "../../core/errors.js";
+import { isCachedVisibilityResult, markCachedVisibilityResult } from "../../core/ports/ResearchRuntime.js";
 import {
   EvidenceProviderPort,
   type EvidenceProvider,
@@ -86,6 +87,7 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
   private readonly pullRequests: GhPullRequests;
   private readonly maxTreeRequests: number;
   private readonly mutableRefTtlMs: number;
+  private readonly metadataTtlMs: number;
   private readonly metadata = new Map<string, TimedMemo<RepoMetadata>>();
   private readonly revisions = new Map<string, TimedMemo<RevisionResolution>>();
 
@@ -96,6 +98,7 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
     if (!Number.isSafeInteger(budget) || budget < 1) throw new Error("maxTreeRequests must be a positive integer.");
     this.maxTreeRequests = budget;
     this.mutableRefTtlMs = config.mutableRefTtlMs ?? 60_000;
+    this.metadataTtlMs = config.metadataTtlMs ?? this.mutableRefTtlMs;
   }
 
   get quotaCoordinator() {
@@ -144,7 +147,10 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
           }),
         },
       );
-      for (const hit of hits) results.push({ ...hit, probeId: probe.id });
+      for (const hit of hits) {
+        const row = { ...hit, probeId: probe.id };
+        results.push(isCachedVisibilityResult(hit) ? markCachedVisibilityResult(row) : row);
+      }
     }
     return results;
   }
@@ -168,7 +174,7 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
 
   async getRepoMetadata(input: RepoRef): Promise<RepoMetadata> {
     const endpoint = repositoryPath(input.repo);
-    return memoizeWithTtl(this.metadata, input.repo.toLowerCase(), this.mutableRefTtlMs, () => this.api.nowMs(), async () => {
+    return memoizeWithTtl(this.metadata, input.repo.toLowerCase(), this.metadataTtlMs, () => this.api.nowMs(), async () => {
       const data = await this.api.json<GitHubRepo>(endpoint);
       if (!data.full_name || !data.owner?.login || !data.name) {
         throw new ResearchError("incomplete_results", "GitHub returned incomplete repository metadata.");
@@ -179,7 +185,7 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
         url: data.html_url, archived: data.archived, stars: data.stargazers_count, pushedAt: data.pushed_at,
         ...(visibility ? { visibility } : {}),
       };
-    });
+    }, () => true, markCachedVisibilityResult);
   }
 
   async resolveRevision(input: RepoRef): Promise<RevisionResolution> {
@@ -404,10 +410,13 @@ function memoizeWithTtl<T>(
   nowMs: () => number,
   fetch: () => Promise<T>,
   usable = (_result: T) => true,
+  onHit?: (result: T) => T,
 ): Promise<T> {
   const now = nowMs();
   const cached = cache.get(key);
-  if (cached && cached.expiresAt > now) return cached.promise;
+  if (cached && cached.expiresAt > now) {
+    return onHit ? cached.promise.then(onHit) : cached.promise;
+  }
   cache.delete(key);
   const entry: TimedMemo<T> = {
     expiresAt: now + ttlMs,

@@ -3,6 +3,7 @@ import { Effect, Option } from "effect";
 import { providerNotConfigured, ResearchError } from "../../core/errors.js";
 import type { CacheStore } from "../../core/ports/CacheStore.js";
 import type { QuotaCoordinator, QuotaResource, RateLimitHeaderUpdate } from "../../core/ports/QuotaCoordinator.js";
+import { markCachedVisibilityResult } from "../../core/ports/ResearchRuntime.js";
 import { createGhRunner, GhRunnerError, type GhCommandRunner } from "./ghRunner.js";
 import { decodeHttpBody, parseHttpFrame, type HttpFrame } from "./httpFrameParser.js";
 
@@ -14,6 +15,7 @@ export interface GhGitHubEvidenceProviderConfig {
   maxTreeRequests?: number;
   secondaryCooldownMs?: number;
   mutableRefTtlMs?: number;
+  metadataTtlMs?: number;
   now?: () => Date;
 }
 
@@ -173,7 +175,9 @@ export class GhApi {
       ? Option.getOrUndefined(await Effect.runPromise(Effect.option(cache.getSearch(key, { allowStale: true }))))
       : undefined;
     const stored = Array.isArray(cached?.value) ? cached.value as Result[] : undefined;
-    if (cached && stored && cached.expiresAt > this.now().getTime()) return stored;
+    if (cached && stored && cached.expiresAt > this.now().getTime()) {
+      return stored.map((item) => markCachedVisibilityResult(item));
+    }
 
     const args = ["--method", "GET", "-f", `q=${query}`, "-f", `per_page=${count}`];
     if (options.accept) args.push("-H", `Accept: ${options.accept}`);
@@ -185,7 +189,7 @@ export class GhApi {
     const frame = await this.request(endpoint, args, options.resource ?? "search");
     const revalidated = frame.status === 304 && stored !== undefined && Boolean(etag || lastModified);
     const data = revalidated ? undefined : jsonResponse<SearchResponse<Item>>(frame);
-    const results = data ? options.normalize(data) : stored!;
+    const results = data ? options.normalize(data) : stored!.map((item) => markCachedVisibilityResult(item));
     const searchResource = options.resource ?? "search";
     if (cache && (revalidated || data?.incomplete_results !== true && data?.items?.every(options.isPublic))) {
       await Effect.runPromise(Effect.option(cache.putSearch(key, {

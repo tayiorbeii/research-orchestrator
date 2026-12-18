@@ -70,13 +70,13 @@ export function evidenceProviderEffect(input: EvidenceOptions & LiveLayerOptions
     if (!hasGh && !hasTokenEnv && !input.fetchImpl) {
       return yield* Effect.fail(providerNotConfigured("GitHub", "Run `gh auth login` or set GITHUB_TOKEN/GH_TOKEN, then retry."));
     }
-    if (input.noCache) return hasGh ? new GhGitHubEvidenceProvider({ runner }) : getRestProvider(input);
+    if (input.noCache) return hasGh ? new GhGitHubEvidenceProvider({ runner, metadataTtlMs: 0 }) : getRestProvider(input);
 
     const { cache, quota } = yield* Effect.mapError(
       Layer.build(sqliteLayer(input)).pipe(Effect.map((context) => Context.get(context, SqliteServices))),
       () => new ResearchError("incomplete_results", "The SQLite evidence cache could not be opened.", { recoverable: false }),
     );
-    const provider = hasGh ? new GhGitHubEvidenceProvider({ runner, cache, quota }) : getRestProvider(input, quota);
+    const provider = hasGh ? new GhGitHubEvidenceProvider({ runner, cache, quota, metadataTtlMs: 0 }) : getRestProvider(input, quota);
     const { CachedEvidenceProvider } = yield* asEffect(() => import("../adapters/sqlite-store/index.js"));
     return new CachedEvidenceProvider(provider, cache, quota, { metadataTtlMs: 0 });
   });

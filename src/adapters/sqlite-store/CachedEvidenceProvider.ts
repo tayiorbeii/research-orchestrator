@@ -4,7 +4,7 @@ import { Effect } from "effect";
 import { ResearchError } from "../../core/errors.js";
 import type { EvidenceProvider, FileEvidence, FileReadRequest, RepoRef, RepoSearchQuery } from "../../core/ports/EvidenceProvider.js";
 import type { QuotaResource } from "../../core/ports/QuotaCoordinator.js";
-import { CACHED_VISIBILITY_RESULT } from "../../core/ports/ResearchRuntime.js";
+import { isCachedVisibilityResult, markCachedVisibilityResult } from "../../core/ports/ResearchRuntime.js";
 import type { SearchProbe } from "../../schemas/index.js";
 import { isImmutableSha, redactCacheText, searchQueryRedactor } from "./privacy.js";
 import { hashSearchCacheKey, type SqliteCacheStore } from "./SqliteCacheStore.js";
@@ -51,6 +51,7 @@ export class CachedEvidenceProvider implements EvidenceProvider {
   private readonly metadataTtlMs: number;
   private readonly maxWaitMs: number;
   private readonly repoVisibilities = new Map<string, RepoVisibility>();
+  private readonly repoAliases = new Map<string, Set<string>>();
 
   constructor(
     private readonly provider: EvidenceProvider,
@@ -145,12 +146,39 @@ export class CachedEvidenceProvider implements EvidenceProvider {
     return hashSearchCacheKey([this.name, this.quota.authScopeHash, operation, input]);
   }
 
+  private linkAlias(a: string | undefined, b: string | undefined): void {
+    if (!a || !b) return;
+    const left = a.toLowerCase();
+    const right = b.toLowerCase();
+    if (left === right) return;
+    let leftSet = this.repoAliases.get(left);
+    if (!leftSet) this.repoAliases.set(left, leftSet = new Set());
+    leftSet.add(right);
+    let rightSet = this.repoAliases.get(right);
+    if (!rightSet) this.repoAliases.set(right, rightSet = new Set());
+    rightSet.add(left);
+  }
+
+  private setRepoVisibility(repo: string, state: RepoVisibility): void {
+    const apply = (label: string) => {
+      const prev = this.repoVisibilities.get(label);
+      if (state === "private") {
+        this.repoVisibilities.set(label, "private");
+        return;
+      }
+      if (prev === "private") return;
+      this.repoVisibilities.set(label, state);
+    };
+    const key = repo.toLowerCase();
+    apply(key);
+    for (const alias of this.repoAliases.get(key) ?? []) {
+      apply(alias);
+    }
+  }
+
   private downgradeToUnknown(repo: string | undefined): void {
     if (!repo) return;
-    const label = repo.toLowerCase();
-    if (this.repoVisibilities.get(label) !== "private") {
-      this.repoVisibilities.set(label, "unknown");
-    }
+    this.setRepoVisibility(repo, "unknown");
   }
 
   private classifyVisibility(
@@ -161,26 +189,26 @@ export class CachedEvidenceProvider implements EvidenceProvider {
     const label = repo.toLowerCase();
     const known = this.repoVisibilities.get(label);
     if (hasPrivateFlag(value) || options.storedVisibility === "private") {
-      this.repoVisibilities.set(label, "private");
+      this.setRepoVisibility(repo, "private");
       return "private";
     }
     const configured = this.options.repoIsPrivate?.(repo);
     if (configured === true) {
-      this.repoVisibilities.set(label, "private");
+      this.setRepoVisibility(repo, "private");
       return "private";
     }
     if (known === "private") return "private";
     if (options.authoritative === true) {
       if (hasPublicFlag(value) || configured === false) {
-        if (options.recordPublic !== false) this.repoVisibilities.set(label, "public");
+        if (options.recordPublic !== false) this.setRepoVisibility(repo, "public");
         return "public";
       }
-      this.repoVisibilities.set(label, "unknown");
+      this.setRepoVisibility(repo, "unknown");
       return "unknown";
     }
     if (known === "unknown") return "unknown";
     if (hasPublicFlag(value) || configured === false || (options.recordPublic === false && options.storedVisibility === "public")) {
-      if (options.recordPublic !== false) this.repoVisibilities.set(label, "public");
+      if (options.recordPublic !== false) this.setRepoVisibility(repo, "public");
       return "public";
     }
     return known ?? "unknown";
@@ -213,13 +241,15 @@ export class CachedEvidenceProvider implements EvidenceProvider {
     if (cached) {
       const rows = cached.value as T[];
       const visibilities = await Promise.all(rows.map((row) => this.resolveCachedVisibility(row.repo, row)));
-      if (visibilities.every((vis) => this.canPersistVisibility(vis))) return rows.map((row) => tagCachedResult(row));
+      if (visibilities.every((vis) => this.canPersistVisibility(vis))) return rows.map((row) => markCachedVisibilityResult(row));
     }
     const rows = await this.call(resource, run, units);
-    const visibilities = rows.map((row) => this.classifyVisibility(row.repo, row));
+    const visibilities = rows.map((row) =>
+      this.classifyVisibility(row.repo, row, { recordPublic: !isCachedVisibilityResult(row) }),
+    );
     const hasNonPublic = visibilities.some((vis) => vis !== "public");
     const redactSearch = searchQueryRedactor(rawQueries);
-    const cacheable = rows.every(({ repo, path, probeId, truncated }) => truncated !== true &&
+    const cacheable = !rows.some(isCachedVisibilityResult) && rows.every(({ repo, path, probeId, truncated }) => truncated !== true &&
       repo === redactSearch(repo, "repo") && (path === undefined || path === redactSearch(path, "path")) &&
       (probeId === undefined || probeId === redactSearch(probeId, "probeId")));
     if (visibilities.every((vis) => this.canPersistVisibility(vis)) && cacheable) {
@@ -245,7 +275,7 @@ export class CachedEvidenceProvider implements EvidenceProvider {
         const vis = operation === "getRepoMetadata"
           ? this.classifyVisibility(input.repo, unwrapped.value, { storedVisibility: unwrapped.visibility, recordPublic: false })
           : await this.resolveCachedVisibility(input.repo, unwrapped.value, unwrapped.visibility);
-        if (this.canPersistVisibility(vis)) return tagCachedResult(unwrapped.value);
+        if (this.canPersistVisibility(vis)) return markCachedVisibilityResult(unwrapped.value);
       }
     }
     let value: T;
@@ -256,13 +286,15 @@ export class CachedEvidenceProvider implements EvidenceProvider {
       throw error;
     }
     const authoritative = operation === "getRepoMetadata";
-    const vis = this.classifyVisibility(input.repo, value, { authoritative });
-    if (authoritative && value && typeof value === "object" && "repo" in value && typeof value.repo === "string") {
-      if (value.repo.toLowerCase() !== input.repo.toLowerCase()) {
-        this.classifyVisibility(value.repo, value, { authoritative: true });
-      }
+    const canonicalRepo = authoritative && value && typeof value === "object" && "repo" in value && typeof value.repo === "string"
+      ? value.repo
+      : undefined;
+    if (authoritative) this.linkAlias(input.repo, canonicalRepo);
+    const vis = this.classifyVisibility(input.repo, value, { authoritative: authoritative && !isCachedVisibilityResult(value) });
+    if (canonicalRepo && canonicalRepo.toLowerCase() !== input.repo.toLowerCase()) {
+      this.classifyVisibility(canonicalRepo, value, { authoritative: !isCachedVisibilityResult(value) });
     }
-    const allowWrite = !authoritative || this.metadataTtlMs > 0;
+    const allowWrite = (!authoritative || this.metadataTtlMs > 0) && !isCachedVisibilityResult(value);
     if (allowWrite && this.canPersistVisibility(vis) && cacheable(value)) {
       const stored: CachedRepoEntry<T> = { value, visibility: vis };
       await Effect.runPromise(this.cache.putValidator(key, {
@@ -296,17 +328,6 @@ export class CachedEvidenceProvider implements EvidenceProvider {
       throw error;
     }
   }
-}
-
-function tagCachedResult<T>(value: T): T {
-  if (!value || typeof value !== "object") return value;
-  const clone = Array.isArray(value) ? [...value] : { ...value };
-  Object.defineProperty(clone, CACHED_VISIBILITY_RESULT, {
-    value: true,
-    enumerable: false,
-    configurable: true,
-  });
-  return clone as T;
 }
 
 function gitBlobSha(bytes: Uint8Array): string {

@@ -25,7 +25,18 @@ export interface LegacyProviderTagged {
   readonly [LEGACY_MIGRATED_PROVIDER]?: string;
 }
 
-function isCachedResult(value: unknown): boolean {
+export function markCachedVisibilityResult<T>(value: T): T {
+  if (!value || typeof value !== "object") return value;
+  const clone = Array.isArray(value) ? [...value] : { ...value };
+  Object.defineProperty(clone, CACHED_VISIBILITY_RESULT, {
+    value: true,
+    enumerable: false,
+    configurable: true,
+  });
+  return clone as T;
+}
+
+export function isCachedVisibilityResult(value: unknown): boolean {
   return Boolean(value && typeof value === "object" && (value as { [CACHED_VISIBILITY_RESULT]?: unknown })[CACHED_VISIBILITY_RESULT] === true);
 }
 
@@ -58,6 +69,19 @@ export function trackRepoVisibility(provider: EvidenceProvider): {
   visibility: ReadonlyMap<string, RepoVisibilityState>;
 } {
   const visibility = new Map<string, RepoVisibilityState>();
+  const aliases = new Map<string, Set<string>>();
+  const linkAlias = (a: string | undefined, b: string | undefined): void => {
+    if (!a || !b) return;
+    const left = a.toLowerCase();
+    const right = b.toLowerCase();
+    if (left === right) return;
+    let leftSet = aliases.get(left);
+    if (!leftSet) aliases.set(left, leftSet = new Set());
+    leftSet.add(right);
+    let rightSet = aliases.get(right);
+    if (!rightSet) aliases.set(right, rightSet = new Set());
+    rightSet.add(left);
+  };
   const record = (repo: string | undefined, state: RepoVisibilityState | undefined, authoritative = false): void => {
     if (!repo || !state) return;
     const key = repo.toLowerCase();
@@ -76,16 +100,23 @@ export function trackRepoVisibility(provider: EvidenceProvider): {
       visibility.set(key, "public");
     }
   };
+  const recordWithAliases = (repo: string | undefined, state: RepoVisibilityState | undefined, authoritative = false): void => {
+    if (!repo || !state) return;
+    record(repo, state, authoritative);
+    for (const alias of aliases.get(repo.toLowerCase()) ?? []) {
+      record(alias, state, authoritative);
+    }
+  };
   const wrapped = new Proxy(provider, {
     get(target, prop, receiver) {
       if (prop === "searchCode") {
         return async (...args: Parameters<EvidenceProvider["searchCode"]>) => {
           const rows = await target.searchCode(...args);
           for (const row of rows) {
-            if (isCachedResult(row)) {
-              if (row.visibility === "private" || row.visibility === "internal") record(row.repo, row.visibility);
+            if (isCachedVisibilityResult(row)) {
+              if (row.visibility === "private" || row.visibility === "internal") recordWithAliases(row.repo, row.visibility);
             } else {
-              record(row.repo, row.visibility);
+              recordWithAliases(row.repo, row.visibility);
             }
           }
           return rows;
@@ -95,10 +126,10 @@ export function trackRepoVisibility(provider: EvidenceProvider): {
         return async (...args: Parameters<EvidenceProvider["searchRepos"]>) => {
           const rows = await target.searchRepos(...args);
           for (const row of rows) {
-            if (isCachedResult(row)) {
-              if (row.visibility === "private" || row.visibility === "internal") record(row.repo, row.visibility);
+            if (isCachedVisibilityResult(row)) {
+              if (row.visibility === "private" || row.visibility === "internal") recordWithAliases(row.repo, row.visibility);
             } else {
-              record(row.repo, row.visibility);
+              recordWithAliases(row.repo, row.visibility);
             }
           }
           return rows;
@@ -109,18 +140,19 @@ export function trackRepoVisibility(provider: EvidenceProvider): {
           try {
             const meta = await target.getRepoMetadata(...args);
             const state = inferRepoVisibility(meta);
-            if (isCachedResult(meta)) {
+            linkAlias(args[0]?.repo, meta.repo);
+            if (isCachedVisibilityResult(meta)) {
               if (state === "private" || state === "internal") {
-                record(args[0]?.repo, state);
-                record(meta.repo, state);
+                recordWithAliases(args[0]?.repo, state);
+                recordWithAliases(meta.repo, state);
               }
             } else {
-              record(args[0]?.repo, state, true);
-              record(meta.repo, state, true);
+              recordWithAliases(args[0]?.repo, state, true);
+              recordWithAliases(meta.repo, state, true);
             }
             return meta;
           } catch (error) {
-            record(args[0]?.repo, "unknown", true);
+            recordWithAliases(args[0]?.repo, "unknown", true);
             throw error;
           }
         };
