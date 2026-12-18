@@ -1,0 +1,88 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it } from "vitest";
+
+const childScript = `
+  import { once } from "node:events";
+  import { Effect } from "effect";
+  const { openResearchDb, SqliteQuotaCoordinator } = await import(process.argv[1]);
+  process.once("message", async () => {
+    const handle = openResearchDb({ dbPath: process.argv[2] });
+    const coordinator = new SqliteQuotaCoordinator(handle, { authScopeHash: "gh:example.invalid:anon" });
+    let granted = 0;
+    try {
+      for (let attempt = 0; attempt < 12; attempt += 1) {
+        const reservation = Effect.runSync(coordinator.reserve("code_search", 1));
+        if (reservation) granted += 1;
+        if (attempt < 11) {
+          const next = once(process, "message");
+          process.send("attempted");
+          await next;
+        }
+      }
+    } finally {
+      handle.close();
+    }
+    console.log(JSON.stringify({ granted, denied: 12 - granted }));
+    process.disconnect();
+  });
+  process.send("ready");
+`;
+
+function startChild(dbPath: string) {
+  const adapter = new URL("../src/adapters/sqlite-store/index.ts", import.meta.url).href;
+  const processHandle = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", childScript, adapter, dbPath], {
+    stdio: ["ignore", "pipe", "pipe", "ipc"],
+    timeout: 10_000,
+  });
+  let stdout = "";
+  let stderr = "";
+  processHandle.stdout!.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
+  processHandle.stderr!.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+  const closed = once(processHandle, "close");
+  const receive = () => Promise.race([
+    once(processHandle, "message").then(([message]) => message),
+    closed.then(([code]) => { throw new Error(`Quota child closed before replying (${code}): ${stderr}`); }),
+  ]);
+  const done = closed.then(([code, signal]) => {
+    if (code !== 0) throw new Error(`Quota child failed (${code ?? signal}): ${stderr}`);
+    expect(stderr).not.toMatch(/SQLITE_BUSY|database is locked/i);
+    return JSON.parse(stdout) as { granted: number; denied: number };
+  });
+  return { processHandle, receive, done };
+}
+
+it("coordinates 24 reservations across two OS processes without exceeding 10 code-search calls", async () => {
+  const root = mkdtempSync(join(tmpdir(), "research-quota-test-"));
+  const dbPath = join(root, "shared.sqlite");
+  const left = startChild(dbPath);
+  const right = startChild(dbPath);
+  const children = [left, right];
+  const counts = Promise.all([left.done, right.done]);
+  try {
+    expect(await Promise.race([Promise.all(children.map((child) => child.receive())), counts])).toEqual(["ready", "ready"]);
+    // Start each pair together so both children compete during the available quota.
+    for (let round = 0; round < 11; round += 1) {
+      const replies = Promise.all(children.map((child) => child.receive()));
+      for (const child of children) child.processHandle.send("reserve");
+      expect(await Promise.race([replies, counts])).toEqual(["attempted", "attempted"]);
+    }
+    for (const child of children) child.processHandle.send("reserve");
+    const [first, second] = await counts;
+    expect(first.granted + first.denied).toBe(12);
+    expect(second.granted + second.denied).toBe(12);
+    expect(first.granted).toBe(5);
+    expect(second.granted).toBe(5);
+    const granted = first.granted + second.granted;
+    const denied = first.denied + second.denied;
+    console.info(`SQLite quota counts: process 1 ${first.granted}/12, process 2 ${second.granted}/12, total ${granted} granted and ${denied} denied.`);
+    expect({ granted, denied }).toEqual({ granted: 10, denied: 14 });
+  } finally {
+    for (const child of children) if (child.processHandle.exitCode === null) child.processHandle.kill();
+    await Promise.allSettled(children.map((child) => child.done));
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 15_000);

@@ -47,8 +47,7 @@ const RULES: RedactionRule[] = [
     replacement: keepReference,
   },
   // Well-known token literal shapes.
-  { pattern: /\bghp_[A-Za-z0-9]{20,}\b/g, replacement: REDACTED },
-  { pattern: /\bgho_[A-Za-z0-9]{20,}\b/g, replacement: REDACTED },
+  { pattern: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, replacement: REDACTED },
   { pattern: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, replacement: REDACTED },
   { pattern: /\bre_[A-Za-z0-9]{16,}\b/g, replacement: REDACTED },
   { pattern: /\bsk_(?:live|test)_[A-Za-z0-9]{10,}\b/g, replacement: REDACTED },
@@ -163,7 +162,7 @@ function anchorMatchesObservation(anchor: EvidenceAnchor, observation: SourceObs
 
 /** True when a piece of text still looks like it contains a live secret. */
 export function looksLikeSecret(text: string): boolean {
-  return /\bghp_[A-Za-z0-9]{20,}|\bre_[A-Za-z0-9]{16,}|\bsk_(?:live|test)_[A-Za-z0-9]{10,}/.test(
+  return /\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}|\bre_[A-Za-z0-9]{16,}|\bsk_(?:live|test)_[A-Za-z0-9]{10,}/.test(
     text,
   );
 }

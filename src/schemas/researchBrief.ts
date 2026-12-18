@@ -1,90 +1,109 @@
-import { z } from "zod";
+import { Schema } from "effect";
+import { Integer, mutableArray, mutableStruct, optional, strictMutableStruct, strictSchema, withCrossFieldIssues } from "./schemaHelpers.js";
 import { SourceObservationKindSchema } from "./researchContracts.js";
 
-export const ResearchIntentHintSchema = z.enum(["library_usage", "implementation_behavior", "architecture_pattern", "feature_exploration"]);
-export const BriefFactSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("dependency"), packageName: z.string().min(1), constraint: z.string().optional(), file: z.string().optional() }).strict(),
-  z.object({ kind: z.literal("config"), keyPath: z.string().min(1), value: z.unknown().optional(), file: z.string().optional() }).strict(),
-  z.object({ kind: z.literal("workflow"), command: z.string().min(1), file: z.string().optional() }).strict(),
-  z.object({ kind: z.literal("quotation"), path: z.string().optional(), signals: z.array(z.string().min(1)).min(1), claimScope: z.enum(["advertised", "proposed", "implemented", "tested"]).optional() }).strict(),
-]).superRefine((fact, context) => {
-  if (fact.kind === "quotation" && fact.claimScope === "tested" && (!fact.path?.trim() || /[*?]/.test(fact.path))) {
-    context.addIssue({ code: z.ZodIssueCode.custom, path: ["path"], message: "Tested quotations require an exact test-source path." });
-  }
+export const ResearchIntentHintSchema = Schema.Literals(["library_usage", "implementation_behavior", "architecture_pattern", "feature_exploration"]);
+const BriefFactUnionSchema = Schema.Union([
+  mutableStruct({ kind: Schema.Literal("dependency"), packageName: Schema.NonEmptyString, constraint: optional(Schema.String), file: optional(Schema.String) }),
+  mutableStruct({ kind: Schema.Literal("config"), keyPath: Schema.NonEmptyString, value: optional(Schema.Unknown), file: optional(Schema.String) }),
+  mutableStruct({ kind: Schema.Literal("workflow"), command: Schema.NonEmptyString, file: optional(Schema.String) }),
+  mutableStruct({ kind: Schema.Literal("quotation"), path: optional(Schema.String), signals: mutableArray(Schema.NonEmptyString).check(Schema.isMinLength(1)), claimScope: optional(Schema.Literals(["advertised", "proposed", "implemented", "tested"])) }),
+]).pipe(Schema.toTaggedUnion("kind"));
+
+export const BriefFactSchema = withCrossFieldIssues(
+  BriefFactUnionSchema,
+  (fact) => {
+    if (fact.kind === "quotation" && fact.claimScope === "tested") {
+      const path = typeof fact.path === "string" ? fact.path.trim() : "";
+      if (!path || /[*?]/.test(path)) {
+        return [{ path: ["path"], issue: "Tested quotations require an exact test-source path." }];
+      }
+    }
+    return [];
+  },
+  { strict: true },
+);
+export type BriefFact = Schema.Schema.Type<typeof BriefFactSchema>;
+
+export const BriefObligationSchema = strictMutableStruct({
+  facts: mutableArray(BriefFactSchema).check(Schema.isMinLength(1)),
+  combine: Schema.Literals(["all", "any"]),
+  scope: Schema.Literals(["same_repository", "across_examples"]),
 });
-export type BriefFact = z.infer<typeof BriefFactSchema>;
+export const BriefQuestionSchema = strictMutableStruct({
+  id: Schema.NonEmptyString,
+  statement: Schema.NonEmptyString,
+  intentHints: mutableArray(ResearchIntentHintSchema).check(Schema.isMinLength(1)),
+  required: Schema.Boolean,
+  answerScope: Schema.NonEmptyString,
+  obligations: mutableArray(BriefObligationSchema).check(Schema.isMinLength(1)),
+});
 
-export const BriefObligationSchema = z.object({
-  facts: z.array(BriefFactSchema).min(1),
-  combine: z.enum(["all", "any"]),
-  scope: z.enum(["same_repository", "across_examples"]),
-}).strict();
-export const BriefQuestionSchema = z.object({
-  id: z.string().min(1),
-  statement: z.string().min(1),
-  intentHints: z.array(ResearchIntentHintSchema).min(1),
-  required: z.boolean(),
-  answerScope: z.string().min(1),
-  obligations: z.array(BriefObligationSchema).min(1),
-}).strict();
+export const VocabularyTermSchema = strictMutableStruct({
+  id: Schema.NonEmptyString,
+  text: Schema.NonEmptyString,
+  questionIds: mutableArray(Schema.NonEmptyString),
+  mechanismId: optional(Schema.String),
+  kind: Schema.Literals(["package", "symbol", "import_path", "config_key", "cli_token", "domain_phrase", "repository_identity"]),
+  origin: Schema.Literals(["user_supplied", "local_artifact_derived", "remote_source_derived", "bundled_mapping", "planner_hypothesis"]),
+  sourceRefs: optional(mutableArray(Schema.NonEmptyString)),
+  canonicalTerm: optional(Schema.String),
+  relation: optional(Schema.Literals(["alias", "package-for", "command-for", "config-for", "predecessor-of", "alternative-to"])),
+  versions: optional(mutableArray(Schema.String)),
+  languages: optional(mutableArray(Schema.String)),
+  ambiguityNotes: optional(mutableArray(Schema.String)),
+  proposedQualifiers: optional(mutableArray(Schema.String)),
+  egress: optional(Schema.Literals(["public", "restricted"])),
+  status: Schema.Literals(["proposed", "observed"]),
+});
+export type VocabularyTerm = Schema.Schema.Type<typeof VocabularyTermSchema>;
 
-export const VocabularyTermSchema = z.object({
-  id: z.string().min(1),
-  text: z.string().min(1),
-  questionIds: z.array(z.string().min(1)),
-  mechanismId: z.string().optional(),
-  kind: z.enum(["package", "symbol", "import_path", "config_key", "cli_token", "domain_phrase", "repository_identity"]),
-  origin: z.enum(["user_supplied", "local_artifact_derived", "remote_source_derived", "bundled_mapping", "planner_hypothesis"]),
-  sourceRefs: z.array(z.string().min(1)).optional(),
-  canonicalTerm: z.string().optional(),
-  relation: z.enum(["alias", "package-for", "command-for", "config-for", "predecessor-of", "alternative-to"]).optional(),
-  versions: z.array(z.string()).optional(),
-  languages: z.array(z.string()).optional(),
-  ambiguityNotes: z.array(z.string()).optional(),
-  proposedQualifiers: z.array(z.string()).optional(),
-  egress: z.enum(["public", "restricted"]).optional(),
-  status: z.enum(["proposed", "observed"]),
-}).strict();
-export type VocabularyTerm = z.infer<typeof VocabularyTermSchema>;
+export const BriefMechanismSchema = strictMutableStruct({ id: Schema.NonEmptyString, description: Schema.NonEmptyString, questionIds: mutableArray(Schema.NonEmptyString) });
+/** `paths` lists the files this seed is read at; without it the seed is read at every fact's path. */
+export const BriefSeedSchema = strictMutableStruct({
+  repo: Schema.NonEmptyString,
+  origin: Schema.Literals(["user_supplied", "local_artifact_derived", "remote_source_derived", "planner_hypothesis"]),
+  paths: optional(mutableArray(Schema.NonEmptyString).check(Schema.isMinLength(1))),
+});
+export const LookupOutcomeSchema = strictMutableStruct({
+  questionId: Schema.NonEmptyString,
+  sourceRef: Schema.NonEmptyString,
+  status: Schema.Literals(["succeeded", "failed"]),
+  termIdsGained: mutableArray(Schema.NonEmptyString),
+  detail: optional(Schema.String),
+});
+export const LookupNeedSchema = strictMutableStruct({
+  questionId: Schema.NonEmptyString,
+  need: Schema.Literals(["vocabulary", "source"]),
+  suggestedSourceKinds: mutableArray(SourceObservationKindSchema),
+  remainingAllowance: Integer.check(Schema.isGreaterThanOrEqualTo(0)),
+});
+export const BriefReadinessReasonSchema = strictMutableStruct({
+  code: Schema.Literals(["missing_vocabulary", "ambiguous_target", "absent_evidence_scope", "source_access_unavailable", "too_many_questions"]),
+  questionIds: optional(mutableArray(Schema.NonEmptyString)),
+  detail: Schema.NonEmptyString,
+});
+export const BriefReadinessSchema = strictSchema(Schema.Union([
+  mutableStruct({ status: Schema.Literal("ready") }),
+  mutableStruct({ status: Schema.Literal("needs_input"), reasons: mutableArray(BriefReadinessReasonSchema).check(Schema.isMinLength(1)) }),
+]).pipe(Schema.toTaggedUnion("status")));
 
-export const BriefMechanismSchema = z.object({ id: z.string().min(1), description: z.string().min(1), questionIds: z.array(z.string().min(1)) }).strict();
-export const BriefSeedSchema = z.object({ repo: z.string().min(1), origin: z.enum(["user_supplied", "local_artifact_derived", "remote_source_derived", "planner_hypothesis"]) }).strict();
-export const LookupOutcomeSchema = z.object({
-  questionId: z.string().min(1),
-  sourceRef: z.string().min(1),
-  status: z.enum(["succeeded", "failed"]),
-  termIdsGained: z.array(z.string().min(1)),
-  detail: z.string().optional(),
-}).strict();
-export const LookupNeedSchema = z.object({
-  questionId: z.string().min(1),
-  need: z.enum(["vocabulary", "source"]),
-  suggestedSourceKinds: z.array(SourceObservationKindSchema),
-  remainingAllowance: z.number().int().nonnegative(),
-}).strict();
-export const BriefReadinessReasonSchema = z.object({
-  code: z.enum(["missing_vocabulary", "ambiguous_target", "absent_evidence_scope", "source_access_unavailable", "too_many_questions"]),
-  questionIds: z.array(z.string().min(1)).optional(),
-  detail: z.string().min(1),
-}).strict();
-export const BriefReadinessSchema = z.discriminatedUnion("status", [
-  z.object({ status: z.literal("ready") }).strict(),
-  z.object({ status: z.literal("needs_input"), reasons: z.array(BriefReadinessReasonSchema).min(1) }).strict(),
-]);
+export const BudgetLimitsSchema = strictMutableStruct({
+  maxQuestions: Integer.check(Schema.isGreaterThanOrEqualTo(0)),
+  queryUnits: Integer.check(Schema.isGreaterThanOrEqualTo(0)),
+  reconnaissanceReads: Integer.check(Schema.isGreaterThanOrEqualTo(0)),
+  fileReads: Integer.check(Schema.isGreaterThanOrEqualTo(0)),
+  fileReadsPerRepo: Integer.check(Schema.isGreaterThanOrEqualTo(0)),
+  refinementRounds: Integer.check(Schema.isGreaterThanOrEqualTo(0)),
+  refinementProbes: Integer.check(Schema.isGreaterThanOrEqualTo(0)),
+  deadlineMs: Integer.check(Schema.isGreaterThan(0)),
+});
+export type BudgetLimits = Schema.Schema.Type<typeof BudgetLimitsSchema>;
 
-export const BudgetLimitsSchema = z.object({
-  maxQuestions: z.number().int().nonnegative(),
-  queryUnits: z.number().int().nonnegative(),
-  reconnaissanceReads: z.number().int().nonnegative(),
-  fileReads: z.number().int().nonnegative(),
-  fileReadsPerRepo: z.number().int().nonnegative(),
-  refinementRounds: z.number().int().nonnegative(),
-  refinementProbes: z.number().int().nonnegative(),
-  deadlineMs: z.number().int().positive(),
-}).strict();
-export type BudgetLimits = z.infer<typeof BudgetLimitsSchema>;
-
-/** Mirrors the Octocode bridge's current 60-second per-call timeout. */
+/** Default brief deadline: suits deterministic mock runs. Live runs get
+ * LIVE_DEFAULT_DEADLINE_MS (core/brief/runBudgets.ts) unless the brief or the
+ * operator sets another; this is a whole-run limit, not the per-call
+ * RESEARCH_OCTOCODE_TIMEOUT_MS. */
 export const DEFAULT_BRIEF_DEADLINE_MS = 60_000;
 
 export const DEFAULT_BRIEF_BUDGETS: Readonly<BudgetLimits> = Object.freeze({
@@ -98,23 +117,23 @@ export const DEFAULT_BRIEF_BUDGETS: Readonly<BudgetLimits> = Object.freeze({
   deadlineMs: DEFAULT_BRIEF_DEADLINE_MS,
 });
 
-export const ResearchBriefSchema = z.object({
-  id: z.string().min(1),
-  revision: z.number().int().positive(),
-  goal: z.string().min(1),
-  questions: z.array(BriefQuestionSchema).min(1),
-  languages: z.array(z.string().min(1)).optional(),
-  ecosystems: z.array(z.string().min(1)).optional(),
-  versions: z.array(z.string().min(1)).optional(),
-  mechanisms: z.array(BriefMechanismSchema),
-  vocabulary: z.array(VocabularyTermSchema),
-  seeds: z.array(BriefSeedSchema),
-  allowedSourceKinds: z.array(SourceObservationKindSchema).min(1),
+export const ResearchBriefSchema = strictMutableStruct({
+  id: Schema.NonEmptyString,
+  revision: Integer.check(Schema.isGreaterThan(0)),
+  goal: Schema.NonEmptyString,
+  questions: mutableArray(BriefQuestionSchema).check(Schema.isMinLength(1)),
+  languages: optional(mutableArray(Schema.NonEmptyString)),
+  ecosystems: optional(mutableArray(Schema.NonEmptyString)),
+  versions: optional(mutableArray(Schema.NonEmptyString)),
+  mechanisms: mutableArray(BriefMechanismSchema),
+  vocabulary: mutableArray(VocabularyTermSchema),
+  seeds: mutableArray(BriefSeedSchema),
+  allowedSourceKinds: mutableArray(SourceObservationKindSchema).check(Schema.isMinLength(1)),
   budgets: BudgetLimitsSchema,
   readiness: BriefReadinessSchema,
-  lookupOutcomes: z.array(LookupOutcomeSchema),
-  lookupNeeds: z.array(LookupNeedSchema).optional(),
-  lineage: z.object({ parentId: z.string().min(1), parentRevision: z.number().int().positive(), submissionId: z.string().min(1) }).strict().optional(),
-  egressPolicy: z.object({ allowRestrictedLocalTerms: z.boolean() }).strict().optional(),
-}).strict();
-export type ResearchBrief = z.infer<typeof ResearchBriefSchema>;
+  lookupOutcomes: mutableArray(LookupOutcomeSchema),
+  lookupNeeds: optional(mutableArray(LookupNeedSchema)),
+  lineage: optional(strictMutableStruct({ parentId: Schema.NonEmptyString, parentRevision: Integer.check(Schema.isGreaterThan(0)), submissionId: Schema.NonEmptyString })),
+  egressPolicy: optional(strictMutableStruct({ allowRestrictedLocalTerms: Schema.Boolean })),
+});
+export type ResearchBrief = Schema.Schema.Type<typeof ResearchBriefSchema>;

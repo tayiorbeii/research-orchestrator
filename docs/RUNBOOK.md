@@ -94,6 +94,46 @@ The npm helper `npm run cli -- <args>` is shorthand for `tsx src/cli.ts <args>`
 
 ## 4. CLI reference
 
+### Preflight
+
+From your project root run `bash "$KIT/scripts/doctor.sh"` with KIT pointing
+to the checkout. For a built installation run `research-orchestrator doctor`.
+The script checks Node and whether the compiled CLI loads. If the build is
+missing, it prints a repair command for the checkout. It makes no repairs.
+
+Doctor reports only configured, placeholder or missing for the kit's `.env`.
+The unedited example contains usable stdio defaults. Environment overrides and
+existing gh authentication can make a live mode available even without a file.
+Doctor checks the effective GitHub credential with GET /user. It initializes
+the bundled bridge and lists tools without calling them. For npx it uses
+offline mode and declines installation, so an uncached server may need manual
+setup. Custom bridge modules are left unprobed. A handshake cannot guarantee
+search quota or repository access.
+
+Exit 0 gives a live recommendation and commands. Exit 1 from the checkout
+script means fix Node or the build. Exit 2 means verify manually. Never print,
+source or edit credentials to diagnose startup. Keep the caller's cwd for files.
+Only npx starts in the bridge directory so npm ignores caller package overrides.
+
+### Interpreting results and switching providers
+
+Check `readiness.status` in plan output before running find. If Octocode cannot
+start, use the same ready brief with `--mode github` and a fresh output directory
+when permitted. Omit `--resume` when changing providers. The kit does not
+automatically switch providers or send a second batch of requests. If GitHub
+is unavailable, use authorized primary sources and report the limitation.
+
+A partial 2/6 means two questions passed and some required questions remain open.
+Complete 5/6 is possible when one is optional. A transport warning can refer to
+a single request. `provider_rate_limited` means the provider rejected a query
+for lack of quota. Use primary sources or wait for the quota to reset. Keep
+the request itself out of `localArtifacts`. The CLI ignores self-references
+so JSON keys do not become search terms. Check decisive findings at their cited revisions and use
+unsatisfied facts and next reads to target gaps. Preserve the original status.
+Finish with a citation or an explicit unresolved decision and next step for
+each required question.
+
+
 ```
 Usage:
   research-orchestrator find --goal "<goal>" --out <dir> [options]
@@ -116,8 +156,10 @@ Turns a goal into grounded planning artifacts.
 | `--out <dir>` | ✅ | — | Output directory for artifacts (created if missing). |
 | `--mode <mode>` | — | `mock` | `mock` \| `octocode` \| `github`. |
 | `--mock` | — | — | Shorthand for `--mode mock` (deterministic, no network). |
-| `--max-candidates <n>` | — | `25` | Cap how many candidate repos are collected. |
+| `--max-candidates <n>` | — | `40` live, `25` mock | Cap how many candidate repos are collected. |
 | `--max-repos-to-prove <n>` | — | unset | Cap deep proof reads (limits Octocode calls / cost). |
+| `--deadline-minutes <n>` | — | 30 live / 1 mock | Wall-clock limit for the whole run. A full multi-question live run can take tens of minutes; raise it rather than letting reads stop with `run deadline reached`. |
+| `--budget <k=n,...>` | — | live: queryUnits 32, fileReads 150, 16/repo; mock: 16/48/12 | Operator budget overrides, e.g. `fileReads=120,fileReadsPerRepo=16,queryUnits=32`. Keys: `maxQuestions queryUnits reconnaissanceReads fileReads fileReadsPerRepo refinementRounds refinementProbes deadlineMs`. A brief itself cannot raise budgets (`budget_explicitly_raised`); these flags can. |
 | `--no-cache` | — | off | Skip reading/writing `.research-cache/`. |
 | `--allow-inconclusive` | — | off | Exit `0` for an inconclusive run instead of `2`. |
 | `--brief <file>` | — | — | Execute a structured, validated research brief. |
@@ -139,9 +181,9 @@ transport failures are not rewritten. Resume carries consumption, skips probes
 already attempted, re-reads source leads before current claim assessment, and
 requires the same provider and evidence policy as the parent run.
 
-**Exit codes:** `0` for a complete run (or an explicitly allowed inconclusive
-run), `2` when research is inconclusive, and `1` on an execution/configuration
-error. Structured `ResearchError` failures are printed to stderr.
+**Exit codes** are `0` for complete, `2` for partial, inconclusive or needs_input,
+and `1` for execution or configuration errors. The `--allow-inconclusive`
+flag changes exit 2 to 0 without changing the recorded status. Structured `ResearchError` failures are printed to stderr.
 
 > **Novel-domain behavior:** the deterministic normalizer mines named systems
 > and behavior concepts from unfamiliar goals. If it cannot derive trustworthy
@@ -161,7 +203,30 @@ include issue codes. No provider calls occur for a `needs_input` brief.
 The request JSON contains a `goal` and may include structured questions,
 vocabulary, seeds, source policy, and budgets. `plan` writes the brief to
 `--out` and prints readiness plus question-scoped lookup needs. It does not
-imply that web research or vocabulary lookups happened. For an abstract goal,
+imply that web research or vocabulary lookups happened.
+
+When the request has `questions`, search vocabulary comes from each question's
+obligation facts (quotation signals, dependency packages, config keys, workflow
+commands), structural tokens such as `BackOffHTTPClient` first; goal words are
+only the fallback. A bland goal is `ready` if the facts name a distinctive
+token. A seed repository is opened at the paths its facts name (`path`,
+`file`, or the manifest default), even when a search hit also found it, so a
+quotation fact on a seeded repo needs a `path` to read a source file; otherwise
+the run warns that the seed is only read at `README.md`.
+
+Fact paths apply to every seed. With several seeds, give each its own
+`"paths": [...]` (`{"repo": "burnash/gspread", "origin": "user_supplied",
+"paths": ["gspread/worksheet.py"]}`): that seed is read at those files only, so
+one repository's path is not tried (and 404'd) on the others. Without `paths`
+and with two or more fact paths, the run warns that every seed gets all of them.
+
+A source file larger than 8 KB is kept as its hit clusters, not whole. Each
+cluster (hits within 12 lines of each other, at most 80 lines, at most six per
+file, the densest first) is its own observation with its original line range and
+hash, so questions that share a file do not displace each other. Windows are
+never joined: a fact whose signals sit in different windows stays unproven.
+
+For an abstract goal,
 the host can perform approved lookups and submit acquired terms plus successful
 and failed lookup receipts as a new brief revision:
 
@@ -278,21 +343,15 @@ live bridge module (`bridges/octocode-mcp.ts` → `dist/bridges/octocode-mcp.js`
 ### 7.1 One-time setup
 
 ```bash
-# 1. Verify Octocode can authenticate to GitHub. It can reuse `gh auth`;
-#    if status says unauthenticated, run `npx octocode auth login` once.
-npx octocode status
-
-# 2. Build the core + the bridge module (emits dist/ and dist/bridges/):
+# Build the core and bridge after installing dependencies
 npm run build
-
-# 3. Copy the template and fill in real values:
-cp .env.example .env
-#   then edit .env — at minimum set RESEARCH_OCTOCODE_COMMAND / _ARGS (stdio)
-#   or RESEARCH_OCTOCODE_TRANSPORT=sse + _URL (sse/http).
-
-# 4. Load the env into your shell (the CLI reads process.env at first call):
-set -a; source .env; set +a
+bash scripts/doctor.sh
 ```
+
+For a new setup, the owner can use `.env.example` as a starting point.
+Preserve existing files. The CLI loads the kit file automatically. Sourcing
+it in the caller shell can make relative bridge paths resolve from the wrong
+directory. See §7.4 for the transport settings.
 
 The canonical current server package is `@octocodeai/mcp@latest` (the older
 `@octocode/mcp-server` name does not exist on npm). The server requires Node
@@ -332,7 +391,7 @@ All settings are read from `process.env` at first call (lazy connect).
 | `RESEARCH_OCTOCODE_TRANSPORT` | `stdio` \| `sse` \| `http` | `stdio` | |
 | `RESEARCH_OCTOCODE_COMMAND` | executable (stdio) | — | e.g. `npx`, `node`. |
 | `RESEARCH_OCTOCODE_ARGS` | JSON array `["-y","pkg"]` **or** space-split string | `[]` | |
-| `RESEARCH_OCTOCODE_CWD` | working dir (stdio) | inherited | |
+| `RESEARCH_OCTOCODE_CWD` | working dir (stdio) | bridge directory for npx, inherited otherwise | |
 | `RESEARCH_OCTOCODE_URL` | server URL (sse/http) | — | |
 | `RESEARCH_OCTOCODE_API_KEY` | bearer token | — | Sent as `Authorization: Bearer …`. |
 | `RESEARCH_OCTOCODE_MAX_RETRIES` | int ≥ 0 | `3` | Transient failures only. |
@@ -402,7 +461,8 @@ The suite runs unit + golden-snapshot tests across the core stages, including:
 - **Bridge tests** (`octocodeBridge.test.ts`, 26 tests) — config parsing, result
   unwrapping, retry classification, all three export shapes, and an in-process
   MCP round-trip via `InMemoryTransport` (no subprocess/network).
-- Core unit tests: `normalizeFeatureSpec`, `generateSearchProbes`,
+- Core unit tests: `claimLedger`, `briefReport`, `reinvestment`, `excerptPolicy`,
+  `revisionSeam`, `executeBrief`, `languageScope`, `normalizeFeatureSpec`,
   `scoreCandidate`, `writeArtifacts`, `redact`, `schemas`, `pipeline`,
   `octocodeProvider`, `hybridExplainer`.
 
@@ -570,41 +630,44 @@ you pass `--no-cache`. The `.research/` directory holds your `--out` outputs
 After `npm run build`, import the compiled library:
 
 ```ts
-import { runResearch } from "./dist/index.js";
+import { runPipeline, runAnchors, executeBrief, validateBrief, writeArtifacts } from "./dist/index.js";
 import { MockEvidenceProvider } from "./dist/adapters/MockEvidenceProvider.js";
 // or for live:
-import { resolveOctocodeProvider } from "./dist/adapters/bridge.js";
+import { githubRevisionResolver, resolveOctocodeProvider } from "./dist/adapters/bridge.js";
 
 const provider = new MockEvidenceProvider(); // deterministic
-const { run, evidence, pattern } = await runResearch({
+
+// A goal sentence is drafted into a brief and run on the one execution path.
+const run = await runPipeline({
   goal: "Next.js + Convex app with email magic links via Resend",
   provider,
   maxCandidates: 25,
   deterministic: true,
-  // For novel domains, provide a Partial<FeatureSpec> so the engine generates
-  // exact code probes instead of one broad repository query:
+  // For novel domains, supply the questions yourself: facts are the search
+  // terms and the proof contract (see "Writing the request" in the README).
   hints: {
-    featureKey: "custom-controller-input",
-    feature: "external controller input",
-    requiredConcepts: ["navigator.requestMIDIAccess", "onmidimessage"],
-    likelyFiles: ["package.json", "index.html", "sketch.js"],
-    proofRequirements: [
-      {
-        key: "midi_input_proof",
-        description: "Browser requests MIDI access and handles messages.",
-        required: true,
-        signals: ["navigator.requestMIDIAccess", "onmidimessage"],
-      },
-    ],
+    questions: [{
+      id: "midi", statement: "How does the browser request MIDI access and handle messages?",
+      intentHints: ["implementation_behavior"], required: true, answerScope: "One source-backed example.",
+      obligations: [{ facts: [{ kind: "quotation", signals: ["navigator.requestMIDIAccess", "onmidimessage"], claimScope: "implemented" }], combine: "all", scope: "same_repository" }],
+    }],
   },
 });
+
+// Or execute a brief you wrote (what `find --brief` does):
+// const { brief } = validateBrief(JSON.parse(await readFile("brief.json", "utf8")));
+// const run = await executeBrief(brief, { provider });
+
+await writeArtifacts(run, "./out", { evidence: runAnchors(run) });
+console.log(run.outcome, run.coverage.map((q) => `${q.questionId}:${q.status}`));
 ```
 
-Most `proofRequirements[].signals` are acceptable alternatives during exact-file
-collection. `existence_proof` is stricter: every named system signal must have a
-proved anchor before the run can complete. `evidence.json` records the exact
-`matchedSignal` for auditability. High-precision search still pairs leading
-signals, so inspect the evidence map before claiming an end-to-end join.
+A quotation fact with several signals needs them within 12 lines of one file; the
+run also issues one combined search for them. `evidence.json` records every
+observation, the claim per (fact, repository read) with its `fact` reference, and
+the exact `matchedSignal` on each anchor. For live Octocode runs pass
+`revisionResolver: githubRevisionResolver()` to `resolveOctocodeProvider` so reads
+are pinned to a commit SHA, as the CLI does.
 
 For live Octocode, inject the bridge exactly as the CLI does:
 
@@ -635,7 +698,7 @@ setOctocodeToolCaller(async (name, args) => myClient.call(name, args));
 | Bridge connects but returns `missingProof` | The adapter found candidates but no hard evidence. Loosen `--max-repos-to-prove`, broaden the goal, or check server logs. |
 | `dist/bridges/octocode-mcp.js` missing | Run `npm run build:bridges` (or full `npm run build`). The bridge is a separate compile unit. |
 | Tests fail after editing a template | You changed golden output intentionally. Run `npx vitest -u` to refresh snapshots, then review the diff. |
-| Octocode calls time out | Raise `RESEARCH_OCTOCODE_TIMEOUT_MS` (default 60000) and/or `RESEARCH_OCTOCODE_MAX_RETRIES`. Set `RESEARCH_OCTOCODE_DEBUG=1` to see retry/backoff on stderr. |
+| Octocode fails to connect | Run doctor. Check the command, arguments and working directory. Use a fresh GitHub run if available. |
 | `gh repo clone` / push auth fails | Ensure `gh auth status` is logged in with `repo` scope (SSH or HTTPS). |
 
 ---
@@ -650,13 +713,8 @@ setOctocodeToolCaller(async (name, args) => myClient.call(name, args));
 **Other:**
 - `GITHUB_TOKEN` / `GH_TOKEN`, or `gh auth login` — for live GitHub/Octocode authentication. The stdio bridge forwards the CLI token to Octocode as `GH_TOKEN`.
 
-Load a `.env` file into your shell before running:
-```bash
-set -a; source .env; set +a
-```
-(The CLI also self-loads a `.env` at the kit root — next to `package.json` —
-automatically, with explicit environment variables taking precedence. The
-shell snippet above is only needed to run from a different config location.)
+The CLI loads the kit's own `.env` automatically. Explicit environment
+variables take precedence. Use absolute paths for exported bridge variables.
 
 ---
 

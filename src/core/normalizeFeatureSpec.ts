@@ -1,3 +1,4 @@
+import { decodeSync } from "../schemas/schemaHelpers.js";
 import type { FeatureSpec, ProofRequirement } from "../schemas/index.js";
 import { FeatureSpecSchema } from "../schemas/index.js";
 import {
@@ -112,7 +113,7 @@ export function normalizeFeatureSpec(goal: string, hints?: Partial<FeatureSpec>)
     hints?.featureKey ??
     buildFeatureKey(stacks.map((s) => s.token), profile?.key, keyTerms, trimmed);
 
-  const spec: FeatureSpec = FeatureSpecSchema.parse({
+  const spec: FeatureSpec = decodeSync(FeatureSpecSchema, {
     featureKey,
     goal: trimmed,
     feature: hints?.feature ?? draft.feature,

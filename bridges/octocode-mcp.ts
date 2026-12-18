@@ -53,6 +53,8 @@ import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { McpError } from "@modelcontextprotocol/sdk/types.js";
+import { basename, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 
 /**
@@ -114,11 +116,14 @@ export function readBridgeConfig(env: NodeJS.ProcessEnv = process.env): Octocode
   const apiKey = env.RESEARCH_OCTOCODE_API_KEY;
   const url = env.RESEARCH_OCTOCODE_URL;
 
+  // npx reads the nearest package.json before starting the server. A caller's
+  // workspace overrides can kill npm (EOVERRIDE) before the MCP handshake.
+  const npx = /^npx(?:\.cmd)?$/i.test(basename(env.RESEARCH_OCTOCODE_COMMAND ?? ""));
   const config: OctocodeBridgeConfig = {
     transport,
     command: env.RESEARCH_OCTOCODE_COMMAND,
     args,
-    cwd: env.RESEARCH_OCTOCODE_CWD,
+    cwd: env.RESEARCH_OCTOCODE_CWD || (npx ? dirname(fileURLToPath(import.meta.url)) : undefined),
     githubToken: env.GITHUB_TOKEN?.trim() || env.GH_TOKEN?.trim(),
     url,
     apiKey: apiKey && apiKey.trim() !== "" ? apiKey : undefined,
@@ -183,6 +188,24 @@ export function createTransport(
       // Exhaustiveness check; parseTransport already constrains the union.
       throw new ConfigError(`Unsupported transport: ${config.transport as string}`);
     }
+  }
+}
+
+/** A single bounded handshake and tools/list. No search, retries or package install. */
+export async function probeOctocode(env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
+  const config = readBridgeConfig(env);
+  if (config.transport === "stdio" && /^npx(?:\.cmd)?$/i.test(basename(config.command ?? ""))) {
+    config.args = ["--offline", "--no", ...config.args.filter(arg => arg !== "-y" && arg !== "--yes")];
+  }
+  const transport = createTransport(config, env);
+  const client = new Client({ name: config.clientName, version: "0.1.0" });
+  const options = { signal: AbortSignal.timeout(8_000), timeout: 8_000 };
+  try {
+    await client.connect(transport, options);
+    const { tools } = await client.listTools({}, options);
+    return ["ghSearchCode", "ghGetFileContent"].every(name => tools.some(tool => tool.name === name));
+  } finally {
+    await safeClose(client, transport);
   }
 }
 
@@ -277,7 +300,11 @@ export function createOctocodeToolCaller(
           await backoff(attempt, config.baseBackoffMs);
           continue;
         }
-        throw wrap(err, name, `connect failed after ${attempt + 1} attempt(s)`);
+        const reason = config.transport === "stdio"
+          ? "Octocode stdio server closed or could not start. Check RESEARCH_OCTOCODE_COMMAND, _ARGS and _CWD."
+          : "Octocode did not connect. Check RESEARCH_OCTOCODE_URL and server access.";
+        throw wrap(new Error(reason + " Run doctor or start a fresh --mode github run without --resume."),
+          name, `connect failed after ${attempt + 1} attempt(s)`);
       }
 
       try {
@@ -432,7 +459,7 @@ function parseTransport(raw: string | undefined, fallback: OctocodeTransportKind
   const v = raw.trim().toLowerCase();
   if (v === "stdio" || v === "sse" || v === "http") return v;
   throw new ConfigError(
-    `RESEARCH_OCTOCODE_TRANSPORT="${raw}" is invalid; use one of: stdio, sse, http.`,
+    `RESEARCH_OCTOCODE_TRANSPORT is invalid; use one of: stdio, sse, http.`,
   );
 }
 
@@ -467,7 +494,7 @@ function toUrl(raw: string): URL {
   try {
     return new URL(raw);
   } catch {
-    throw new ConfigError(`RESEARCH_OCTOCODE_URL="${raw}" is not a valid URL.`);
+    throw new ConfigError(`RESEARCH_OCTOCODE_URL is not a valid URL.`);
   }
 }
 

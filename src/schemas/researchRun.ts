@@ -1,4 +1,5 @@
-import { z } from "zod";
+import { Schema } from "effect";
+import { mutableArray, mutableStruct, optional, strictNested, withCrossFieldIssues, withDefault } from "./schemaHelpers.js";
 import { FeatureSpecSchema } from "./featureSpec.js";
 import { SearchProbeSchema } from "./searchProbe.js";
 import { CandidateRepoSchema } from "./candidateRepo.js";
@@ -14,143 +15,150 @@ import {
 import { BudgetLedgerSchema, ProbeOutcomeSchema, SearchProbeV2Schema } from "./searchProbeV2.js";
 import { ResearchBriefSchema } from "./researchBrief.js";
 
-export const ArtifactRefSchema = z.object({
-  path: z.string().min(1),
-  kind: z.enum(["research", "plan", "evidence", "checklist", "report"]),
-  createdAt: z.string(),
+export const ArtifactRefSchema = mutableStruct({
+  path: Schema.NonEmptyString,
+  kind: Schema.Literals(["research", "plan", "evidence", "checklist", "report"]),
+  createdAt: Schema.String,
 });
-export type ArtifactRef = z.infer<typeof ArtifactRefSchema>;
+export type ArtifactRef = Schema.Schema.Type<typeof ArtifactRefSchema>;
 
-export const EvidenceOriginSchema = z.enum([
+export const EvidenceOriginSchema = Schema.Literals([
   "repository_observation",
   "synthetic_mock",
   "legacy_unvalidated",
 ]);
 
-export const RepoQuestionAnswerSchema = z.object({
-  question: z.string(),
-  answer: z.string(),
-  evidence: z.array(EvidenceAnchorSchema),
-  confidence: z.number().min(0).max(1),
-  verified: z.boolean(),
+export const RepoQuestionAnswerSchema = mutableStruct({
+  question: Schema.String,
+  answer: Schema.String,
+  evidence: mutableArray(EvidenceAnchorSchema),
+  confidence: Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 })),
+  verified: Schema.Boolean,
 });
-export type RepoQuestionAnswer = z.infer<typeof RepoQuestionAnswerSchema>;
+export type RepoQuestionAnswer = Schema.Schema.Type<typeof RepoQuestionAnswerSchema>;
 
-export const ImplementationMapSchema = z.object({
-  dependencies: z.array(z.string()),
-  files: z.array(
-    z.object({
-      path: z.string(),
-      role: z.string(),
-      keyExports: z.array(z.string()).optional(),
-      evidence: z.array(EvidenceAnchorSchema),
+export const ImplementationMapSchema = mutableStruct({
+  dependencies: mutableArray(Schema.String),
+  files: mutableArray(
+    mutableStruct({
+      path: Schema.String,
+      role: Schema.String,
+      keyExports: optional(mutableArray(Schema.String)),
+      evidence: mutableArray(EvidenceAnchorSchema),
     }),
   ),
-  serverFlow: z.array(z.string()),
-  clientFlow: z.array(z.string()),
-  environmentVariables: z.array(z.string()),
-  routeProtection: z.array(z.string()).optional(),
-  tests: z.array(z.string()).optional(),
-  pitfalls: z.array(z.string()),
+  serverFlow: mutableArray(Schema.String),
+  clientFlow: mutableArray(Schema.String),
+  environmentVariables: mutableArray(Schema.String),
+  routeProtection: optional(mutableArray(Schema.String)),
+  tests: optional(mutableArray(Schema.String)),
+  pitfalls: mutableArray(Schema.String),
 });
-export type ImplementationMap = z.infer<typeof ImplementationMapSchema>;
+export type ImplementationMap = Schema.Schema.Type<typeof ImplementationMapSchema>;
 
-export const RepoPatternExplanationSchema = z.object({
-  repo: z.string(),
-  evidencePolicyVersion: EvidencePolicyVersionSchema.optional(),
-  evidenceOrigin: EvidenceOriginSchema.optional(),
-  source: z.enum(["deepwiki", "octocode_fallback", "hybrid", "mock"]),
-  freshness: z
-    .object({
-      checkedAt: z.string(),
-      lastIndexedAt: z.string().optional(),
-      indexedCommit: z.string().optional(),
-      stale: z.boolean().optional(),
-    })
-    .optional(),
-  answers: z.array(RepoQuestionAnswerSchema),
+export const RepoPatternExplanationSchema = mutableStruct({
+  repo: Schema.String,
+  evidencePolicyVersion: optional(EvidencePolicyVersionSchema),
+  evidenceOrigin: optional(EvidenceOriginSchema),
+  source: Schema.Literals(["deepwiki", "octocode_fallback", "hybrid", "mock"]),
+  freshness: optional(mutableStruct({
+    checkedAt: Schema.String,
+    lastIndexedAt: optional(Schema.String),
+    indexedCommit: optional(Schema.String),
+    stale: optional(Schema.Boolean),
+  })),
+  answers: mutableArray(RepoQuestionAnswerSchema),
   implementationMap: ImplementationMapSchema,
-  warnings: z.array(z.string()),
+  warnings: mutableArray(Schema.String),
 });
-export type RepoPatternExplanation = z.infer<typeof RepoPatternExplanationSchema>;
+export type RepoPatternExplanation = Schema.Schema.Type<typeof RepoPatternExplanationSchema>;
 
-export const RepoExplanationResultSchema = z.discriminatedUnion("status", [
-  z.object({ repo: z.string().min(1), status: z.literal("succeeded"), explanation: RepoPatternExplanationSchema }),
-  z.object({ repo: z.string().min(1), status: z.literal("failed"), error: z.string().min(1), errorClass: z.string().optional() }),
-]);
-export type RepoExplanationResult = z.infer<typeof RepoExplanationResultSchema>;
+export const RepoExplanationResultSchema = Schema.Union([
+  mutableStruct({ repo: Schema.NonEmptyString, status: Schema.Literal("succeeded"), explanation: RepoPatternExplanationSchema }),
+  mutableStruct({ repo: Schema.NonEmptyString, status: Schema.Literal("failed"), error: Schema.NonEmptyString, errorClass: optional(Schema.String) }),
+]).pipe(Schema.toTaggedUnion("status"));
+export type RepoExplanationResult = Schema.Schema.Type<typeof RepoExplanationResultSchema>;
 
 /** Mirrors schemas/research_run.schema.json. */
-const ResearchRunBaseSchema = z.object({
-  id: z.string().min(1),
-  evidencePolicyVersion: EvidencePolicyVersionSchema.optional(),
-  evidenceOrigin: EvidenceOriginSchema.optional(),
-  providerName: EvidenceProviderNameSchema.optional(),
-  createdAt: z.string(),
-  goal: z.string(),
+const ResearchRunBaseSchema = mutableStruct({
+  id: Schema.NonEmptyString,
+  evidencePolicyVersion: optional(EvidencePolicyVersionSchema),
+  evidenceOrigin: optional(EvidenceOriginSchema),
+  providerName: optional(EvidenceProviderNameSchema),
+  createdAt: Schema.String,
+  goal: Schema.String,
   featureSpec: FeatureSpecSchema,
-  probes: z.array(SearchProbeSchema),
-  candidates: z.array(CandidateRepoSchema),
-  scoredCandidates: z.array(ScoredCandidateSchema),
-  selectedRepos: z.array(z.string()),
-  explanations: z.array(RepoPatternExplanationSchema).default([]),
-  artifacts: z.array(ArtifactRefSchema),
-  warnings: z.array(z.string()),
+  probes: mutableArray(SearchProbeSchema),
+  candidates: mutableArray(CandidateRepoSchema),
+  scoredCandidates: mutableArray(ScoredCandidateSchema),
+  selectedRepos: mutableArray(Schema.String),
+  explanations: withDefault(mutableArray(RepoPatternExplanationSchema), []),
+  artifacts: mutableArray(ArtifactRefSchema),
+  warnings: mutableArray(Schema.String),
 });
 
-export const ResearchRunV2Schema = ResearchRunBaseSchema.extend({
-  schemaVersion: z.literal(2),
-  evidencePolicyVersion: z.literal("phase2_claim_evidence_v2"),
-  parentRunId: z.string().min(1).optional(),
-  providerName: EvidenceProviderNameSchema,
-  observations: z.array(SourceObservationSchema),
-  assessments: z.array(ClaimAssessmentSchema),
-  coverage: z.array(QuestionCoverageSchema),
-  outcome: RunOutcomeSchema,
-  candidateStates: z.array(CandidateStateSchema),
-  explanationResults: z.array(RepoExplanationResultSchema),
-  brief: ResearchBriefSchema.optional(),
-  probesV2: z.array(SearchProbeV2Schema).optional(),
-  compiledProbes: z.array(SearchProbeV2Schema).optional(),
-  probeOutcomes: z.array(ProbeOutcomeSchema).optional(),
-  budgetLedger: BudgetLedgerSchema.optional(),
-}).superRefine((run, ctx) => {
-  if (run.brief !== undefined) {
-    for (const key of ["probeOutcomes", "budgetLedger"] as const) {
-      if (run[key] === undefined) ctx.addIssue({ code: z.ZodIssueCode.custom, path: [key], message: `Required when brief is present` });
-    }
-  }
-});
-export type ResearchRunV2 = z.infer<typeof ResearchRunV2Schema>;
+const RunBriefSchema = strictNested(ResearchBriefSchema);
 
-export const ResearchRunSchema = ResearchRunBaseSchema.extend({
-  schemaVersion: z.literal(2).optional(),
-  observations: z.array(SourceObservationSchema).optional(),
-  assessments: z.array(ClaimAssessmentSchema).optional(),
-  coverage: z.array(QuestionCoverageSchema).optional(),
-  outcome: RunOutcomeSchema.optional(),
-  candidateStates: z.array(CandidateStateSchema).optional(),
-  explanationResults: z.array(RepoExplanationResultSchema).optional(),
-  brief: ResearchBriefSchema.optional(),
-  probesV2: z.array(SearchProbeV2Schema).optional(),
-  compiledProbes: z.array(SearchProbeV2Schema).optional(),
-  probeOutcomes: z.array(ProbeOutcomeSchema).optional(),
-  budgetLedger: BudgetLedgerSchema.optional(),
-}).superRefine((run, ctx) => {
-  if (run.schemaVersion !== 2) return;
-  for (const key of ["observations", "assessments", "coverage", "outcome", "candidateStates", "explanationResults"] as const) {
-    if (run[key] === undefined) ctx.addIssue({ code: z.ZodIssueCode.custom, path: [key], message: `Required for schemaVersion 2` });
-  }
-  if (run.evidencePolicyVersion !== "phase2_claim_evidence_v2") {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["evidencePolicyVersion"], message: "Version 2 runs require the v2 evidence policy" });
-  }
+export const ResearchRunV2Schema = withCrossFieldIssues(
+  ResearchRunBaseSchema.pipe(Schema.fieldsAssign(mutableStruct({
+    schemaVersion: Schema.Literal(2),
+    evidencePolicyVersion: Schema.Literal("phase2_claim_evidence_v2"),
+    parentRunId: optional(Schema.NonEmptyString),
+    providerName: EvidenceProviderNameSchema,
+    observations: mutableArray(SourceObservationSchema),
+    assessments: mutableArray(ClaimAssessmentSchema),
+    coverage: mutableArray(QuestionCoverageSchema),
+    outcome: RunOutcomeSchema,
+    candidateStates: mutableArray(CandidateStateSchema),
+    explanationResults: mutableArray(RepoExplanationResultSchema),
+    brief: optional(RunBriefSchema),
+    probesV2: optional(mutableArray(SearchProbeV2Schema)),
+    compiledProbes: optional(mutableArray(SearchProbeV2Schema)),
+    probeOutcomes: optional(mutableArray(ProbeOutcomeSchema)),
+    budgetLedger: optional(BudgetLedgerSchema),
+  }).fields)),
+  briefRunIssues,
+);
+export type ResearchRunV2 = Schema.Schema.Type<typeof ResearchRunV2Schema>;
+
+export const ResearchRunSchema = withCrossFieldIssues(
+  ResearchRunBaseSchema.pipe(Schema.fieldsAssign(mutableStruct({
+    schemaVersion: optional(Schema.Literal(2)),
+    observations: optional(mutableArray(SourceObservationSchema)),
+    assessments: optional(mutableArray(ClaimAssessmentSchema)),
+    coverage: optional(mutableArray(QuestionCoverageSchema)),
+    outcome: optional(RunOutcomeSchema),
+    candidateStates: optional(mutableArray(CandidateStateSchema)),
+    explanationResults: optional(mutableArray(RepoExplanationResultSchema)),
+    brief: optional(RunBriefSchema),
+    probesV2: optional(mutableArray(SearchProbeV2Schema)),
+    compiledProbes: optional(mutableArray(SearchProbeV2Schema)),
+    probeOutcomes: optional(mutableArray(ProbeOutcomeSchema)),
+    budgetLedger: optional(BudgetLedgerSchema),
+  }).fields)),
+  (run) => {
+    if (run.schemaVersion !== 2) return [];
+    const issues: Schema.FilterIssue[] = [];
+    for (const key of ["observations", "assessments", "coverage", "outcome", "candidateStates", "explanationResults"] as const) {
+      if (run[key] === undefined) issues.push({ path: [key], issue: "Required for schemaVersion 2" });
+    }
+    if (run.evidencePolicyVersion !== "phase2_claim_evidence_v2") {
+      issues.push({ path: ["evidencePolicyVersion"], issue: "Version 2 runs require the v2 evidence policy" });
+    }
+    return [...issues, ...briefRunIssues(run)];
+  },
+);
+export type ResearchRun = Schema.Schema.Type<typeof ResearchRunSchema>;
+
+function briefRunIssues(run: { brief?: unknown; probeOutcomes?: unknown; budgetLedger?: unknown }): Schema.FilterIssue[] {
+  const issues: Schema.FilterIssue[] = [];
   if (run.brief !== undefined) {
     for (const key of ["probeOutcomes", "budgetLedger"] as const) {
-      if (run[key] === undefined) ctx.addIssue({ code: z.ZodIssueCode.custom, path: [key], message: `Required when brief is present` });
+      if (run[key] === undefined) issues.push({ path: [key], issue: "Required when brief is present" });
     }
   }
-});
-export type ResearchRun = z.infer<typeof ResearchRunSchema>;
+  return issues;
+}
 
 export type DetectedRunVersion = "v1" | "v2" | "unknown";
 

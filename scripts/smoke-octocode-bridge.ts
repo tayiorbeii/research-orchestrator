@@ -27,36 +27,7 @@
  */
 import { OCTOCODE_BRIDGE_ENV, loadOctocodeToolCallerFromEnv } from "../src/adapters/bridge.js";
 import { normalizeSearchResponse } from "../src/adapters/OctocodeEvidenceProvider.js";
-import { existsSync, readFileSync } from "node:fs";
-import { dirname, isAbsolute, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-
-/**
- * Load the kit's own `.env` exactly like the CLI does, so the smoke test works
- * from a bare shell without `set -a; source .env`. Explicit env vars win.
- */
-function loadKitEnv(): void {
-  try {
-    const kitRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-    const envPath = resolve(kitRoot, ".env");
-    if (!existsSync(envPath)) return;
-    for (const rawLine of readFileSync(envPath, "utf8").split("\n")) {
-      const line = rawLine.trim();
-      if (!line || line.startsWith("#")) continue;
-      const eq = line.indexOf("=");
-      if (eq <= 0) continue;
-      const key = line.slice(0, eq).trim();
-      let value = line.slice(eq + 1).trim();
-      if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
-        value = value.slice(1, -1);
-      }
-      if (key.endsWith("_BRIDGE") && value && !isAbsolute(value)) value = resolve(kitRoot, value);
-      if (!(key in process.env)) process.env[key] = value;
-    }
-  } catch {
-    // Missing or unreadable .env is not an error; explicit env vars still work.
-  }
-}
+import { loadKitEnv } from "../src/kitEnv.js";
 
 loadKitEnv();
 
@@ -71,7 +42,7 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  console.error(`[smoke] bridge loaded from ${bridgePath}`);
+  console.error("[smoke] bridge loaded");
   console.error("[smoke] calling ghSearchCode ...");
 
   const raw = (await caller("ghSearchCode", {

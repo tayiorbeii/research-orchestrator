@@ -1,5 +1,5 @@
-import type { CandidateRepo, EvidenceAnchor, FeatureSpec } from "../schemas/index.js";
-import type { EvidenceProvider } from "../adapters/EvidenceProvider.js";
+import type { CandidateRepo, EvidenceAnchor, FeatureSpec, ProofRequirement } from "../schemas/index.js";
+import type { EvidenceProvider, FileEvidence, FileReadRequest } from "./ports/EvidenceProvider.js";
 import { EVIDENCE_POLICY_VERSION } from "./evidencePolicy.js";
 import { createHash } from "node:crypto";
 import type { SourceObservation } from "../schemas/researchContracts.js";
@@ -7,6 +7,7 @@ import type { SourceObservationKind } from "../schemas/researchContracts.js";
 import { selectSourceReads, type SourceRead } from "./sourceSelection.js";
 import type { UntouchedSource } from "./sourceSelection.js";
 import { redactObject } from "./redact.js";
+import { QUOTATION_SIGNAL_WINDOW_LINES } from "./assessment/types.js";
 
 export interface CollectedEvidence {
   anchors: EvidenceAnchor[];
@@ -15,6 +16,26 @@ export interface CollectedEvidence {
   /** Ordered source selection, including the observation that motivated a follow-up read. */
   readPlan: SourceRead[];
   untouched: UntouchedSource[];
+}
+
+/**
+ * What a read is looking for. This is all evidence collection needs to know
+ * about a request: the facts to find (as signal lists), which files the caller
+ * expects to matter, and ecosystem hints for ranking configuration files.
+ */
+export interface ProofTargets {
+  goal: string;
+  goalKind: "application" | "research";
+  requirements: readonly ProofRequirement[];
+  /** Paths the caller expects; they only prioritize paths already matched. */
+  likelyFiles: readonly string[];
+  ecosystem: readonly string[];
+  /** Extra docs-only signals for application goals. */
+  requiredConcepts: readonly string[];
+}
+
+export function proofTargetsFromFeatureSpec(spec: FeatureSpec): ProofTargets {
+  return { goal: spec.goal, goalKind: spec.goalKind, requirements: spec.proofRequirements, likelyFiles: spec.likelyFiles, ecosystem: spec.stack, requiredConcepts: spec.requiredConcepts };
 }
 
 const DOCS_PATH_PATTERN = /(^|\/)readme(\.|$)|\.mdx?$|(^|\/)docs\//i;
@@ -28,46 +49,60 @@ const MANIFEST_PATH_PATTERN =
  * Documentation is partial context for application goals, but may be proved
  * evidence for research requirements where docs are the authoritative source.
  */
+export interface CollectEvidenceOptions {
+  allowedSourceKinds?: readonly SourceObservationKind[];
+  /** Read exactly these paths instead of the candidate's matched paths (a follow-up pass). */
+  paths?: readonly string[];
+  /** Ids continue after observations/anchors already recorded for this repository. */
+  observationOffset?: number;
+  onFileRead?: (file: FileEvidence, request: FileReadRequest) => void;
+  anchorOffset?: number;
+}
+
 export async function collectEvidence(
   provider: EvidenceProvider,
-  spec: FeatureSpec,
+  spec: FeatureSpec | ProofTargets,
   candidate: CandidateRepo,
   now: () => Date = () => new Date(),
-  options: { allowedSourceKinds?: readonly SourceObservationKind[] } = {},
+  options: CollectEvidenceOptions = {},
 ): Promise<CollectedEvidence> {
+  const targets = "proofRequirements" in spec ? proofTargetsFromFeatureSpec(spec) : spec;
   const anchors: EvidenceAnchor[] = [];
   const observations: SourceObservation[] = [];
   const warnings: string[] = [];
   const untouched: UntouchedSource[] = [];
-  let counter = 0;
+  let counter = options.anchorOffset ?? 0;
+  const nextSequence = () => (options.observationOffset ?? 0) + observations.length + 1;
 
   // Match HybridRepoExplainer's existing per-repo ceiling while leaving room
   // for bounded config/workflow references when the tree yielded fewer paths.
-  const readBudget = Math.max(12, candidate.matchedPaths.length);
+  // An explicit follow-up path set is read as-is, with no reference following.
+  const authorized = options.paths ?? candidate.matchedPaths;
+  const readBudget = options.paths ? options.paths.length : Math.max(12, candidate.matchedPaths.length);
   const initialSelection = selectSourceReads({
-    question: spec.goal,
-    obligations: spec.proofRequirements.map((requirement) => requirement.description),
-    exactHits: candidate.matchedPaths,
+    question: targets.goal,
+    obligations: targets.requirements.map((requirement) => requirement.description),
+    exactHits: authorized,
     // The candidate's matched paths define the authorized read set here; use
     // likely paths only to prioritize entries already present in that set.
-    callerPaths: spec.likelyFiles.filter((path) => !path.includes("*") && candidate.matchedPaths.includes(path)),
-    ecosystem: spec.stack,
+    callerPaths: targets.likelyFiles.filter((path) => !path.includes("*") && authorized.includes(path)),
+    ecosystem: targets.ecosystem,
     budget: { total: readBudget, perRepo: readBudget },
   });
   const pathsToRead: SourceRead[] = [...initialSelection.reads];
-  let pinnedRevision: string | undefined;
+  let pinnedRevision = /^[a-f0-9]{40}$/i.test(candidate.defaultBranch ?? "") ? candidate.defaultBranch : undefined;
   let revisionLimitation: string | undefined;
-  if (pathsToRead.some((read) => !/^issues\/\d+$/.test(read.path)) && provider.searchCapabilities?.().revisionPinning && provider.resolveRevision) {
-    if (!candidate.defaultBranch && provider.name !== "mock") {
-      revisionLimitation = "The repository default branch is unknown; no revision was fabricated.";
-    } else {
-      try {
-        const resolution = await provider.resolveRevision({ repo: candidate.repo, ref: candidate.defaultBranch });
-        if ("sha" in resolution && /^[a-f0-9]{40}$/i.test(resolution.sha)) pinnedRevision = resolution.sha;
-        else revisionLimitation = "The provider could not pin this repository revision; evidence may reflect a moving default branch.";
-      } catch {
-        revisionLimitation = "The provider could not pin this repository revision; evidence may reflect a moving default branch.";
-      }
+  if (!pinnedRevision && pathsToRead.some((read) => !/^issues\/\d+$/.test(read.path)) && provider.searchCapabilities?.().revisionPinning && provider.resolveRevision) {
+    // The resolver decides what it can pin: a missing default branch (search
+    // metadata rarely carries one) is its problem to look up or to report.
+    try {
+      const resolution = await provider.resolveRevision({ repo: candidate.repo, ref: candidate.defaultBranch });
+      if ("sha" in resolution && /^[a-f0-9]{40}$/i.test(resolution.sha)) pinnedRevision = resolution.sha;
+      else revisionLimitation = "unavailableReason" in resolution && resolution.unavailableReason
+        ? `The provider could not pin this repository revision (${resolution.unavailableReason}); evidence may reflect a moving default branch.`
+        : "The provider could not pin this repository revision; evidence may reflect a moving default branch.";
+    } catch {
+      revisionLimitation = "The provider could not pin this repository revision; evidence may reflect a moving default branch.";
     }
     if (revisionLimitation) warnings.push(`revision limitation: ${candidate.repo}: ${revisionLimitation}`);
   }
@@ -91,7 +126,7 @@ export async function collectEvidence(
         const excerpt = safeIssue.body;
         const lines = excerpt.split("\n");
         const observation: SourceObservation = {
-          id: `obs_${candidate.owner}_${candidate.name}_${observations.length + 1}`,
+          id: `obs_${candidate.owner}_${candidate.name}_${nextSequence()}`,
           kind: "issue_proposal", repo: candidate.repo, url: issue.url, path: `issues/${issue.number}`,
           issueState: issue.state, revisionStatus: "moving_ref", excerpt,
           contentHash: createHash("sha256").update(excerpt).digest("hex"), startLine: 1,
@@ -99,7 +134,7 @@ export async function collectEvidence(
           retrievalMethod: "getIssue", readStatus: "complete", origin: provider.name === "mock" ? "synthetic" : "engine",
           ...(excerpt !== issue.body ? { redacted: true, redactionNotes: ["Issue content was structurally redacted before storage."] } : {}),
         };
-        for (const req of spec.proofRequirements) {
+        for (const req of targets.requirements) {
           const hits = findSignalHits(lines, req.signals, 1);
           for (const hit of hits) {
             counter += 1;
@@ -128,17 +163,19 @@ export async function collectEvidence(
     let fileProvider = provider.name;
     let file: Awaited<ReturnType<EvidenceProvider["getFile"]>> | undefined;
     try {
-      file = await provider.getFile({ repo: candidate.repo, path, ref: requestedRef });
+      const request = { repo: candidate.repo, path, ref: requestedRef };
+      file = await provider.getFile(request);
+      options.onFileRead?.(file, request);
       fileProvider = file.provider;
       if (file.unavailableReason || file.readStatus === "unavailable") {
-        observations.push(observation(candidate, path, file, file.content, "unavailable", observations.length + 1, now, pinnedRevision));
+        observations.push(observation(candidate, path, file, file.content, "unavailable", nextSequence(), now, pinnedRevision));
         warnings.push(
           `missingProof: ${candidate.repo}:${path} could not be read (${file.unavailableReason ?? "provider marked the source unavailable"}).`,
         );
         continue;
       }
       if (file.path !== path) {
-        observations.push(observation(candidate, path, file, file.content, "partial", observations.length + 1, now, pinnedRevision));
+        observations.push(observation(candidate, path, file, file.content, "partial", nextSequence(), now, pinnedRevision));
         warnings.push(
           `missingProof: ${candidate.repo}:${path} returned content for a different path (${file.path}); no quotation support was recorded.`,
         );
@@ -147,7 +184,7 @@ export async function collectEvidence(
       content = file.content;
     } catch (error) {
       observations.push({
-        id: `obs_${candidate.owner}_${candidate.name}_${observations.length + 1}`,
+        id: `obs_${candidate.owner}_${candidate.name}_${nextSequence()}`,
         kind: "repository_file", repo: candidate.repo, path,
         requestedRevision: requestedRef,
         ...(pinnedRevision ? { resolvedRevision: pinnedRevision } : {}),
@@ -161,12 +198,12 @@ export async function collectEvidence(
       continue;
     }
     if (content === undefined) {
-      observations.push(observation(candidate, path, file, undefined, "unavailable", observations.length + 1, now));
+      observations.push(observation(candidate, path, file, undefined, "unavailable", nextSequence(), now));
       warnings.push(`missingProof: ${candidate.repo}:${path} returned no content.`);
       continue;
     }
 
-    const sourceObservation = observation(candidate, path, file, content, inferredReadStatus(file), observations.length + 1, now, pinnedRevision);
+    const sourceObservation = observation(candidate, path, file, content, inferredReadStatus(file), nextSequence(), now, pinnedRevision);
     observations.push(sourceObservation);
 
     const remaining = readBudget - pathsToRead.length;
@@ -196,8 +233,8 @@ export async function collectEvidence(
     const isDocs = DOCS_PATH_PATTERN.test(path);
     const isManifest = MANIFEST_PATH_PATTERN.test(path);
 
-    for (const req of spec.proofRequirements) {
-      const isResearchProof = spec.goalKind === "research" && req.key !== "dependency_proof";
+    for (const req of targets.requirements) {
+      const isResearchProof = targets.goalKind === "research" && req.key !== "dependency_proof";
       // Dependency proof must come from a dependency manifest, not incidental imports.
       if (req.key === "dependency_proof" && !isManifest) continue;
       // Non-dependency application proofs must come from source, not manifests.
@@ -206,9 +243,8 @@ export async function collectEvidence(
       // authoritative evidence of behavior.
       if (req.key === "behavior_proof" && isManifest) continue;
 
-      const signals = isDocs && !isResearchProof ? [...req.signals, ...spec.requiredConcepts] : req.signals;
-      const hitLimit = content.length > (isManifest ? 16_384 : 8_192) ? 25 : 1;
-      const hits = findSignalHits(lines, signals, file.startLine ?? 1, hitLimit).filter(
+      const signals = isDocs && !isResearchProof ? [...req.signals, ...targets.requiredConcepts] : req.signals;
+      const hits = findSignalHits(lines, signals, file.startLine ?? 1).filter(
         (hit) => req.key !== "existence_proof" || candidateRepresentsSignal(candidate, hit.signal),
       );
       if (hits.length === 0) continue;
@@ -240,13 +276,11 @@ export async function collectEvidence(
         sourceObservation.anchor = anchors[anchors.length - 1];
       }
     }
-    const compacted = compactLargeObservation(sourceObservation, anchors, lines, file.startLine ?? 1, isManifest);
-    // One source read may establish several independent facts. Keep each
-    // contiguous region as its own observation; never join unrelated lines.
-    Object.assign(sourceObservation, compacted[0]);
-    for (const window of compacted.slice(1)) {
-      observations.push({ ...window, id: `obs_${candidate.owner}_${candidate.name}_${observations.length + 1}` });
-    }
+    // One read can establish facts for several questions. Each hit cluster stays
+    // its own observation (original line numbers, own hash); the densest leads.
+    const windows = compactLargeObservation(sourceObservation, anchors, lines, file.startLine ?? 1, isManifest);
+    Object.assign(sourceObservation, windows[0]);
+    for (const window of windows.slice(1)) observations.push({ ...window, id: `obs_${candidate.owner}_${candidate.name}_${nextSequence()}` });
   }
 
   return { anchors: dedupeAnchors(anchors), observations, warnings, readPlan: pathsToRead, untouched };
@@ -290,6 +324,24 @@ function resolveRelativePath(sourcePath: string, target: string): string | undef
   return normalized.join("/") || undefined;
 }
 
+/** Whole files up to this size are kept; larger ones are cut to their hit clusters. */
+const WHOLE_FILE_EXCERPT_BYTES = 8_192;
+const WHOLE_MANIFEST_EXCERPT_BYTES = 16_384;
+/** A cluster stops growing here so a dense file cannot return itself whole. */
+const MAX_CLUSTER_LINES = 80;
+/** Most windows one file may keep; the densest clusters win the slots. */
+const MAX_WINDOWS_PER_FILE = 6;
+
+/**
+ * Cut a large file down to the lines an assessor can use. Every hit gets a
+ * window as wide as the quotation policy's co-occurrence window and touching
+ * windows merge into clusters. Each cluster becomes its own observation, so
+ * questions that share a file do not starve each other; the cluster stating
+ * the most distinct signals comes first (it keeps the original observation's
+ * slot), the rest follow in file order. Windows are never joined: a window
+ * is an exact slice with its own line range and hash, so unrelated regions
+ * cannot combine into code the file does not contain.
+ */
 function compactLargeObservation(
   source: SourceObservation,
   anchors: EvidenceAnchor[],
@@ -298,7 +350,7 @@ function compactLargeObservation(
   isManifest: boolean,
 ): SourceObservation[] {
   const text = source.excerpt;
-  if (text === undefined || text.length <= 8_192 || (isManifest && text.length <= 16_384)) return [source];
+  if (text === undefined || text.length <= WHOLE_FILE_EXCERPT_BYTES || (isManifest && text.length <= WHOLE_MANIFEST_EXCERPT_BYTES)) return [source];
   const relevantAnchors = anchors.filter((anchor) => anchor.repo === source.repo && anchor.path === source.path);
   if (relevantAnchors.length === 0) {
     delete source.excerpt;
@@ -308,25 +360,41 @@ function compactLargeObservation(
     delete source.anchor;
     return [source];
   }
-  const windows: { start: number; end: number }[] = [];
-  const lineNumbers = [...new Set(relevantAnchors.map((anchor) => anchor.startLine ?? firstLine))].sort((a, b) => a - b);
-  for (const line of lineNumbers) {
-    // Preserve nearby signals together while bounding dense regions. Separate
-    // windows retain their original line numbers and revision provenance.
-    const start = Math.max(firstLine, line - 12);
-    const end = Math.min(firstLine + lines.length - 1, line + 12);
-    const previous = windows.at(-1);
-    if (previous && start <= previous.end + 1 && end - previous.start <= 80) previous.end = Math.max(previous.end, end);
-    else windows.push({ start, end });
+  const lastLine = firstLine + lines.length - 1;
+  const window = QUOTATION_SIGNAL_WINDOW_LINES;
+  const hits = relevantAnchors
+    .map((anchor) => ({ line: anchor.startLine ?? firstLine, signal: anchor.matchedSignal?.toLowerCase() ?? "" }))
+    .sort((left, right) => left.line - right.line);
+  const clusters: Array<{ start: number; end: number; signals: Set<string>; hits: number }> = [];
+  for (const hit of hits) {
+    const start = Math.max(firstLine, hit.line - window);
+    const end = Math.min(lastLine, hit.line + window);
+    const last = clusters.at(-1);
+    if (last && start <= last.end + 1 && end - last.start <= MAX_CLUSTER_LINES) {
+      last.end = Math.max(last.end, end);
+      last.signals.add(hit.signal);
+      last.hits += 1;
+    } else clusters.push({ start, end, signals: new Set([hit.signal]), hits: 1 });
   }
-  return windows.map(({ start, end }) => {
+  const ranked = [...clusters].sort((left, right) =>
+    right.signals.size - left.signals.size || right.hits - left.hits || left.start - right.start).slice(0, MAX_WINDOWS_PER_FILE);
+  const kept = [ranked[0]!, ...ranked.slice(1).sort((left, right) => left.start - right.start)];
+  const retainedAnchors = new Set<EvidenceAnchor>();
+  const windows = kept.map(({ start, end }) => {
     const excerpt = lines.slice(start - firstLine, end - firstLine + 1).join("\n");
+    const inside = relevantAnchors.filter((anchor) => anchor.startLine !== undefined && anchor.startLine >= start && anchor.startLine <= end);
+    for (const anchor of inside) retainedAnchors.add(anchor);
     return {
       ...source, excerpt, startLine: start, endLine: end,
       contentHash: createHash("sha256").update(excerpt).digest("hex"),
-      anchor: relevantAnchors.find((anchor) => anchor.startLine !== undefined && anchor.startLine >= start && anchor.startLine <= end),
+      anchor: inside.at(-1),
     };
   });
+  for (let index = anchors.length - 1; index >= 0; index -= 1) {
+    const anchor = anchors[index]!;
+    if (anchor.repo === source.repo && anchor.path === source.path && !retainedAnchors.has(anchor)) anchors.splice(index, 1);
+  }
+  return windows;
 }
 
 function inferredReadStatus(file: Awaited<ReturnType<EvidenceProvider["getFile"]>>): SourceObservation["readStatus"] {
@@ -376,7 +444,10 @@ interface SignalHit {
   signal: string;
 }
 
-function findSignalHits(lines: string[], signals: string[], firstLine = 1, hitLimit = 1): SignalHit[] {
+/** Hits per signal kept for excerpt windowing; anchors are deduped to one per signal later. */
+const MAX_HITS_PER_SIGNAL = 25;
+
+function findSignalHits(lines: string[], signals: string[], firstLine = 1): SignalHit[] {
   const hits: SignalHit[] = [];
   const seen = new Set<string>();
   for (const signal of signals) {
@@ -384,9 +455,9 @@ function findSignalHits(lines: string[], signals: string[], firstLine = 1, hitLi
     if (!normalized || seen.has(normalized)) continue;
     seen.add(normalized);
     let found = 0;
-    for (let idx = 0; idx < lines.length && found < hitLimit; idx += 1) {
-      if (!lineHasSignal(lines[idx]!, signal)) continue;
-      hits.push({ line: firstLine + idx, text: lines[idx]!.trim(), signal });
+    for (let index = 0; index < lines.length && found < MAX_HITS_PER_SIGNAL; index += 1) {
+      if (!lineHasSignal(lines[index]!, signal)) continue;
+      hits.push({ line: firstLine + index, text: lines[index]!.trim(), signal });
       found += 1;
     }
   }

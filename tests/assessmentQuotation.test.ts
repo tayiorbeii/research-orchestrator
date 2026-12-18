@@ -1,3 +1,4 @@
+import { safeDecodeStrict } from "../src/schemas/schemaHelpers.js";
 import { describe, expect, it } from "vitest";
 import { claimAssessorRegistry, type ClaimSpec } from "../src/core/assessment/types.js";
 import type { SourceObservation } from "../src/schemas/researchContracts.js";
@@ -35,9 +36,9 @@ describe("same-subject quotation targets", () => {
       expect(assess({ ...claim, target: { ...target, path: undefined } }, [source]).status).not.toBe("supported");
       expect(assess({ ...claim, target: { ...target, path: "tests/*.ts" } }, [source]).status).not.toBe("supported");
     }
-    expect(BriefFactSchema.safeParse({ kind: "quotation", signals: ["expect"], claimScope: "tested" }).success).toBe(false);
-    expect(BriefFactSchema.safeParse({ kind: "quotation", path: "tests/*.ts", signals: ["expect"], claimScope: "tested" }).success).toBe(false);
-    expect(BriefFactSchema.safeParse({ kind: "quotation", path: "tests/clock.test.ts", signals: ["expect"], claimScope: "tested" }).success).toBe(true);
+    expect(safeDecodeStrict(BriefFactSchema, { kind: "quotation", signals: ["expect"], claimScope: "tested" })._tag).toBe("Failure");
+    expect(safeDecodeStrict(BriefFactSchema, { kind: "quotation", path: "tests/*.ts", signals: ["expect"], claimScope: "tested" })._tag).toBe("Failure");
+    expect(safeDecodeStrict(BriefFactSchema, { kind: "quotation", path: "tests/clock.test.ts", signals: ["expect"], claimScope: "tested" })._tag).toBe("Success");
     expect(assess({ ...claim, target: { kind: "quotation", path: "src/auth.ts", signals: ["auth"], claimScope: "tested" } }, [observation("runtime", "auth()")]).status).not.toBe("supported");
   });
 
@@ -58,6 +59,27 @@ describe("same-subject quotation targets", () => {
     expect(assess({ ...claim, assertion: "implemented: auth", target: { kind: "quotation", path: "CHANGELOG.md", signals: ["auth", "provider"], claimScope: "implemented" } }, [changelog]).status).toBe("not_assessed");
     expect(assess({ ...claim, assertion: "auth was advertised", target: { kind: "quotation", path: "CHANGELOG.md", signals: ["auth", "provider"], claimScope: "advertised" } }, [changelog]).status).toBe("supported");
     expect(assess({ ...claim, target: { kind: "quotation", path: "CHANGELOG.md", signals: ["auth", "provider"] } }, [changelog]).status).toBe("unsupported");
+  });
+
+  it("treats deployment and configuration files as implementation sources", () => {
+    // idla q1: datawranglerai's Dockerfile says FROM docker.n8n.io/n8nio/n8n:latest and was reported "No observation was available".
+    const assess = claimAssessorRegistry.exact_source_quotation!;
+    const image = (path: string) => ({ ...claim, assertion: "implemented: n8n image", target: { kind: "quotation" as const, signals: ["docker.n8n.io/n8nio/n8n"], claimScope: "implemented" as const } });
+    for (const path of ["Dockerfile", "deploy/Dockerfile.prod", "docker-compose.yml", "compose.yaml", "k8s/n8n.yaml", "infra/main.tf", "scripts/start.sh", ".env.example", "workflows/support.json"]) {
+      expect(assess(image(path), [observation(path, "FROM docker.n8n.io/n8nio/n8n:latest", path)]).status, path).toBe("supported");
+    }
+    for (const path of ["README.md", "docs/compose.yaml", "package-lock.json"]) {
+      expect(assess(image(path), [observation(path, "FROM docker.n8n.io/n8nio/n8n:latest", path)]).status, path).not.toBe("supported");
+    }
+  });
+
+  it("names out-of-scope observations instead of claiming none were available", () => {
+    const assess = claimAssessorRegistry.exact_source_quotation!;
+    const implemented = { ...claim, assertion: "implemented: key", target: { kind: "quotation" as const, signals: ["N8N_ENCRYPTION_KEY"], claimScope: "implemented" as const } };
+    const result = assess(implemented, [observation("readme", "N8N_ENCRYPTION_KEY=generate-a-random-key-here", "README.md")]);
+    expect(result.status).toBe("not_assessed");
+    expect(result.rationale).toMatch(/1 observation\(s\) were read.*"implemented" scope; README\.md states the signals/);
+    expect(assess(implemented, []).rationale).toBe("No observation was available for the claim's repository and revision context.");
   });
 
   it("accepts .gitignore as implementation evidence only for claims that name it", () => {
@@ -87,5 +109,64 @@ describe("same-subject quotation targets", () => {
     expect(assess({ ...proposed, target: { kind: "quotation", path: "issues/17", signals: ["planned support", "custom rules"] } }, [issue]).status).not.toBe("supported");
     const repositoryFile = { ...issue, kind: "repository_file" as const, path: "issues/17.md" };
     expect(assess(proposed, [repositoryFile]).status).not.toBe("supported");
+  });
+});
+
+describe("import-only mentions are leads, not implementation proof", () => {
+  const assess = claimAssessorRegistry.exact_source_quotation!;
+  const implemented: ClaimSpec = { ...claim, assertion: "implemented: PostToolUseOutcome", target: { kind: "quotation", signals: ["PostToolUseOutcome"], claimScope: "implemented" } };
+  const rs = (id: string, text: string) => observation(id, text, "codex-rs/core/src/hook_runtime.rs");
+
+  it("demotes a signal that appears only on import/use lines to partial", () => {
+    for (const text of ["use codex_hooks::PostToolUseOutcome;", "import { PostToolUseOutcome } from './hooks';", "from hooks import PostToolUseOutcome", "const { PostToolUseOutcome } = require('./hooks');", "export { PostToolUseOutcome } from './hooks';"]) {
+      const result = assess(implemented, [rs("imp", text)]);
+      expect(result.status, text).toBe("partial");
+      expect(result.rationale).toMatch(/only on import/i);
+    }
+  });
+
+  it("supports a signal used outside import lines", () => {
+    const text = "use codex_hooks::PostToolUseOutcome;\nlet outcome: PostToolUseOutcome = run_hooks(&input);";
+    const multi = { ...rs("body", text), endLine: 2, anchor: { ...rs("body", text).anchor!, endLine: 2 } };
+    const result = assess(implemented, [multi]);
+    expect(result.status).toBe("supported");
+  });
+
+  it("leaves documentation/advertised quotations unaffected", () => {
+    const advertised: ClaimSpec = { ...claim, assertion: "advertised", target: { kind: "quotation", path: "README.md", signals: ["import"], claimScope: "advertised" } };
+    expect(assess(advertised, [observation("doc", "import is documented here", "README.md")]).status).toBe("supported");
+  });
+});
+
+describe("import blocks and signal proximity", () => {
+  const assess = claimAssessorRegistry.exact_source_quotation!;
+  const bounded = (id: string, text: string, path = "src/hooks/index.ts") => {
+    const lines = text.split("\n").length;
+    const o = observation(id, text, path);
+    return { ...o, endLine: lines, anchor: { ...o.anchor!, endLine: lines } };
+  };
+  const implemented = (signals: string[]): ClaimSpec => ({ ...claim, assertion: `implemented: ${signals.join(", ")}`, target: { kind: "quotation", signals, claimScope: "implemented" } });
+
+  it("treats names inside a multi-line import block as import-only", () => {
+    const text = "import {\n  type PostToolUseOutcome,\n  runHooks,\n} from './engine';\nexport const x = 1;";
+    expect(assess(implemented(["PostToolUseOutcome"]), [bounded("blk", text)]).status).toBe("partial");
+  });
+
+  it("does not mistake destructuring exports for an import block", () => {
+    const text = "import { convexAuth } from '@convex-dev/auth/server';\nexport const { auth, signIn } = convexAuth({\n  providers: [],\n});";
+    expect(assess(implemented(["convexAuth"]), [bounded("destructure", text, "convex/auth.ts")]).status).toBe("supported");
+  });
+
+  it("treats Rust use blocks as imports", () => {
+    const text = "use crate::events::{\n    PostToolUseOutcome,\n    PreToolUseOutcome,\n};\nfn main() {}";
+    expect(assess(implemented(["PostToolUseOutcome"]), [bounded("rs", text, "src/lib.rs")]).status).toBe("partial");
+  });
+
+  it("requires several signals to co-occur within a small window", () => {
+    const far = ["Each string is capped at 10,000 characters.", ...Array.from({ length: 19 }, () => "filler"), "`updatedToolOutput` hooks"].join("\n");
+    const near = "updatedToolOutput replaces the output; it is capped at 10,000 characters.";
+    const advertised: ClaimSpec = { ...claim, assertion: "advertised", target: { kind: "quotation", path: "docs/HOOKS.md", signals: ["updatedToolOutput", "10,000"], claimScope: "advertised" } };
+    expect(assess(advertised, [bounded("far", far, "docs/HOOKS.md")]).status).toBe("unsupported");
+    expect(assess(advertised, [bounded("near", near, "docs/HOOKS.md")]).status).toBe("supported");
   });
 });

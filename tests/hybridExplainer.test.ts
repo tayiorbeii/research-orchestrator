@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DeepWikiExplainer,
   applyFreshnessPolicy,
@@ -9,7 +9,7 @@ import {
 } from "../src/adapters/HybridRepoExplainer.js";
 import { MockEvidenceProvider } from "../src/adapters/MockEvidenceProvider.js";
 import type { EvidenceProvider } from "../src/adapters/EvidenceProvider.js";
-import { setDeepWikiAskQuestion } from "../src/adapters/bridge.js";
+import { setDeepWikiAskQuestion, setOctocodeToolCaller } from "../src/adapters/bridge.js";
 import { collectEvidence } from "../src/core/collectEvidence.js";
 import { normalizeFeatureSpec } from "../src/core/normalizeFeatureSpec.js";
 import { explainRepoPattern } from "../src/mcp/tools/explainRepoPattern.js";
@@ -64,12 +64,14 @@ const answerWithSignals = async (_repo: string, question: string) =>
 
 afterEach(() => {
   setDeepWikiAskQuestion(undefined);
+  setOctocodeToolCaller(undefined);
 });
 
 describe("DeepWiki freshness metadata (docs/05)", () => {
   it("collects lastIndexedAt from the last-modified header and stays fresh inside the window", async () => {
     const explainer = new DeepWikiExplainer({
       askQuestion: answerWithSignals,
+      getVisibility: () => "public",
       fetchImpl: fakeFetch(200, "Sat, 20 Jun 2026 00:00:00 GMT"),
       now: NOW,
     });
@@ -82,6 +84,7 @@ describe("DeepWiki freshness metadata (docs/05)", () => {
   it("marks the index stale when older than maxAgeDays", async () => {
     const explainer = new DeepWikiExplainer({
       askQuestion: answerWithSignals,
+      getVisibility: () => "public",
       fetchImpl: fakeFetch(200, "Wed, 01 Apr 2026 00:00:00 GMT"),
       maxAgeDays: 30,
       now: NOW,
@@ -94,6 +97,7 @@ describe("DeepWiki freshness metadata (docs/05)", () => {
   it("prefers the injected getFreshness bridge over HTTP headers", async () => {
     const explainer = new DeepWikiExplainer({
       askQuestion: answerWithSignals,
+      getVisibility: () => "public",
       fetchImpl: fakeFetch(200, "Wed, 01 Apr 2026 00:00:00 GMT"),
       getFreshness: async () => ({
         lastIndexedAt: "2026-07-01T00:00:00.000Z",
@@ -110,6 +114,7 @@ describe("DeepWiki freshness metadata (docs/05)", () => {
   it("explain applies the per-call freshnessPolicy (maxAgeDays + requireCommitCheck)", async () => {
     const explainer = new DeepWikiExplainer({
       askQuestion: answerWithSignals,
+      getVisibility: () => "public",
       fetchImpl: fakeFetch(200, "Sat, 20 Jun 2026 00:00:00 GMT"),
       now: NOW,
     });
@@ -273,6 +278,7 @@ describe("HybridRepoExplainer (DeepWiki explains, exact evidence verifies)", () 
         question.includes("unrelated")
           ? "This claim mentions no proved implementation signal at all."
           : `The repo wires convexAuth with the Resend provider, and the client calls useAuthActions.`,
+      getVisibility: () => "public",
       fetchImpl: fakeFetch(200, "Wed, 01 Jul 2026 00:00:00 GMT"),
       now: NOW,
     });
@@ -315,6 +321,7 @@ describe("HybridRepoExplainer (DeepWiki explains, exact evidence verifies)", () 
       askQuestion: async () => {
         throw new Error("stale DeepWiki must not be asked when fallbackWhenStale is set");
       },
+      getVisibility: () => "public",
       fetchImpl: fakeFetch(200, "Wed, 01 Apr 2026 00:00:00 GMT"),
       now: NOW,
     });
@@ -338,6 +345,7 @@ describe("HybridRepoExplainer (DeepWiki explains, exact evidence verifies)", () 
     const provider = new MockEvidenceProvider();
     const deepwiki = new DeepWikiExplainer({
       askQuestion: answerWithSignals,
+      getVisibility: () => "public",
       fetchImpl: fakeFetch(404),
       now: NOW,
     });
@@ -396,5 +404,72 @@ describe("research.explainRepoPattern (hybrid MCP tool)", () => {
     await expect(
       explainRepoPattern({ featureSpec: spec, repos: [REPO], mode: "octocode" }),
     ).rejects.toMatchObject({ code: "provider_not_configured" });
+  });
+
+  it("blocks private and unknown repos from DeepWiki before any fetch or bridge call", async () => {
+    const fetchMock = vi.fn(fakeFetch(200, "Wed, 01 Jul 2026 00:00:00 GMT"));
+    const askMock = vi.fn(answerWithSignals);
+    const closed = new DeepWikiExplainer({
+      askQuestion: askMock,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      getVisibility: ({ repo }) => (repo === "private/repo" ? "private" : "unknown"),
+    });
+    expect(await closed.canExplain({ repo: "private/repo" })).toMatchObject({ available: false });
+    await expect(closed.explain({
+      repo: { repo: "private/repo", visibility: "public" },
+      feature: spec,
+      questions: ["How?"],
+    })).rejects.toMatchObject({ code: "access_denied" });
+    await expect(closed.explain({
+      repo: { repo: "unknown/repo" },
+      feature: spec,
+      questions: ["How?"],
+    })).rejects.toMatchObject({ code: "access_denied" });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(askMock).not.toHaveBeenCalled();
+
+    const optedIn = new DeepWikiExplainer({
+      askQuestion: askMock,
+      allowPrivate: true,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      now: NOW,
+    });
+    const out = await optedIn.explain({
+      repo: { repo: "private/repo", private: true },
+      feature: spec,
+      questions: ["How?"],
+    });
+    expect(out.answers).toHaveLength(1);
+    expect(askMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("gates explainRepoPattern DeepWiki calls via provider metadata", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const askMock = vi.fn(answerWithSignals);
+    setDeepWikiAskQuestion(askMock);
+    setOctocodeToolCaller(async (tool, params) => {
+      const repoName = String(params.owner ?? "") && String(params.repo ?? "") ? `${params.owner}/${params.repo}` : "private/secret";
+      if (tool === "ghGetFileContent") {
+        return { content: [{ type: "text", text: JSON.stringify({ content: "private", private: true }) }] };
+      }
+      if (tool === "ghSearchRepositories") {
+        return { content: [{ type: "text", text: JSON.stringify({ items: [{ full_name: repoName, private: true }] }) }] };
+      }
+      return { content: [{ type: "text", text: JSON.stringify({ total_count: 0, items: [] }) }] };
+    });
+    try {
+      const output = await explainRepoPattern({
+        featureSpec: spec,
+        repos: ["private/secret"],
+        mode: "octocode",
+        preferDeepWiki: true,
+      }, { noCache: true });
+      expect(output.explanations).toHaveLength(1);
+      expect(askMock).not.toHaveBeenCalled();
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

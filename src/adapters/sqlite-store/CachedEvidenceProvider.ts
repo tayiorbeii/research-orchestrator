@@ -1,0 +1,302 @@
+import { createHash } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
+import { Effect } from "effect";
+import { ResearchError } from "../../core/errors.js";
+import type { EvidenceProvider, FileEvidence, FileReadRequest, RepoRef, RepoSearchQuery } from "../../core/ports/EvidenceProvider.js";
+import type { QuotaResource } from "../../core/ports/QuotaCoordinator.js";
+import type { SearchProbe } from "../../schemas/index.js";
+import { isImmutableSha, redactCacheText, searchQueryRedactor } from "./privacy.js";
+import { hashSearchCacheKey, type SqliteCacheStore } from "./SqliteCacheStore.js";
+import type { SqliteQuotaCoordinator } from "./SqliteQuotaCoordinator.js";
+
+export interface CachedEvidenceProviderOptions {
+  readonly ttlMs?: number;
+  readonly metadataTtlMs?: number;
+  readonly maxWaitMs?: number;
+  /** Delegate quota checks to an underlying provider using the same coordinator. */
+  readonly delegateQuota?: boolean;
+  /** Supply known visibility when the provider's normalized responses omit it. */
+  readonly repoIsPrivate?: (repo: string) => boolean | undefined;
+}
+
+type RepoVisibility = "public" | "private" | "unknown";
+
+interface CachedFileMetadata {
+  readonly file: Omit<FileEvidence, "content">;
+  readonly visibility?: RepoVisibility;
+}
+
+interface CachedFile {
+  readonly metadata: CachedFileMetadata | Omit<FileEvidence, "content">;
+  readonly sha: string;
+}
+
+interface CachedRepoEntry<T> {
+  readonly value: T;
+  readonly visibility?: RepoVisibility;
+}
+
+export class CachedEvidenceProvider implements EvidenceProvider {
+  readonly name: EvidenceProvider["name"];
+  readonly resolveRevision?: EvidenceProvider["resolveRevision"];
+  readonly getRepoTree?: EvidenceProvider["getRepoTree"];
+  readonly searchIssues?: EvidenceProvider["searchIssues"];
+  readonly getIssue?: EvidenceProvider["getIssue"];
+  readonly listPullRequests?: EvidenceProvider["listPullRequests"];
+  readonly getPullRequest?: EvidenceProvider["getPullRequest"];
+  readonly searchPullRequests?: EvidenceProvider["searchPullRequests"];
+  readonly cloneRepo?: EvidenceProvider["cloneRepo"];
+  private readonly ttlMs: number;
+  private readonly metadataTtlMs: number;
+  private readonly maxWaitMs: number;
+  private readonly repoVisibilities = new Map<string, "public" | "private">();
+
+  constructor(
+    private readonly provider: EvidenceProvider,
+    private readonly cache: SqliteCacheStore,
+    private readonly quota: SqliteQuotaCoordinator,
+    private readonly options: CachedEvidenceProviderOptions = {},
+  ) {
+    this.name = provider.name;
+    this.ttlMs = options.ttlMs ?? 300_000;
+    this.metadataTtlMs = options.metadataTtlMs ?? 60_000;
+    this.maxWaitMs = options.maxWaitMs ?? 5_000;
+
+    const resolveRevision = provider.resolveRevision?.bind(provider);
+    if (resolveRevision) {
+      this.resolveRevision = (input) => this.cacheRepoRead("resolveRevision", input, () => resolveRevision(input),
+        (result) => "sha" in result && isImmutableSha(result.sha), isImmutableSha(input.ref) ? undefined : this.ttlMs);
+    }
+    const getRepoTree = provider.getRepoTree?.bind(provider);
+    if (getRepoTree) {
+      this.getRepoTree = (input) => this.cacheRepoRead("getRepoTree", input, () => getRepoTree(input),
+        (result) => isImmutableSha(input.ref) && result.truncated !== true);
+    }
+    const searchIssues = provider.searchIssues?.bind(provider);
+    if (searchIssues) this.searchIssues = (input) => this.call("search", () => searchIssues(input));
+    const getIssue = provider.getIssue?.bind(provider);
+    if (getIssue) this.getIssue = (input) => this.call("core", () => getIssue(input));
+    const listPullRequests = provider.listPullRequests?.bind(provider);
+    if (listPullRequests) this.listPullRequests = (input) => this.call("core", () => listPullRequests(input));
+    const getPullRequest = provider.getPullRequest?.bind(provider);
+    if (getPullRequest) this.getPullRequest = (input) => this.call("core", () => getPullRequest(input));
+    const searchPullRequests = provider.searchPullRequests?.bind(provider);
+    if (searchPullRequests) this.searchPullRequests = (input) => this.call("search", () => searchPullRequests(input));
+    this.cloneRepo = provider.cloneRepo?.bind(provider);
+  }
+
+  searchCapabilities() {
+    return this.provider.searchCapabilities();
+  }
+
+  searchCode(probes: SearchProbe[], options?: { limit?: number }) {
+    const key = options?.limit === undefined ? probes : { probes, limit: options.limit };
+    return this.cacheSearch("code_search", key, probes.map(({ query }) => query),
+      () => this.provider.searchCode(probes, options), Math.max(1, probes.length),
+      (rows) => rows.map(({ raw, ...result }) => result));
+  }
+
+  searchRepos(query: RepoSearchQuery) {
+    return this.cacheSearch("search", query, [query.query], () => this.provider.searchRepos(query), 1);
+  }
+
+  getRepoMetadata(input: RepoRef) {
+    return this.cacheRepoRead("getRepoMetadata", input, () => this.provider.getRepoMetadata(input), () => true, this.metadataTtlMs);
+  }
+
+  async getFile(input: FileReadRequest): Promise<FileEvidence> {
+    const key = this.key("getFile", input);
+    const immutable = isImmutableSha(input.ref);
+    if (immutable && this.cache.persistPublicShaBlobs && this.cache.privacyPolicy !== "disabled"
+        && this.classifyVisibility(input.repo, input, { recordPublic: false }) !== "private") {
+      const cached = await Effect.runPromise(this.cache.getValidator<CachedFile>(key));
+      if (cached) {
+        const unwrapped = unwrapCachedFile(cached.value.metadata);
+        const vis = await this.resolveCachedVisibility(input.repo, unwrapped.file, unwrapped.visibility);
+        if (this.canPersistVisibility(vis) && isImmutableSha(unwrapped.file.resolvedRevision)
+            && unwrapped.file.resolvedRevision.toLowerCase() === input.ref!.toLowerCase()) {
+          const blob = await Effect.runPromise(this.cache.getPublicBlob(input.repo, cached.value.sha));
+          if (blob && blob.redacted !== true && gitBlobSha(blob.bytes) === cached.value.sha.toLowerCase()) {
+            return { ...unwrapped.file, content: Buffer.from(blob.bytes).toString("utf8") };
+          }
+        }
+      }
+    }
+    const result = await this.call("core", () => this.provider.getFile(input));
+    // Never authorize new persistence from SQLite-cached metadata; only live session or explicit config.
+    const vis = this.classifyVisibility(input.repo, result);
+    if (immutable && result.content !== undefined && !result.unavailableReason && result.readStatus !== "unavailable"
+      && !result.isBinary && !result.lfsPointer
+      && isImmutableSha(result.resolvedRevision) && result.resolvedRevision.toLowerCase() === input.ref!.toLowerCase()
+      && redactCacheText(result.content) === result.content
+      && this.canPersistVisibility(vis)) {
+      const { content, ...file } = result;
+      await Effect.runPromise(this.cache.putFileExcerpt(key, {
+        repo: input.repo,
+        repoIsPrivate: vis !== "public",
+        value: { file, visibility: vis } satisfies CachedFileMetadata,
+      }, content));
+    }
+    return result;
+  }
+
+  private key(operation: string, input: unknown): string {
+    return hashSearchCacheKey([this.name, this.quota.authScopeHash, operation, input]);
+  }
+
+  private classifyVisibility(
+    repo: string,
+    value?: unknown,
+    options: { storedVisibility?: RepoVisibility; recordPublic?: boolean } = {},
+  ): RepoVisibility {
+    const label = repo.toLowerCase();
+    const known = this.repoVisibilities.get(label);
+    if (hasPrivateFlag(value) || options.storedVisibility === "private") {
+      this.repoVisibilities.set(label, "private");
+      return "private";
+    }
+    const configured = this.options.repoIsPrivate?.(repo);
+    if (configured === true) {
+      this.repoVisibilities.set(label, "private");
+      return "private";
+    }
+    if (known === "private") return "private";
+    if (hasPublicFlag(value) || configured === false || (options.recordPublic === false && options.storedVisibility === "public")) {
+      if (options.recordPublic !== false) this.repoVisibilities.set(label, "public");
+      return "public";
+    }
+    return known ?? "unknown";
+  }
+
+  private async resolveCachedVisibility(repo: string, value?: unknown, storedVisibility?: RepoVisibility): Promise<RepoVisibility> {
+    const classified = this.classifyVisibility(repo, value, { storedVisibility, recordPublic: false });
+    if (classified !== "unknown") return classified;
+    if (this.cache.privacyPolicy === "disabled") return "unknown";
+    const meta = await Effect.runPromise(this.cache.getValidator<unknown>(this.key("getRepoMetadata", { repo })));
+    if (!meta) return "unknown";
+    const unwrapped = unwrapRepoEntry(meta.value);
+    return this.classifyVisibility(repo, unwrapped.value, { storedVisibility: unwrapped.visibility, recordPublic: false });
+  }
+
+  private canPersistVisibility(visibility: RepoVisibility): boolean {
+    return this.cache.privacyPolicy !== "disabled" && (this.cache.persistPrivateEvidence || visibility === "public");
+  }
+
+  private async cacheSearch<T extends { repo: string; truncated?: boolean; path?: string; probeId?: string }>(
+    resource: "code_search" | "search",
+    input: unknown,
+    rawQueries: string[],
+    run: () => Promise<T[]>,
+    units: number,
+    toCache: (rows: T[]) => T[] = (rows) => rows,
+  ): Promise<T[]> {
+    const key = this.key(resource, input);
+    const cached = await Effect.runPromise(this.cache.getSearch(key));
+    if (cached) {
+      const rows = cached.value as T[];
+      const visibilities = await Promise.all(rows.map((row) => this.resolveCachedVisibility(row.repo, row)));
+      if (visibilities.every((vis) => this.canPersistVisibility(vis))) return rows;
+    }
+    const rows = await this.call(resource, run, units);
+    const visibilities = rows.map((row) => this.classifyVisibility(row.repo, row));
+    const hasNonPublic = visibilities.some((vis) => vis !== "public");
+    const redactSearch = searchQueryRedactor(rawQueries);
+    const cacheable = rows.every(({ repo, path, probeId, truncated }) => truncated !== true &&
+      repo === redactSearch(repo, "repo") && (path === undefined || path === redactSearch(path, "path")) &&
+      (probeId === undefined || probeId === redactSearch(probeId, "probeId")));
+    if (visibilities.every((vis) => this.canPersistVisibility(vis)) && cacheable) {
+      await Effect.runPromise(this.cache.putSearch(key, { value: toCache(rows), expiresAt: this.cache.now() + this.ttlMs },
+        { resource, rawQueries, repoIsPrivate: hasNonPublic }));
+    }
+    return rows;
+  }
+
+  private async cacheRepoRead<T>(
+    operation: string,
+    input: RepoRef,
+    run: () => Promise<T>,
+    cacheable: (value: T) => boolean,
+    ttl?: number,
+  ): Promise<T> {
+    const key = this.key(operation, input);
+    if (this.cache.privacyPolicy !== "disabled" && this.classifyVisibility(input.repo, input, { recordPublic: false }) !== "private") {
+      const cached = await Effect.runPromise(this.cache.getValidator<T | CachedRepoEntry<T>>(key));
+      if (cached) {
+        const unwrapped = unwrapRepoEntry(cached.value);
+        const vis = operation === "getRepoMetadata"
+          ? this.classifyVisibility(input.repo, unwrapped.value, { storedVisibility: unwrapped.visibility, recordPublic: false })
+          : await this.resolveCachedVisibility(input.repo, unwrapped.value, unwrapped.visibility);
+        if (this.canPersistVisibility(vis)) return unwrapped.value;
+      }
+    }
+    const value = await this.call("core", run);
+    const vis = this.classifyVisibility(input.repo, value);
+    if (this.canPersistVisibility(vis) && cacheable(value)) {
+      const stored: CachedRepoEntry<T> = { value, visibility: vis };
+      await Effect.runPromise(this.cache.putValidator(key, {
+        value: stored, repo: input.repo, repoIsPrivate: vis !== "public", expiresAt: ttl === undefined ? undefined : this.cache.now() + ttl,
+      }));
+    }
+    return value;
+  }
+
+  private async call<T>(resource: QuotaResource, run: () => Promise<T>, units = 1): Promise<T> {
+    const underlyingQuota = (this.provider as { readonly quotaCoordinator?: unknown }).quotaCoordinator;
+    if (this.options.delegateQuota ?? underlyingQuota === this.quota) {
+      return run();
+    }
+    const deadline = performance.now() + this.maxWaitMs;
+    let attempt = await Effect.runPromise(this.quota.tryReserveWithWait(resource, units));
+    while (!attempt.allowed) {
+      if (attempt.waitMs > deadline - performance.now()) {
+        throw new ResearchError("rate_limited", `Provider quota unavailable for ${resource} (${attempt.reason}).`);
+      }
+      await sleep(attempt.waitMs);
+      attempt = await Effect.runPromise(this.quota.tryReserveWithWait(resource, units));
+    }
+    try {
+      return await run();
+    } catch (error) {
+      // A missing provider configuration is a local pre-flight failure.
+      if (error instanceof ResearchError && error.code === "provider_not_configured") {
+        await Effect.runPromise(attempt.reservation.release());
+      }
+      throw error;
+    }
+  }
+}
+
+function gitBlobSha(bytes: Uint8Array): string {
+  return createHash("sha1").update(`blob ${bytes.byteLength}\0`).update(bytes).digest("hex");
+}
+
+function unwrapCachedFile(metadata: CachedFile["metadata"]): CachedFileMetadata {
+  if (typeof metadata === "object" && metadata !== null && "file" in metadata && typeof metadata.file === "object" && metadata.file !== null) {
+    return metadata;
+  }
+  return { file: metadata as Omit<FileEvidence, "content"> };
+}
+
+function unwrapRepoEntry<T>(entry: T | CachedRepoEntry<T>): CachedRepoEntry<T> {
+  if (typeof entry === "object" && entry !== null && "value" in entry && "visibility" in entry) {
+    return entry as CachedRepoEntry<T>;
+  }
+  return { value: entry as T };
+}
+
+function hasPrivateFlag(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  const row = value as Record<string, unknown>;
+  if (row.private === true || row.repoIsPrivate === true || row.visibility === "private" || row.visibility === "internal") return true;
+  const raw = row.raw as { repository?: { private?: boolean; visibility?: string }; private?: boolean } | undefined;
+  return raw?.private === true || raw?.repository?.private === true ||
+    raw?.repository?.visibility === "private" || raw?.repository?.visibility === "internal";
+}
+
+function hasPublicFlag(value: unknown): boolean {
+  if (hasPrivateFlag(value) || typeof value !== "object" || value === null) return false;
+  const row = value as Record<string, unknown>;
+  if (row.visibility === "public" || row.private === false || row.repoIsPrivate === false) return true;
+  const raw = row.raw as { repository?: { private?: boolean; visibility?: string }; private?: boolean } | undefined;
+  return raw?.repository?.visibility === "public" || raw?.repository?.private === false || raw?.private === false;
+}

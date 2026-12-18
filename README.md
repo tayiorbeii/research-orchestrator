@@ -1,36 +1,36 @@
 # Research Orchestrator
 
-**Evidence-grounded implementation research.** Give it a high-level feature
-goal — it searches GitHub, scores candidate repositories, reads exact source
-evidence, and writes planning artifacts (`research.md`, `plan.md`,
-`evidence.json`, `implementation-checklist.md`) you can build from. Runs as a
-CLI and as an MCP server, with Octocode as the evidence engine and optional
-DeepWiki enrichment.
+**Evidence-grounded implementation research.** Give it a research brief (or a
+goal sentence it drafts into one) — it searches GitHub, reads source at pinned
+revisions, assesses every fact against every repository it read, keeps spending
+its budget on unresolved questions, and writes planning artifacts
+(`research.md`, `plan.md`, `evidence.json`, `implementation-checklist.md`) that
+cite file and line. Runs as a CLI and as an MCP server, with Octocode as the
+evidence engine and optional DeepWiki enrichment.
 
 > "Find examples of a Next.js + Convex app using email magic links, extract
 > the implementation pattern, and produce a grounded plan."
 
 > "Find examples of a Next.js + Convex app using email magic links, extract the implementation pattern, and produce a grounded plan."
 
-into a repeatable workflow. New work uses a validated v2 research brief and
-question-scoped evidence ledger. Candidate scores and selected-repository lists
-help discovery but do not verify claims.
+into a repeatable workflow. Every run uses a validated v2 research brief and a
+question-scoped claim ledger: a repository is *selected* only when the engine
+supported at least one of its claims from source.
 
-The original candidate-oriented pipeline remains available as a compatibility
-projection. Its stages describe discovery and artifact production, not the
-current evidence authority.
+One run does the following (see `docs/01_architecture.md`):
 
-The compatibility workflow can:
-
-1. Normalize the user's goal into a structured feature spec.
-2. Generate high-precision and high-recall GitHub/Octocode probes.
-3. Collect candidate repositories.
-4. Rank candidates for further inspection.
-5. Read exact source evidence.
-6. Optionally enrich with DeepWiki when available and fresh.
-7. Fall back to Octocode/local repo understanding when DeepWiki is unavailable or stale.
-8. Produce reusable planning artifacts with evidence anchors.
-9. Expose the workflow as an MCP server and/or CLI.
+1. Validate the brief (or draft one from a goal sentence) and resolve its budgets.
+2. Compile one GitHub/Octocode search per distinctive term, plus a combined search
+   for each multi-signal fact.
+3. Select candidate repositories fairly across questions and read their matched
+   files at a pinned commit.
+4. Assess every fact against every repository that was read (the claim ledger) and
+   derive per-question coverage.
+5. Reinvest unspent budget: read unopened hits and promote further hit repositories
+   while required questions remain unresolved.
+6. Optionally enrich with DeepWiki when available and fresh (MCP `explainRepoPattern`).
+7. Write `research.md`, `plan.md`, `implementation-checklist.md` and `evidence.json`
+   from one report model, and cache the run for `--resume`.
 
 ## Install
 
@@ -40,13 +40,20 @@ npm install -g research-orchestrator   # or: npx research-orchestrator
 
 ### Requirements
 
-- **Node 20+** (enforced via `engines`; the Octocode server also needs 20+)
-- **npx** available for live `--mode octocode` (bundled with npm — it spawns
+- **Node 24+** (enforced via `engines` and `.nvmrc`, with built-in `node:sqlite`)
+- **npx** available for optional legacy `--mode octocode` (spawns
   `@octocodeai/mcp` as a subprocess; first call downloads the package)
 - Network access to GitHub for live modes; **no config, no network for
   `--mode mock`**
-- No native modules, no postinstall scripts — runtime deps are just
-  `@modelcontextprotocol/sdk` and `zod`
+- Runtime deps built on `effect` (`effect/Schema`, `@effect/platform-node`) and `@modelcontextprotocol/sdk`
+
+### Check live readiness
+
+Run `bash scripts/doctor.sh` from a checkout, or `research-orchestrator doctor`
+after installation. The checkout script also diagnoses missing Node, dependencies
+or build output. Run it by absolute path from another project. It prints the
+recommended live mode and copyable plan and find commands. It never edits
+credentials, installs packages or runs a search. See [preflight](docs/RUNBOOK.md#preflight).
 
 ### Per-mode configuration
 
@@ -76,9 +83,7 @@ For `--mode octocode`, copy `.env.example` → `.env` and set the bridge config:
   `RESEARCH_OCTOCODE_API_KEY` instead of the stdio vars.
 
 For stdio, the bridge forwards the token from `gh auth token` to Octocode as
-`GH_TOKEN` when no token environment variable is set. Both live providers check
-authentication before starting research and return a configuration error if it
-is unavailable.
+`GH_TOKEN` when no token environment variable is set. Use doctor to check the effective credential before live research.
 
 Full variable reference: [`.env.example`](.env.example) and
 [`docs/RUNBOOK.md`](docs/RUNBOOK.md) §7.
@@ -94,13 +99,14 @@ research-orchestrator find \
 # 2. Read the artifacts
 ls ./my-research   # research.md plan.md evidence.json implementation-checklist.md
 
-# 3. Live run with real GitHub evidence (one-time setup: docs/RUNBOOK.md §7)
-research-orchestrator find --goal "..." --out ./my-research --mode octocode
+# 3. Check live providers before writing a request and running plan and find
+research-orchestrator doctor
 ```
 
 The CLI self-loads a `.env` at the package root (see `.env.example`) for the
 Octocode bridge; explicit environment variables always win. Exit codes:
-`0` plan ready · `2` inconclusive (warnings explain why) · `1` error.
+`find` exits 0 for complete, 2 for partial, inconclusive or needs_input,
+and 1 for errors. Check `plan` JSON for `readiness.status` even on exit 0.
 
 > **Full details** — [`docs/RUNBOOK.md`](docs/RUNBOOK.md) covers the verified
 > mock-mode quickstart, live Octocode setup, MCP server registration, tests,
@@ -118,9 +124,48 @@ npm run cli -- find --brief brief.json --out .research/run --mode mock
 npm run cli -- find --resume RUN_ID --brief revised-brief.json --out .research/resume --mode mock
 ```
 
-`find --goal` remains available as a compatibility adapter, with intentionally
-stricter handling of vague goals. Mock is synthetic fixture data, not live
-repository research; its mode and synthetic origin are shown in receipts.
+Write questions with obligation facts: a `dependency` fact (`packageName`), `quotation` signals
+(exact symbols), `config` keys, or `workflow` commands. Those facts become the search terms, and
+a dependency fact also schedules the repository's `package.json` for proof. Live runs default to a
+30-minute deadline, 32 searches, and 150 file reads (16 per repository); pass `--deadline-minutes <n>` or `--budget fileReads=120,...` to change the
+run's limits (the same overrides are `budgetOverrides` on the MCP find tool).
+
+`languages` is a narrow filter: with exactly one language it scopes source-code quotation
+searches (`language:X`); dependency, config, and workflow facts are never language-filtered
+(manifests are JSON/YAML), and listing several languages applies no filter.
+
+Quotation evidence is deliberately strict: a signal that appears only on import/use/require
+lines is a partial lead, not proof of implementation, and several signals in one fact must
+appear within 12 lines of each other. For a fact with several signals, the engine also runs one
+combined search for all of them, and a generic word in it (`draft`, `reply`) is never searched
+alone. Avoid generic signals (numbers, common words): code search drops punctuation, so
+`"continue": false` searches for "continue false".
+
+`claimScope: "implemented"` accepts source code and the files that configure a running system:
+Dockerfiles, compose/k8s/Helm YAML, JSON exports, TOML, Terraform/HCL, shell scripts, Makefiles,
+SQL, and `.env.example`-style templates. README, CHANGELOG, and `docs/` files are `advertised`;
+when they state the signals, the assessment names them as leads.
+
+`find --goal` drafts a brief from the goal sentence (one quotation fact per
+distinctive word, any of which satisfies the question) and runs it on the same
+path as `--brief`; it is the weakest way to write a brief, not a different
+engine. Mock is synthetic fixture data, not live repository research; its mode
+and synthetic origin are shown in receipts.
+
+After the first proving pass the run reinvests unspent budget: while required
+questions are unresolved it reads the search hits nobody opened, promotes hit
+repositories beyond the candidate cap, and reassesses, until the questions are
+satisfied or the search/read/deadline budgets run out. `--mode octocode` pins
+each repository to a commit SHA through your GitHub token (`gh auth login` or
+`GITHUB_TOKEN`), so findings cite an immutable revision; the MCP find tool opts
+in with `pinRevisions: true`.
+
+`research.md` reports, per question: supported findings (repository, `path:line`,
+quoted text, link, revision), leads (files that state the signals but cannot
+count, such as documentation or imports), unsatisfied facts, and unopened search
+hits to read next — followed by the search table, candidates, the budget receipt
+and grouped diagnostics. `evidence.json` carries every observation and claim;
+each claim names its fact (`questionId`, obligation and fact index, kind).
 
 ## Offline evaluation
 
@@ -146,7 +191,7 @@ and committed demo receipts under `examples/receipts/`.
 ```text
 .
 ├── src/            # TypeScript source (core engine, adapters, MCP server, schemas)
-│   ├── core/       # goal normalization, probe generation, pipeline, scoring
+│   ├── core/       # brief drafting/validation, probe compilation, run engine, claim ledger, report
 │   ├── adapters/   # evidence providers (Octocode bridge, mock, GitHub)
 │   ├── mcp/        # MCP server exposing the research.* tools
 │   ├── cache/      # run cache

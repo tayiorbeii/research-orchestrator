@@ -1,17 +1,16 @@
-import type { EvidenceProvider, FileEvidence, FileReadRequest, NormalizedSearchResult, RepoSearchResult } from "../../adapters/EvidenceProvider.js";
+import type { EvidenceProvider, FileEvidence, FileReadRequest, NormalizedSearchResult, RepoSearchResult } from "../ports/EvidenceProvider.js";
 import { randomUUID } from "node:crypto";
-import { candidateShell } from "../../adapters/EvidenceProvider.js";
+import { candidateShell } from "../ports/EvidenceProvider.js";
 import type { ResearchBrief, BriefFact } from "../../schemas/researchBrief.js";
 import type { ResearchRunV2 } from "../../schemas/researchRun.js";
-import type { BudgetLedger, ProbeOutcome, SearchProbeV2 } from "../../schemas/searchProbeV2.js";
-import type { CandidateRepo, FeatureSpec, ProofRequirement, ScoredCandidate } from "../../schemas/index.js";
+import type { BudgetLedger, CompileFailure, ProbeOutcome, SearchProbeV2 } from "../../schemas/searchProbeV2.js";
+import type { CandidateRepo, ScoredCandidate } from "../../schemas/index.js";
 import { collectEvidence } from "../collectEvidence.js";
-import { normalizeFeatureSpec } from "../normalizeFeatureSpec.js";
-import { scoreCandidate } from "../scoreCandidate.js";
-import { claimAssessorRegistry, renderTargetAssertion, type ClaimTarget } from "../assessment/types.js";
+import { assessBriefClaims } from "../assessment/claimLedger.js";
 import { RESEARCH_RUN_V2_EVIDENCE_POLICY_VERSION } from "../evidencePolicy.js";
 import { compileProbes } from "./compileProbes.js";
 import { draftBriefFromGoal } from "./draftBriefFromGoal.js";
+import { briefFeatureSpec, legacyFeatureKey, proofTargetsFromBrief } from "./proofTargets.js";
 import { validateBrief } from "./validateBrief.js";
 import { deriveBriefCoverage, factLabel, obligationSatisfied } from "../assessment/briefCoverage.js";
 
@@ -29,7 +28,17 @@ export interface ExecuteBriefDeps {
   parentRunId?: string;
 }
 
+function probeFailureKind(error: unknown): ProbeOutcome["failureKind"] {
+  if (error && typeof error === "object" && "code" in error) {
+    if (error.code === "access_denied" || error.code === "rate_limited") return error.code;
+  }
+  return "transport_failure";
+}
+
 const DEFAULT_TIME = "2026-06-30T00:00:00.000Z";
+/** Bounds for budget reinvestment after the first proving pass. */
+const REINVESTMENT_ROUNDS = 12;
+const REINVESTMENT_ROUND_READS = 8;
 
 /** Executes only validated, ready briefs. Seeds skip search while retaining reads and assessment. */
 export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps): Promise<ResearchRunV2> {
@@ -40,6 +49,9 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
   }
   const now = deps.now ?? (() => new Date());
   const createdAt = deps.deterministic ? DEFAULT_TIME : now().toISOString();
+  // Deadline checks always use the real clock; a deterministic run only
+  // reports fixed timestamps and zero durations so its artifacts are stable.
+  const elapsedSince = (started: number) => deps.deterministic ? 0 : Math.max(0, Date.now() - started);
   const ledger: BudgetLedger = {
     limits: { ...brief.budgets },
     consumed: deps.resumeLedger ? {
@@ -55,7 +67,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
     providerName: deps.provider.name,
     evidenceOrigin: deps.provider.name === "mock" ? "synthetic_mock" : "repository_observation",
     id: runId(legacyRunKey(brief), now, deps.deterministic, deps.parentRunId), createdAt, goal: brief.goal,
-    featureSpec: makeFeatureSpec(brief), probes: [], probesV2: [], compiledProbes: [], probeOutcomes: [], budgetLedger: ledger,
+    featureSpec: briefFeatureSpec(brief), probes: [], probesV2: [], compiledProbes: [], probeOutcomes: [], budgetLedger: ledger,
     brief, candidates: [], scoredCandidates: [], selectedRepos: [], explanations: [], artifacts: [], warnings: [],
     observations: [], assessments: [], coverage: brief.questions.map((question) => ({
       questionId: question.id, status: "not_attempted", supportedClaimIds: [], partialClaimIds: [], contradictedClaimIds: [],
@@ -92,7 +104,10 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
   const historyProbes = previous?.compiledProbes ?? [];
   const outcomes: ProbeOutcome[] = [...(previous?.probeOutcomes ?? [])];
   const results: NormalizedSearchResult[] = [];
-  const warnings = compiled.failures.map((failure) => `Probe ${failure.questionId} could not compile: ${failure.reason}`);
+  // A degraded compile still yields a usable probe; its diagnostic is written
+  // once the search passes finish, so it states what actually happened to it.
+  const warnings = compiled.failures.map((failure) => failure.degraded ? "" : `Probe ${failure.questionId} could not compile: ${failure.reason}`);
+  warnings.push(...seedPathWarnings(brief));
 
   const attemptProbe = async (probe: SearchProbeV2): Promise<void> => {
     const started = Date.now();
@@ -124,12 +139,12 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
       results.push(...found);
       const resultIds = found.map((result) => `${result.repo}:${result.path}`);
       const truncated = found.some((result) => result.truncated);
-      outcomes.push({ probeId: probe.id, status: "succeeded", resultClass: truncated ? "pagination_limit" : found.length === 0 ? "empty" : "relevant_leads", basis: truncated ? `Provider marked results incomplete (${found.length} lead(s) returned).` : found.length === 0 ? "Provider returned zero results for this query." : `Provider returned ${found.length} result(s).`, ...(truncated ? { truncated: true } : {}), resultIds, queryUnits: 1, requestCount, durationMs: Date.now() - started, predecessorProbeIds: probe.predecessorProbeIds });
+      outcomes.push({ probeId: probe.id, status: "succeeded", resultClass: truncated ? "pagination_limit" : found.length === 0 ? "empty" : "relevant_leads", basis: truncated ? `Provider marked results incomplete (${found.length} lead(s) returned).` : found.length === 0 ? "Provider returned zero results for this query." : `Provider returned ${found.length} result(s).`, ...(truncated ? { truncated: true } : {}), resultIds, queryUnits: 1, requestCount, durationMs: elapsedSince(started), predecessorProbeIds: probe.predecessorProbeIds });
     } catch (error) {
       ledger.consumed.queryUnits += 1;
       ledger.consumed.rpcCount += 1;
-      const failureKind = error && typeof error === "object" && "code" in error && (error as { code?: string }).code === "access_denied" ? "access_denied" as const : "transport_failure" as const;
-      outcomes.push({ probeId: probe.id, status: "failed", errorClass: error instanceof Error ? error.name : "ProviderError", failureKind, reason: error instanceof Error ? error.message : String(error), resultIds: [], queryUnits: 1, requestCount: 1, durationMs: Date.now() - started, predecessorProbeIds: probe.predecessorProbeIds });
+      const failureKind = probeFailureKind(error);
+      outcomes.push({ probeId: probe.id, status: "failed", errorClass: error instanceof Error ? error.name : "ProviderError", failureKind, reason: error instanceof Error ? error.message : String(error), resultIds: [], queryUnits: 1, requestCount: 1, durationMs: elapsedSince(started), predecessorProbeIds: probe.predecessorProbeIds });
       warnings.push(`Probe ${probe.id} failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   };
@@ -172,19 +187,23 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
           ledger.consumed.rpcCount += 1;
           ledger.consumed.refinementProbes += 1;
           results.push(...found);
-          outcomes.push({ probeId: probe.id, status: "succeeded", resultClass: found.some((result) => result.truncated) ? "pagination_limit" : found.length ? "relevant_leads" : "empty", basis: found.length ? `Refined provider query returned ${found.length} lead(s).` : "Refined provider query returned zero results.", ...(found.some((result) => result.truncated) ? { truncated: true } : {}), resultIds: found.map((result) => `${result.repo}:${result.path}`), queryUnits: 1, requestCount: 1, durationMs: Math.max(0, now().getTime() - started), predecessorProbeIds: probe.predecessorProbeIds });
+          outcomes.push({ probeId: probe.id, status: "succeeded", resultClass: found.some((result) => result.truncated) ? "pagination_limit" : found.length ? "relevant_leads" : "empty", basis: found.length ? `Refined provider query returned ${found.length} lead(s).` : "Refined provider query returned zero results.", ...(found.some((result) => result.truncated) ? { truncated: true } : {}), resultIds: found.map((result) => `${result.repo}:${result.path}`), queryUnits: 1, requestCount: 1, durationMs: elapsedSince(started), predecessorProbeIds: probe.predecessorProbeIds });
           scheduled.push(probe);
         } catch (error) {
           ledger.consumed.queryUnits += 1;
           ledger.consumed.rpcCount += 1;
           ledger.consumed.refinementProbes += 1;
-          const failureKind = error && typeof error === "object" && "code" in error && (error as { code?: string }).code === "access_denied" ? "access_denied" as const : "transport_failure" as const;
-          outcomes.push({ probeId: probe.id, status: "failed", failureKind, errorClass: error instanceof Error ? error.name : "ProviderError", reason: error instanceof Error ? error.message : String(error), resultIds: [], queryUnits: 1, requestCount: 1, durationMs: Math.max(0, now().getTime() - started), predecessorProbeIds: probe.predecessorProbeIds });
+          const failureKind = probeFailureKind(error);
+          outcomes.push({ probeId: probe.id, status: "failed", failureKind, errorClass: error instanceof Error ? error.name : "ProviderError", reason: error instanceof Error ? error.message : String(error), resultIds: [], queryUnits: 1, requestCount: 1, durationMs: elapsedSince(started), predecessorProbeIds: probe.predecessorProbeIds });
         }
       }
     }
   }
   if (now().getTime() >= Date.parse(ledger.deadlineAt ?? createdAt)) ledger.cancelled = true;
+  const reusedProbeIds = new Set(compiled.probes.filter((probe) => !compiledFresh.includes(probe)).map((probe) => probe.id));
+  compiled.failures.forEach((failure, index) => {
+    if (failure.degraded) warnings[index] = degradedProbeWarning(failure, outcomes, reusedProbeIds);
+  });
 
   // Completed probe leads are reusable; every resumed source is re-read below
   // before it can support a current claim.
@@ -201,37 +220,48 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
   }
   for (const seed of brief.seeds) {
     if (!associations.has(seed.repo)) associations.set(seed.repo, new Set());
-    if (!paths.has(seed.repo)) paths.set(seed.repo, new Set(expectedPaths(brief)));
+    // A seed is read where the facts (or the seed itself) say, whether or not
+    // a search hit also found it: a hit shows a mention, not the declaring file.
+    const repoPaths = paths.get(seed.repo) ?? (paths.set(seed.repo, new Set()), paths.get(seed.repo)!);
+    for (const path of seed.paths ?? expectedPaths(brief)) repoPaths.add(path);
   }
   const probeQuestions = new Map([...historyProbes, ...scheduled].map((probe) => [probe.id, probe.questionIds]));
-  const repoNames = [...associations.keys()].sort((left, right) => {
-    const score = (repo: string) => [...(associations.get(repo) ?? [])].flatMap((probeId) => probeQuestions.get(probeId) ?? []).reduce((sum, questionId) => sum + (leadCoverage.get(questionId) ?? 0), 0);
-    return score(left) - score(right);
-  }).slice(0, deps.maxCandidates ?? 25);
+  // A code-search hit shows where a term is mentioned, not where a fact is
+  // declared: a search for a package name lands on docs and scripts, never on
+  // the manifest that proves the dependency. Add each matched question's
+  // declaration files (dependency manifests, explicitly named config/workflow
+  // files) to the repository's read set.
+  const declarationFiles = new Map(brief.questions.map((question) => [question.id, declarationPaths(question)]));
+  for (const [repo, probeIds] of associations) {
+    const repoPaths = paths.get(repo) ?? (paths.set(repo, new Set()), paths.get(repo)!);
+    for (const questionId of new Set([...probeIds].flatMap((probeId) => probeQuestions.get(probeId) ?? []))) {
+      for (const path of declarationFiles.get(questionId) ?? []) repoPaths.add(path);
+    }
+  }
+  const repoNames = selectCandidateRepos({
+    associations,
+    probeQuestions,
+    // Weakest-covered question first, so its scarce leads are read first.
+    questionOrder: brief.questions.map((question, index) => ({ id: question.id, index, leads: leadCoverage.get(question.id) ?? 0 }))
+      .sort((left, right) => left.leads - right.leads || left.index - right.index).map((entry) => entry.id),
+    seeds: brief.seeds.map((seed) => seed.repo),
+    limit: deps.maxCandidates ?? 25,
+  });
   const candidates: CandidateRepo[] = [];
   for (const repo of repoNames) {
     if (now().getTime() >= Date.parse(ledger.deadlineAt ?? createdAt)) {
       ledger.cancelled = true;
       break;
     }
-    try {
-      ledger.consumed.rpcCount += 1;
-      recordMetadataCall(ledger, "repoMetadata");
-      const metadata = await deps.provider.getRepoMetadata({ repo });
-      const shell = candidateShell(repo);
-      candidates.push({ ...shell, ...metadata, discoveredBy: [...(associations.get(repo) ?? [])], matchedPaths: [...(paths.get(repo) ?? [])], candidateSignals: [{ key: "brief_seed_or_probe", label: brief.seeds.some((seed) => seed.repo === repo) ? `Caller supplied seed (${brief.seeds.find((seed) => seed.repo === repo)!.origin}); discovery bypassed.` : "Found by a compiled brief probe; this is a lead, not proof.", source: "search", confidence: 0.25 }] });
-    } catch (error) {
-      warnings.push(`Metadata read failed for ${repo}: ${error instanceof Error ? error.message : String(error)}`);
-      const [owner = "unknown", name = repo] = repo.split("/");
-      candidates.push({ repo, owner, name, discoveredBy: [...(associations.get(repo) ?? [])], matchedPaths: [...(paths.get(repo) ?? [])], candidateSignals: [] });
-    }
+    candidates.push(await describeCandidate(repo, associations, [...(paths.get(repo) ?? [])], deps.provider, ledger, warnings, brief));
   }
   const observations = [] as Awaited<ReturnType<typeof collectEvidence>>["observations"];
   const anchors = [] as Awaited<ReturnType<typeof collectEvidence>>["anchors"];
   const readProvider = budgetedReadProvider(deps.provider, ledger, now);
+  const targets = proofTargetsFromBrief(brief);
   for (const [index, candidate] of candidates.entries()) {
     if (index >= (deps.maxReposToProve ?? candidates.length)) continue;
-    const collected = await collectEvidence(readProvider, makeFeatureSpec(brief), candidate, deps.deterministic ? () => new Date(DEFAULT_TIME) : now, { allowedSourceKinds: brief.allowedSourceKinds });
+    const collected = await collectEvidence(readProvider, targets, candidate, deps.deterministic ? () => new Date(DEFAULT_TIME) : now, { allowedSourceKinds: brief.allowedSourceKinds });
     observations.push(...collected.observations);
     anchors.push(...collected.anchors);
     warnings.push(...collected.warnings);
@@ -243,24 +273,106 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
       ledger.exhaustion = receipt;
     }
   }
+
+  const assess = () => {
+    const allowedObservations = observations.filter((observation) => brief.allowedSourceKinds.includes(observation.kind));
+    const assessments = assessBriefClaims(brief, candidates.map((candidate) => candidate.repo), allowedObservations);
+    const derived = deriveBriefCoverage({
+      brief, candidateRepos: candidates.map((candidate) => candidate.repo), observations, assessments,
+      probes: [...historyProbes, ...scheduled], probeOutcomes: outcomes, providerName: deps.provider.name,
+    });
+    return { assessments, ...derived };
+  };
+  let { assessments, coverage, outcome } = assess();
+
+  // Reinvest what the first pass left: while required questions stay
+  // unresolved and read budget remains, read the search hits those
+  // questions' probes returned but nobody opened — on known candidates first,
+  // then on hit repositories beyond the candidate cap — and reassess.
+  const unresolvedRequired = () => coverage.filter((item) => item.status !== "satisfied" && brief.questions.find((question) => question.id === item.questionId)?.required).map((item) => item.questionId);
+  const readsLeft = () => ledger.limits.fileReads - ledger.consumed.fileReads;
+  const observed = () => new Set(observations.map((observation) => `${observation.repo}:${observation.path}`));
+  const questionOfProbe = (probeId: string) => probeQuestions.get(probeId) ?? [];
+  const recordUntouched = (repo: string, untouched: Awaited<ReturnType<typeof collectEvidence>>["untouched"]) => {
+    for (const item of untouched) {
+      const receipt = ledger.exhaustion ?? { questions: [], repositories: [], referencedFiles: [] };
+      if (!receipt.referencedFiles.some((file) => file.repo === repo && file.path === item.path)) receipt.referencedFiles.push({ repo, path: item.path, reason: item.reason });
+      ledger.exhaustion = receipt;
+    }
+  };
+  const promotionCap = deps.maxReposToProve === undefined ? (deps.maxCandidates ?? 25) : 0;
+  let promoted = 0;
+  for (let round = 1; round <= REINVESTMENT_ROUNDS; round += 1) {
+    const pending = unresolvedRequired();
+    if (pending.length === 0 || readsLeft() <= 0 || ledger.cancelled || now().getTime() >= Date.parse(ledger.deadlineAt ?? createdAt)) break;
+    const seen = observed();
+    const known = new Set(candidates.map((candidate) => candidate.repo));
+    // Unread hits per unresolved question, weakest question first, in result order.
+    const byQuestion = new Map(pending.map((questionId) => [questionId, [] as NormalizedSearchResult[]]));
+    for (const result of results) {
+      if (seen.has(`${result.repo}:${result.path}`)) continue;
+      for (const questionId of questionOfProbe(result.probeId)) byQuestion.get(questionId)?.push(result);
+    }
+    const queue: NormalizedSearchResult[] = [];
+    const pick = (keep: (result: NormalizedSearchResult) => boolean) => {
+      const lists = [...byQuestion.values()].map((list) => list.filter(keep));
+      for (let index = 0; queue.length < REINVESTMENT_ROUND_READS && lists.some((list) => index < list.length); index += 1) {
+        for (const list of lists) {
+          const next = list[index];
+          if (next && queue.length < REINVESTMENT_ROUND_READS && !queue.some((item) => item.repo === next.repo && item.path === next.path)) queue.push(next);
+        }
+      }
+    };
+    pick((result) => known.has(result.repo));
+    if (queue.length === 0 && promoted < promotionCap) pick((result) => !known.has(result.repo));
+    if (queue.length === 0) break;
+    const byRepo = new Map<string, string[]>();
+    for (const item of queue) byRepo.set(item.repo, [...(byRepo.get(item.repo) ?? []), item.path]);
+    let readsThisRound = 0;
+    for (const [repo, paths] of byRepo) {
+      if (readsLeft() <= 0 || now().getTime() >= Date.parse(ledger.deadlineAt ?? createdAt)) break;
+      let candidate = candidates.find((item) => item.repo === repo);
+      if (!candidate) {
+        if (promoted >= promotionCap) continue;
+        promoted += 1;
+        candidate = await describeCandidate(repo, associations, paths, deps.provider, ledger, warnings, brief);
+        candidates.push(candidate);
+      }
+      const existing = observations.filter((observation) => observation.repo === repo).length;
+      const collected = await collectEvidence(readProvider, targets, candidate, deps.deterministic ? () => new Date(DEFAULT_TIME) : now, {
+        allowedSourceKinds: brief.allowedSourceKinds, paths, observationOffset: existing, anchorOffset: anchors.filter((anchor) => anchor.repo === repo).length,
+      });
+      observations.push(...collected.observations);
+      anchors.push(...collected.anchors);
+      warnings.push(...collected.warnings);
+      recordUntouched(repo, collected.untouched);
+      readsThisRound += collected.observations.length;
+    }
+    if (readsThisRound === 0) break;
+    warnings.push(`reinvested budget: round ${round} read ${readsThisRound} unread search hit(s) for unresolved question(s) ${pending.join(", ")}.`);
+    ({ assessments, coverage, outcome } = assess());
+  }
   for (const candidate of candidates) {
     const repoAnchors = anchors.filter((anchor) => anchor.repo === candidate.repo);
     if (repoAnchors.length) candidate.candidateSignals.push({ key: "source_observation", label: `${repoAnchors.length} source anchor(s) collected for assessment.`, source: "file", confidence: 0.5, evidence: repoAnchors });
   }
-
-  const allowedObservations = observations.filter((observation) => brief.allowedSourceKinds.includes(observation.kind));
-  const assessments = assessBrief(brief, candidates, allowedObservations);
-  const { coverage, outcome } = deriveBriefCoverage({
-    brief, candidateRepos: candidates.map((candidate) => candidate.repo), observations, assessments,
-    probes: [...historyProbes, ...scheduled], probeOutcomes: outcomes, providerName: deps.provider.name,
-  });
-  const scoredCandidates: ScoredCandidate[] = candidates.map((candidate) => scoreCandidate(makeFeatureSpec(brief), candidate, anchors.filter((anchor) => anchor.repo === candidate.repo), { now: now() }));
+  const featureSpec = briefFeatureSpec(brief);
+  // Brief runs carry no legacy candidate scores: the claim ledger and
+  // coverage say what each repository established, and the report renders that.
+  const scoredCandidates: ScoredCandidate[] = [];
+  // A repository is selected when the engine supported at least one of its claims.
+  const selectedRepos = candidates.map((candidate) => candidate.repo)
+    .filter((repo) => assessments.some((assessment) => assessment.subject.repo === repo && assessment.status === "supported" && assessment.assessorOrigin === "engine"));
   const candidateStates = candidates.map((candidate) => {
     const inspected = observations.some((observation) => observation.repo === candidate.repo);
     const eligible = brief.questions.filter((question) => question.required).every((question) => question.obligations.every((obligation, obligationIndex) => obligationSatisfied(question.id, obligation, obligationIndex, [candidate.repo], assessments)));
     return { repo: candidate.repo, state: eligible ? "eligible" as const : inspected ? "ineligible" as const : "uninspected" as const, ...(brief.seeds.some((seed) => seed.repo === candidate.repo) ? { reason: `Caller supplied seed (${brief.seeds.find((seed) => seed.repo === candidate.repo)!.origin}); no proof credit without source assessment.` } : {}) };
   });
-  ledger.elapsedMs = (deps.resumeLedger?.elapsedMs ?? 0) + Math.max(0, now().getTime() - Date.parse(ledger.startedAt ?? createdAt));
+  ledger.elapsedMs = (deps.resumeLedger?.elapsedMs ?? 0) + (deps.deterministic ? 0 : Math.max(0, now().getTime() - Date.parse(ledger.startedAt ?? createdAt)));
+  if (deps.deterministic) {
+    ledger.startedAt = DEFAULT_TIME;
+    ledger.deadlineAt = new Date(Date.parse(DEFAULT_TIME) + brief.budgets.deadlineMs).toISOString();
+  }
   const untouchedQuestions = coverage.filter((item) => brief.questions.find((question) => question.id === item.questionId)?.required && item.status !== "satisfied").map((item) => ({ questionId: item.questionId, reason: item.status === "not_attempted" ? "No probe or source read was attempted." : "The question was attempted but remains unresolved." }));
   const untouchedRepos = candidates.filter((candidate) => {
     const repoObservations = observations.filter((observation) => observation.repo === candidate.repo);
@@ -274,64 +386,116 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
     schemaVersion: 2, evidencePolicyVersion: RESEARCH_RUN_V2_EVIDENCE_POLICY_VERSION,
     providerName: deps.provider.name,
     evidenceOrigin: deps.provider.name === "mock" ? "synthetic_mock" : "repository_observation",
-    id: runId(legacyRunKey(brief), now, deps.deterministic, deps.parentRunId), createdAt, goal: brief.goal, featureSpec: makeFeatureSpec(brief),
+    id: runId(legacyRunKey(brief), now, deps.deterministic, deps.parentRunId), createdAt, goal: brief.goal, featureSpec,
     probes: legacyProbes, probesV2: allProbes, compiledProbes: allProbes, probeOutcomes: outcomes, budgetLedger: ledger, brief,
-    candidates, scoredCandidates, selectedRepos: scoredCandidates.map((candidate) => candidate.repo), explanations: [], artifacts: [],
+    candidates, scoredCandidates, selectedRepos, explanations: [], artifacts: [],
     warnings: [...new Set(warnings)], observations, assessments, coverage, outcome, candidateStates, explanationResults: [],
     ...(deps.parentRunId ? { parentRunId: deps.parentRunId } : {}),
   };
-}
-
-function makeFeatureSpec(brief: ResearchBrief): FeatureSpec {
-  const proofRequirements: ProofRequirement[] = brief.questions.flatMap((question) => question.obligations.flatMap((obligation, index) => obligation.facts.map((fact, factIndex) => ({ key: `${question.id}_${index}_${factIndex}`, description: factLabel(fact), required: question.required, signals: fact.kind === "dependency" ? [fact.packageName] : fact.kind === "config" ? [fact.keyPath, ...(fact.value === undefined ? [] : [String(fact.value)])] : fact.kind === "workflow" ? [fact.command] : fact.signals }))))
-  const terms = brief.vocabulary.map((term) => term.text);
-  return normalizeFeatureSpec(brief.goal, { goalKind: "research", feature: brief.goal, featureKey: legacyFeatureKey(brief), requiredConcepts: [...new Set([...terms, ...proofRequirements.flatMap((item) => item.signals)])], proofRequirements });
-}
-
-function legacyFeatureKey(brief: ResearchBrief): string | undefined {
-  try {
-    return normalizeFeatureSpec(brief.goal).featureKey;
-  } catch {
-    return undefined;
-  }
 }
 
 function legacyRunKey(brief: ResearchBrief): string {
   return legacyFeatureKey(brief)?.replace(/-/g, "_") ?? brief.id;
 }
 
-function assessBrief(brief: ResearchBrief, candidates: CandidateRepo[], observations: Parameters<NonNullable<typeof claimAssessorRegistry[string]>>[1] extends readonly (infer T)[] ? T[] : never): ResearchRunV2["assessments"] {
-  const assessments: ResearchRunV2["assessments"] = [];
-  for (const question of brief.questions) {
-    question.obligations.forEach((obligation, obligationIndex) => {
-      for (const [factIndex, fact] of obligation.facts.entries()) {
-        const method = fact.kind === "dependency" ? "dependency_declaration" : fact.kind === "config" ? "config_value" : fact.kind === "workflow" ? "workflow_command" : "exact_source_quotation";
-        const target: ClaimTarget = fact.kind === "quotation" ? fact : fact;
-        for (const candidate of candidates) {
-          const repoObservations = observations.filter((observation) => observation.repo === candidate.repo);
-          const revisionBoundFact = fact.kind !== "quotation" || !fact.path?.startsWith("issues/");
-          const revisions = revisionBoundFact
-            ? [...new Set(repoObservations.flatMap((observation) => observation.revisionStatus === "immutable" && observation.resolvedRevision ? [observation.resolvedRevision] : []))]
-            : [];
-          const base = { claimId: `claim_${question.id}_${obligationIndex}_${factIndex}_${fact.kind}_${candidate.repo.replace(/[^a-zA-Z0-9_-]/g, "_")}`, questionId: question.id, subject: { repo: candidate.repo, ...(revisions.length === 1 ? { revision: revisions[0] } : {}) }, assertion: renderTargetAssertion(target), target };
-          const assessor = claimAssessorRegistry[method];
-          if (assessor) {
-            const assessment = assessor(base, observations);
-            if (revisionBoundFact && revisions.length === 0 && repoObservations.some((observation) => observation.kind === "repository_file")) {
-              const limitation = repoObservations.some((observation) => observation.revisionStatus === "moving_ref")
-                ? "The source was read from a moving branch; its revision may change between runs."
-                : "The source revision is unknown, so this assessment cannot be tied to an immutable commit.";
-              assessment.limitations = [...new Set([...assessment.limitations, limitation])];
-            }
-            assessments.push(assessment);
-          }
-        }
-      }
-    });
+
+/**
+ * Choose which discovered repositories become candidates. Seeds come first,
+ * then repositories that matched the most distinct questions, then a
+ * round-robin across questions in `questionOrder` (the caller passes the
+ * weakest-covered question first), each in search-result order.
+ * Without the round-robin, one broad search (a popular package name) filled
+ * every candidate slot and the other questions' leads were never read.
+ */
+export function selectCandidateRepos(input: {
+  associations: ReadonlyMap<string, ReadonlySet<string>>;
+  probeQuestions: ReadonlyMap<string, readonly string[]>;
+  questionOrder: readonly string[];
+  seeds: readonly string[];
+  limit: number;
+}): string[] {
+  const questionsOf = (repo: string) => new Set([...(input.associations.get(repo) ?? [])].flatMap((probeId) => input.probeQuestions.get(probeId) ?? []));
+  const discovered = [...input.associations.keys()];
+  const chosen: string[] = [];
+  const take = (repo: string) => {
+    if (chosen.length < input.limit && !chosen.includes(repo)) chosen.push(repo);
+  };
+  for (const seed of input.seeds) if (input.associations.has(seed)) take(seed);
+  const multi = discovered
+    .map((repo, index) => ({ repo, index, breadth: questionsOf(repo).size }))
+    .filter((entry) => entry.breadth > 1)
+    .sort((left, right) => right.breadth - left.breadth || left.index - right.index);
+  for (const { repo } of multi) take(repo);
+  const knownQuestions = [...input.questionOrder, ...new Set(discovered.flatMap((repo) => [...questionsOf(repo)]))].filter((id, index, all) => all.indexOf(id) === index);
+  const queues = knownQuestions.map((questionId) => discovered.filter((repo) => questionsOf(repo).has(questionId)));
+  const unlinked = discovered.filter((repo) => questionsOf(repo).size === 0);
+  let progressed = true;
+  while (chosen.length < input.limit && progressed) {
+    progressed = false;
+    for (const queue of queues) {
+      while (queue.length && chosen.includes(queue[0]!)) queue.shift();
+      const next = queue.shift();
+      if (next) { take(next); progressed = true; }
+    }
   }
-  return assessments;
+  for (const repo of unlinked) take(repo);
+  return chosen;
 }
 
+/** One metadata call turns a discovered repository into a candidate; failure keeps a bare shell. */
+async function describeCandidate(
+  repo: string,
+  associations: ReadonlyMap<string, ReadonlySet<string>>,
+  matchedPaths: string[],
+  provider: EvidenceProvider,
+  ledger: BudgetLedger,
+  warnings: string[],
+  brief: ResearchBrief,
+): Promise<CandidateRepo> {
+  const discoveredBy = [...(associations.get(repo) ?? [])];
+  try {
+    ledger.consumed.rpcCount += 1;
+    recordMetadataCall(ledger, "repoMetadata");
+    const metadata = await provider.getRepoMetadata({ repo });
+    const seed = brief.seeds.find((item) => item.repo === repo);
+    return { ...candidateShell(repo), ...metadata, discoveredBy, matchedPaths, candidateSignals: [{ key: "brief_seed_or_probe", label: seed ? `Caller supplied seed (${seed.origin}); discovery bypassed.` : "Found by a compiled brief probe; this is a lead, not proof.", source: "search", confidence: 0.25 }] };
+  } catch (error) {
+    warnings.push(`Metadata read failed for ${repo}: ${error instanceof Error ? error.message : String(error)}`);
+    const [owner = "unknown", name = repo] = repo.split("/");
+    return { repo, owner, name, discoveredBy, matchedPaths, candidateSignals: [] };
+  }
+}
+
+/** Files that declare a question's dependency/config/workflow facts. */
+function declarationPaths(question: ResearchBrief["questions"][number]): string[] {
+  const paths = question.obligations.flatMap((obligation) => obligation.facts.flatMap((fact) => {
+    if (fact.kind === "dependency") return [fact.file ?? "package.json"];
+    if ((fact.kind === "config" || fact.kind === "workflow") && fact.file) return [fact.file];
+    return [];
+  }));
+  return [...new Set(paths)];
+}
+
+/**
+ * A seed without `paths` is opened at every path the facts name. Warn when that
+ * leaves it at README.md (a pathless quotation) or tries one repository's file
+ * on several repositories (several seeds, several fact paths).
+ */
+function seedPathWarnings(brief: ResearchBrief): string[] {
+  const unscoped = brief.seeds.filter((seed) => !seed.paths);
+  const pathless = brief.questions.filter((question) => question.obligations.some((obligation) =>
+    obligation.facts.some((fact) => fact.kind === "quotation" && !fact.path)));
+  const warnings = unscoped.flatMap((seed) => pathless.map((question) =>
+    `Seed ${seed.repo} is only read at README.md for question ${question.id}: its quotation fact names no path, so none of the seed's source files is opened unless a search hit points to one. Add "path" to the fact, or "paths" to the seed, to read a specific file.`));
+  const factPaths = [...new Set(brief.questions.flatMap((question) => question.obligations.flatMap((obligation) => obligation.facts.flatMap((fact) => {
+    const named = fact.kind === "quotation" ? fact.path : fact.kind === "dependency" ? undefined : fact.file;
+    return named ? [named] : [];
+  }))))];
+  if (unscoped.length > 1 && factPaths.length > 1) {
+    warnings.push(`Fact paths are tried on every seed repository (${factPaths.join(", ")}): ${unscoped.map((seed) => seed.repo).join(", ")} each get all of them, so a path meant for one repository 404s on the others. Give each seed "paths" to read it at its own files.`);
+  }
+  return warnings;
+}
 
 function expectedPaths(brief: ResearchBrief): string[] {
   const paths = brief.questions.flatMap((question) => question.obligations.flatMap((obligation) => obligation.facts.map((fact) => {
@@ -348,6 +512,23 @@ function toLegacyProbe(probe: SearchProbeV2) {
   return { id: probe.id, kind: probe.purpose === "source_location" ? "path_targeted" as const : "high_precision" as const, query: probe.providerQuery, rationale: probe.rationale, expectedSignals: [] };
 }
 
+/**
+ * A degraded compile produced a usable probe that omits an unsupported
+ * qualifier. Say what happened to that probe this run (ran, was skipped,
+ * was reused, or never scheduled) instead of calling it a compile failure.
+ */
+function degradedProbeWarning(failure: CompileFailure, outcomes: ProbeOutcome[], reused: Set<string>): string {
+  const label = failure.probeId ? `Probe ${failure.probeId} (question ${failure.questionId})` : `Probe for question ${failure.questionId}`;
+  const outcome = failure.probeId ? outcomes.filter((item) => item.probeId === failure.probeId).at(-1) : undefined;
+  const fate = !failure.probeId ? "compiled degraded"
+    // Resumed outcomes carry the previous run's record; this run issued no search.
+    : reused.has(failure.probeId) ? "compiled degraded and was reused from the previous run without a new search"
+    : outcome?.status === "succeeded" || outcome?.status === "failed" ? `ran degraded (${outcome.status})`
+    : outcome?.status === "not_attempted" ? `compiled degraded but was not attempted (${outcome.reason ?? "not attempted"})`
+    : "compiled degraded but was not scheduled";
+  return `${label} ${fate}: ${failure.reason}`;
+}
+
 function runId(briefId: string, now: () => Date, deterministic = false, parentRunId?: string): string {
   const safeBriefId = briefId.replace(/[^a-zA-Z0-9_-]/g, "_");
   if (deterministic && !parentRunId) return `run_mock_${safeBriefId}`;
@@ -356,18 +537,27 @@ function runId(briefId: string, now: () => Date, deterministic = false, parentRu
 
 function budgetedReadProvider(provider: EvidenceProvider, ledger: BudgetLedger, now: () => Date): EvidenceProvider {
   const base = Date.parse(ledger.startedAt ?? now().toISOString());
+  // One resolution per repository and ref for the whole run: follow-up read
+  // passes reuse the pinned SHA instead of paying another metadata call.
+  const resolutions = new Map<string, Promise<Awaited<ReturnType<NonNullable<EvidenceProvider["resolveRevision"]>>>>>();
   return {
     name: provider.name,
     searchCapabilities: () => provider.searchCapabilities(),
     searchCode: (probes) => provider.searchCode(probes),
     searchRepos: (query) => provider.searchRepos(query),
     getRepoMetadata: (repo) => provider.getRepoMetadata(repo),
-    ...(provider.resolveRevision ? { resolveRevision: async (input: Parameters<NonNullable<EvidenceProvider["resolveRevision"]>>[0]) => {
-      if (provider.name !== "mock") {
-        ledger.consumed.rpcCount += 1;
-        recordMetadataCall(ledger, "revisionResolution");
+    ...(provider.resolveRevision ? { resolveRevision: (input: Parameters<NonNullable<EvidenceProvider["resolveRevision"]>>[0]) => {
+      const key = `${input.repo}@${input.ref ?? ""}`;
+      let pending = resolutions.get(key);
+      if (!pending) {
+        if (provider.name !== "mock") {
+          ledger.consumed.rpcCount += 1;
+          recordMetadataCall(ledger, "revisionResolution");
+        }
+        pending = provider.resolveRevision!(input);
+        resolutions.set(key, pending);
       }
-      return provider.resolveRevision!(input);
+      return pending;
     } } : {}),
     getFile: async (input: FileReadRequest): Promise<FileEvidence> => {
       const repoReads = ledger.consumed.fileReadsByRepo[input.repo] ?? 0;

@@ -8,7 +8,8 @@
     "questionId": { "type": "string", "minLength": 1 },
     "qualifier": { "type": "string", "minLength": 1 },
     "reason": { "type": "string", "minLength": 1 },
-    "degraded": { "type": "boolean" }
+    "degraded": { "type": "boolean" },
+    "probeId": { "type": "string", "minLength": 1 }
   },
   "additionalProperties": false
 }

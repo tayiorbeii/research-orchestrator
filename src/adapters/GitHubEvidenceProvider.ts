@@ -1,4 +1,8 @@
-import { execFileSync } from "node:child_process";
+import { Effect } from "effect";
+import { repoVisibility } from "./githubVisibility.js";
+import { sliceFile } from "./github-gh/fileSlicer.js";
+import { isFullCommitSha } from "../core/citations/verifyCitations.js";
+import type { QuotaCoordinator, QuotaResource, RateLimitHeaderUpdate } from "../core/ports/QuotaCoordinator.js";
 import type {
   EvidenceProvider,
   FileEvidence,
@@ -23,9 +27,15 @@ export interface GitHubEvidenceProviderConfig {
   baseUrl?: string;
   /** Injectable fetch for tests. */
   fetchImpl?: typeof fetch;
-  /** Injectable gh token lookup for tests; defaults to `gh auth token`. */
+  /** Optional credential lookup for callers that supply their own credential store. */
   getGhToken?: () => string | undefined;
+  quota?: QuotaCoordinator;
+  secondaryCooldownMs?: number;
+  now?: () => Date;
 }
+
+const DEFAULT_SECONDARY_COOLDOWN_MS = 60_000;
+const SECONDARY_RATE_LIMIT_RE = /secondary rate limit|abuse detection|temporarily throttled|too many requests/i;
 
 const NOT_CONFIGURED_HINT =
   "Run `gh auth login` or set GITHUB_TOKEN/GH_TOKEN, then retry; alternatively pass { token } or use --mock.";
@@ -51,68 +61,144 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
   private readonly token: string | undefined;
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly hasInjectedFetch: boolean;
+  private readonly quota: QuotaCoordinator | undefined;
+  private readonly secondaryCooldownMs: number;
+  private readonly now: () => Date;
 
   constructor(config: GitHubEvidenceProviderConfig = {}) {
     this.token =
       config.token?.trim() ||
       process.env.GITHUB_TOKEN?.trim() ||
       process.env.GH_TOKEN?.trim() ||
-      (config.getGhToken ?? getGhCliToken)();
+      config.getGhToken?.();
     this.baseUrl = config.baseUrl ?? "https://api.github.com";
     this.fetchImpl = config.fetchImpl ?? fetch;
+    this.hasInjectedFetch = config.fetchImpl !== undefined;
+    this.quota = config.quota;
+    this.secondaryCooldownMs = config.secondaryCooldownMs ?? DEFAULT_SECONDARY_COOLDOWN_MS;
+    this.now = config.now ?? (() => new Date());
+  }
+
+  get quotaCoordinator(): QuotaCoordinator | undefined {
+    return this.quota;
   }
 
   get configured(): boolean {
-    return Boolean(this.token);
+    return Boolean(this.token) || this.hasInjectedFetch;
+  }
+
+  /** Check the same credential used by live requests. Never return account data. */
+  async checkAuth(): Promise<void> {
+    await this.request("/user", { signal: AbortSignal.timeout(5_000), resource: "core" });
   }
 
   private assertConfigured(): void {
     if (!this.configured) throw providerNotConfigured("GitHub", NOT_CONFIGURED_HINT);
   }
 
-  private async request<T>(path: string, accept?: string): Promise<T> {
+  private async request<T>(
+    path: string,
+    options: { accept?: string; signal?: AbortSignal; resource?: QuotaResource } = {},
+  ): Promise<T> {
     this.assertConfigured();
+    const safePath = path.split("?")[0]!;
+    const resource = options.resource ?? "core";
+    const reservation = this.quota ? await Effect.runPromise(this.quota.reserve(resource, 1)) : undefined;
+    if (this.quota && !reservation) {
+      const snapshot = await Effect.runPromise(this.quota.snapshot(resource));
+      const cooldownUntil = "cooldownUntil" in snapshot && typeof (snapshot as { cooldownUntil?: unknown }).cooldownUntil === "number"
+        ? (snapshot as { cooldownUntil: number }).cooldownUntil
+        : undefined;
+      const retryAfterMs = cooldownUntil === undefined ? undefined : Math.max(0, cooldownUntil - this.now().getTime());
+      throw new ResearchError("rate_limited", `GitHub quota unavailable for ${safePath}.`, {
+        recoverable: true,
+        suggestedAction: retryAfterMs !== undefined
+          ? `Retry after ${retryAfterMs} ms or wait for the rate-limit window.`
+          : "Wait for the rate-limit window or use a token with more quota.",
+      });
+    }
     const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+      signal: options.signal ?? AbortSignal.timeout(30_000),
       headers: {
         Authorization: `Bearer ${this.token}`,
-        Accept: accept ?? "application/vnd.github+json",
+        Accept: options.accept ?? "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
       },
     });
-    if (response.status === 401 || response.status === 404 || (response.status === 403 && response.headers.get("x-ratelimit-remaining") !== "0")) {
-      throw new ResearchError("access_denied", `GitHub denied access (${response.status}) for ${path}.`, {
-        recoverable: false,
-        suggestedAction: "Check the requested repository and the caller's existing access; the provider will not retry or change credentials.",
-      });
-    }
-    if (response.status === 429 || response.status === 403) {
-      throw new ResearchError("rate_limited", `GitHub rate limited (${response.status}) for ${path}.`, {
-        recoverable: true,
-        suggestedAction: "Wait for the rate-limit window or use a token with more quota.",
-      });
-    }
+    const baseUpdate = parseRateLimitHeaders(response.headers, resource, this.now().getTime());
     if (!response.ok) {
-      throw new ResearchError("incomplete_results", `GitHub request failed (${response.status}) for ${path}.`, {
+      const errorText = await response.text().catch(() => "");
+      const hasSecondaryBody = SECONDARY_RATE_LIMIT_RE.test(extractGitHubMessage(errorText));
+      const isSecondary = response.status === 429
+        || (response.status >= 400 && response.headers.get("retry-after") !== null)
+        || (response.status === 403 && hasSecondaryBody);
+      const update: RateLimitHeaderUpdate = isSecondary
+        ? {
+            ...baseUpdate,
+            secondary: true,
+            retryAfterMs: baseUpdate.retryAfterMs !== undefined && baseUpdate.retryAfterMs > 0
+              ? baseUpdate.retryAfterMs
+              : this.secondaryCooldownMs,
+          }
+        : baseUpdate;
+      await this.recordRateLimit(update);
+      if (response.status === 401 || response.status === 404) {
+        throw new ResearchError("access_denied", `GitHub denied access (${response.status}) for ${safePath}.`, {
+          recoverable: false,
+          suggestedAction: "Check the requested repository and the caller's existing access; the provider will not retry or change credentials.",
+        });
+      }
+      if (isSecondary || (response.status === 403 && update.remaining === 0)) {
+        throw new ResearchError("rate_limited", `GitHub rate limited (${response.status}) for ${safePath}.`, {
+          recoverable: true,
+          suggestedAction: update.retryAfterMs !== undefined
+            ? `Wait ${update.retryAfterMs} ms for the rate-limit cooldown.`
+            : "Wait for the rate-limit window or use a token with more quota.",
+        });
+      }
+      if (response.status === 403) {
+        throw new ResearchError("access_denied", `GitHub denied access (${response.status}) for ${safePath}.`, {
+          recoverable: false,
+          suggestedAction: "Check the requested repository and the caller's existing access; the provider will not retry or change credentials.",
+        });
+      }
+      throw new ResearchError("incomplete_results", `GitHub request failed (${response.status}) for ${safePath}.`, {
         recoverable: true,
       });
     }
-    if (accept === "application/vnd.github.sha") return (await response.text()) as T;
+    await this.recordRateLimit(baseUpdate);
+    if (options.accept === "application/vnd.github.sha") return (await response.text()) as T;
     return (await response.json()) as T;
   }
 
-  async searchCode(probes: SearchProbe[]): Promise<NormalizedSearchResult[]> {
+  private async recordRateLimit(update: RateLimitHeaderUpdate): Promise<void> {
+    if (!this.quota) return;
+    if (
+      update.secondary === true || update.limit !== undefined || update.remaining !== undefined ||
+      update.resetsAt !== undefined || update.retryAfterMs !== undefined
+    ) {
+      await Effect.runPromise(this.quota.updateFromHeaders(update));
+    }
+  }
+
+  async searchCode(probes: SearchProbe[], options?: { limit?: number }): Promise<NormalizedSearchResult[]> {
     this.assertConfigured();
     const results: NormalizedSearchResult[] = [];
     for (const probe of probes) {
       if (probe.kind === "repo_search") continue;
       const q = encodeURIComponent(toGitHubQuery(probe.query));
       const data = await this.request<{
-        items?: Array<{ repository?: { full_name?: string }; path?: string }>;
+        items?: Array<{ repository?: { full_name?: string; private?: boolean; visibility?: string }; path?: string }>;
         incomplete_results?: boolean;
-      }>(`/search/code?q=${q}&per_page=10`);
+      }>(`/search/code?q=${q}&per_page=${Math.min(options?.limit ?? 10, 100)}`, { resource: "code_search" });
       for (const item of data.items ?? []) {
         if (!item.repository?.full_name || !item.path) continue;
-        results.push({ repo: item.repository.full_name, path: item.path, probeId: probe.id, truncated: data.incomplete_results === true });
+        const visibility = repoVisibility(item.repository);
+        results.push({
+          repo: item.repository.full_name, path: item.path, probeId: probe.id, truncated: data.incomplete_results === true,
+          ...(visibility ? { visibility } : {}),
+        });
       }
     }
     return results;
@@ -127,28 +213,31 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
         stargazers_count?: number;
         archived?: boolean;
         pushed_at?: string;
+        private?: boolean;
+        visibility?: string;
       }>;
-    }>(`/search/repositories?q=${encodeURIComponent(query.query)}&per_page=${query.maxResults ?? 10}`);
-    return (data.items ?? []).map((item) => ({
-      repo: item.full_name,
-      url: item.html_url,
-      description: item.description,
-      stars: item.stargazers_count,
-      archived: item.archived,
-      pushedAt: item.pushed_at,
-    }));
+    }>(`/search/repositories?q=${encodeURIComponent(query.query)}&per_page=${query.maxResults ?? 10}`, { resource: "search" });
+    return (data.items ?? []).map((item) => {
+      const visibility = repoVisibility(item);
+      return {
+        repo: item.full_name, url: item.html_url, description: item.description,
+        stars: item.stargazers_count, archived: item.archived, pushedAt: item.pushed_at,
+        ...(visibility ? { visibility } : {}),
+      };
+    });
   }
 
   async searchIssues(input: IssueSearchQuery): Promise<IssueProposal[]> {
     const query = [input.query, input.repo ? `repo:${input.repo}` : undefined].filter(Boolean).join(" ");
     const data = await this.request<{ items?: Array<GitHubIssue & { pull_request?: unknown }> }>(
       `/search/issues?q=${encodeURIComponent(query)}+is%3Aissue&per_page=${input.maxResults}`,
+      { resource: "search" },
     );
     return (data.items ?? []).filter((item) => !item.pull_request).map(normalizeIssue);
   }
 
   async getIssue(input: IssueReadRequest): Promise<IssueProposal> {
-    const data = await this.request<GitHubIssue>(`/repos/${input.repo}/issues/${input.number}`);
+    const data = await this.request<GitHubIssue>(`/repos/${input.repo}/issues/${input.number}`, { resource: "core" });
     return normalizeIssue(data);
   }
 
@@ -162,7 +251,10 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
       archived?: boolean;
       stargazers_count?: number;
       pushed_at?: string;
-    }>(`/repos/${repo.repo}`);
+      private?: boolean;
+      visibility?: string;
+    }>(`/repos/${repo.repo}`, { resource: "core" });
+    const visibility = repoVisibility(data);
     return {
       repo: data.full_name,
       owner: data.owner.login,
@@ -172,13 +264,17 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
       archived: data.archived,
       stars: data.stargazers_count,
       pushedAt: data.pushed_at,
+      ...(visibility ? { visibility } : {}),
     };
   }
 
   async resolveRevision(input: RepoRef): Promise<RevisionResolution> {
     if (!input.ref) return { unavailableReason: "The repository default branch is unknown; no revision was fabricated." };
     try {
-      const sha = await this.request<string>(`/repos/${input.repo}/commits/${encodeURIComponent(input.ref)}`, "application/vnd.github.sha");
+      const sha = await this.request<string>(`/repos/${input.repo}/commits/${encodeURIComponent(input.ref)}`, {
+        accept: "application/vnd.github.sha",
+        resource: "core",
+      });
       if (!/^[a-f0-9]{40}$/i.test(sha.trim())) return { unavailableReason: "GitHub did not return a 40-character commit SHA." };
       return { sha: sha.trim(), ref: input.ref, source: "provider" };
     } catch (error) {
@@ -188,16 +284,25 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
 
   async getFile(input: FileReadRequest): Promise<FileEvidence> {
     try {
-      const data = await this.request<{ path?: string; content?: string; encoding?: string }>(
+      const data = await this.request<{ path?: string; content?: string; encoding?: string; size?: number; type?: string }>(
         `/repos/${input.repo}/contents/${encodeURIComponent(input.path).replace(/%2F/g, "/")}${
           input.ref ? `?ref=${encodeURIComponent(input.ref)}` : ""
         }`,
+        { resource: "core" },
       );
-      const content =
-        data.content && data.encoding === "base64"
-          ? Buffer.from(data.content, "base64").toString("utf8")
-          : undefined;
-      return { provider: "github", repo: input.repo, path: data.path ?? input.path, ref: input.ref, content };
+      const path = data.path ?? input.path;
+      const base: FileEvidence = { provider: "github", repo: input.repo, path, ref: input.ref };
+      if (typeof data.content !== "string" || data.encoding !== "base64" || (data.type && data.type !== "file")) {
+        return { ...base, readStatus: "unavailable", unavailableReason: "GitHub did not return readable file content." };
+      }
+      const bytes = Buffer.from(data.content, "base64");
+      if (data.size !== undefined && bytes.length !== data.size) {
+        return { ...base, readStatus: "unavailable", unavailableReason: "GitHub did not return the full file content." };
+      }
+      return {
+        ...base, ...sliceFile(bytes, input),
+        ...(path === input.path && isFullCommitSha(input.ref) ? { resolvedRevision: input.ref.toLowerCase() } : {}),
+      };
     } catch (error) {
       if (error instanceof ResearchError && error.code === "provider_not_configured") throw error;
       return {
@@ -227,22 +332,44 @@ function normalizeIssue(issue: GitHubIssue): IssueProposal {
 }
 
 /** Convert probe syntax ("a" "b" path:foo) to GitHub code-search qualifiers. */
-function getGhCliToken(): string | undefined {
-  try {
-    const token = execFileSync("gh", ["auth", "token"], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-      timeout: 5_000,
-    }).trim();
-    return token || undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 export function toGitHubQuery(query: string): string {
   return query
     .replace(/path:(\S+)/g, "path:$1")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+function parseRateLimitHeaders(headers: Headers, resource: QuotaResource, nowMs: number): RateLimitHeaderUpdate {
+  const reported = headers.get("x-ratelimit-resource");
+  const reset = parseNonNegative(headers.get("x-ratelimit-reset"));
+  const retry = headers.get("retry-after");
+  const retrySeconds = parseNonNegative(retry);
+  const retryDate = retry === null ? Number.NaN : Date.parse(retry);
+  return {
+    resource: reported === "core" || reported === "search" || reported === "code_search" || reported === "graphql"
+      ? reported
+      : resource,
+    limit: parseNonNegative(headers.get("x-ratelimit-limit")),
+    remaining: parseNonNegative(headers.get("x-ratelimit-remaining")),
+    resetsAt: reset !== undefined && reset <= 8.64e12 ? reset * 1_000 : undefined,
+    retryAfterMs: retrySeconds !== undefined
+      ? retrySeconds * 1_000
+      : Number.isFinite(retryDate) ? Math.max(0, retryDate - nowMs) : undefined,
+  };
+}
+
+function parseNonNegative(value: string | null): number | undefined {
+  if (value === null || !/^\d+$/.test(value.trim())) return undefined;
+  const parsed = Number(value.trim());
+  return Number.isSafeInteger(parsed) ? parsed : undefined;
+}
+
+function extractGitHubMessage(body: string): string {
+  if (!body) return "";
+  try {
+    const parsed = JSON.parse(body) as { message?: unknown };
+    return typeof parsed?.message === "string" ? parsed.message : body;
+  } catch {
+    return body;
+  }
 }

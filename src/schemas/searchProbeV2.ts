@@ -1,85 +1,90 @@
-import { z } from "zod";
+import { Schema } from "effect";
+import { Integer, JsNumber, mutableArray, mutableStruct, optional, withCrossFieldIssues } from "./schemaHelpers.js";
 import { SourceObservationKindSchema } from "./researchContracts.js";
 
-export const SearchProbePurposeSchema = z.enum(["discovery", "source_location", "candidate_check"]);
-export const SearchProbeV2Schema = z.object({
-  id: z.string().min(1),
-  questionIds: z.array(z.string().min(1)),
-  mechanismIds: z.array(z.string().min(1)),
-  termIds: z.array(z.string().min(1)),
+export const SearchProbePurposeSchema = Schema.Literals(["discovery", "source_location", "candidate_check"]);
+export const SearchProbeV2Schema = mutableStruct({
+  id: Schema.NonEmptyString,
+  questionIds: mutableArray(Schema.NonEmptyString),
+  mechanismIds: mutableArray(Schema.NonEmptyString),
+  termIds: mutableArray(Schema.NonEmptyString),
   purpose: SearchProbePurposeSchema,
-  intent: z.string().min(1),
-  providerQuery: z.string().min(1),
-  providerArgs: z.record(z.unknown()),
-  expectedSourceKinds: z.array(SourceObservationKindSchema),
-  expectedPaths: z.array(z.string()),
-  capabilityVersion: z.string().optional(),
-  rationale: z.string().min(1),
-  alternativesLeftOpen: z.array(z.string()),
-  predecessorProbeIds: z.array(z.string()),
-  refinementReason: z.enum(["ambiguous_terms", "incidental_matches", "empty_scoped_result", "unsupported_qualifier", "new_term_observed"]).optional(),
+  intent: Schema.NonEmptyString,
+  providerQuery: Schema.NonEmptyString,
+  providerArgs: Schema.Record(Schema.String, Schema.mutableKey(Schema.Unknown)),
+  expectedSourceKinds: mutableArray(SourceObservationKindSchema),
+  expectedPaths: mutableArray(Schema.String),
+  capabilityVersion: optional(Schema.String),
+  rationale: Schema.NonEmptyString,
+  alternativesLeftOpen: mutableArray(Schema.String),
+  predecessorProbeIds: mutableArray(Schema.String),
+  refinementReason: optional(Schema.Literals(["ambiguous_terms", "incidental_matches", "empty_scoped_result", "unsupported_qualifier", "new_term_observed"])),
 });
-export type SearchProbeV2 = z.infer<typeof SearchProbeV2Schema>;
+export type SearchProbeV2 = Schema.Schema.Type<typeof SearchProbeV2Schema>;
 
-export const ProbeOutcomeSchema = z.object({
-  probeId: z.string().min(1),
-  status: z.enum(["not_attempted", "succeeded", "failed"]),
-  resultClass: z.enum(["empty", "relevant_leads", "noisy", "pagination_limit"]).optional(),
-  basis: z.string().optional(),
-  errorClass: z.string().optional(),
-  failureKind: z.enum(["transport_failure", "access_denied", "pagination_limit"]).optional(),
-  truncated: z.boolean().optional(),
-  resultIds: z.array(z.string()),
-  queryUnits: z.number().int().nonnegative(),
-  requestCount: z.number().int().nonnegative(),
-  durationMs: z.number().nonnegative().optional(),
-  reason: z.string().optional(),
-  predecessorProbeIds: z.array(z.string()),
-}).superRefine((outcome, ctx) => {
+const ProbeOutcomeBaseSchema = mutableStruct({
+  probeId: Schema.NonEmptyString,
+  status: Schema.Literals(["not_attempted", "succeeded", "failed"]),
+  resultClass: optional(Schema.Literals(["empty", "relevant_leads", "noisy", "pagination_limit"])),
+  basis: optional(Schema.String),
+  errorClass: optional(Schema.String),
+  failureKind: optional(Schema.Literals(["transport_failure", "access_denied", "rate_limited", "pagination_limit"])),
+  truncated: optional(Schema.Boolean),
+  resultIds: mutableArray(Schema.String),
+  queryUnits: Integer.check(Schema.isGreaterThanOrEqualTo(0)),
+  requestCount: Integer.check(Schema.isGreaterThanOrEqualTo(0)),
+  durationMs: optional(JsNumber.check(Schema.isGreaterThanOrEqualTo(0))),
+  reason: optional(Schema.String),
+  predecessorProbeIds: mutableArray(Schema.String),
+});
+
+export const ProbeOutcomeSchema = withCrossFieldIssues(ProbeOutcomeBaseSchema, (outcome) => {
+  const issues: Schema.FilterIssue[] = [];
   if (outcome.status === "succeeded" && (!outcome.resultClass || !outcome.basis)) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["basis"], message: "Successful outcomes require a result class and its basis." });
+    issues.push({ path: ["basis"], issue: "Successful outcomes require a result class and its basis." });
   }
   if (outcome.status !== "succeeded" && outcome.resultClass !== undefined) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["resultClass"], message: "Only successful outcomes have a result class." });
+    issues.push({ path: ["resultClass"], issue: "Only successful outcomes have a result class." });
   }
+  return issues;
 });
-export type ProbeOutcome = z.infer<typeof ProbeOutcomeSchema>;
+export type ProbeOutcome = Schema.Schema.Type<typeof ProbeOutcomeSchema>;
 
-export const BudgetLedgerSchema = z.object({
-  limits: z.object({
-    maxQuestions: z.number().int().nonnegative(),
-    queryUnits: z.number().int().nonnegative(),
-    reconnaissanceReads: z.number().int().nonnegative(),
-    fileReads: z.number().int().nonnegative(),
-    fileReadsPerRepo: z.number().int().nonnegative(),
-    refinementRounds: z.number().int().nonnegative(),
-    refinementProbes: z.number().int().nonnegative(),
-    deadlineMs: z.number().int().positive(),
+export const BudgetLedgerSchema = mutableStruct({
+  limits: mutableStruct({
+    maxQuestions: Integer.check(Schema.isGreaterThanOrEqualTo(0)),
+    queryUnits: Integer.check(Schema.isGreaterThanOrEqualTo(0)),
+    reconnaissanceReads: Integer.check(Schema.isGreaterThanOrEqualTo(0)),
+    fileReads: Integer.check(Schema.isGreaterThanOrEqualTo(0)),
+    fileReadsPerRepo: Integer.check(Schema.isGreaterThanOrEqualTo(0)),
+    refinementRounds: Integer.check(Schema.isGreaterThanOrEqualTo(0)),
+    refinementProbes: Integer.check(Schema.isGreaterThanOrEqualTo(0)),
+    deadlineMs: Integer.check(Schema.isGreaterThan(0)),
   }),
-  consumed: z.object({
-    queryUnits: z.number().int().nonnegative(),
-    rpcCount: z.number().int().nonnegative(),
+  consumed: mutableStruct({
+    queryUnits: Integer.check(Schema.isGreaterThanOrEqualTo(0)),
+    rpcCount: Integer.check(Schema.isGreaterThanOrEqualTo(0)),
     /** Metadata RPCs counted in rpcCount but not governed by another read budget. */
-    unbudgetedMetadataCalls: z.number().int().nonnegative().optional(),
-    metadataCallBreakdown: z.record(z.number().int().nonnegative()).optional(),
-    reconnaissanceReads: z.number().int().nonnegative(),
-    fileReads: z.number().int().nonnegative(),
-    fileReadsByRepo: z.record(z.number().int().nonnegative()),
-    refinementRounds: z.number().int().nonnegative(),
-    refinementProbes: z.number().int().nonnegative(),
+    unbudgetedMetadataCalls: optional(Integer.check(Schema.isGreaterThanOrEqualTo(0))),
+    metadataCallBreakdown: optional(Schema.Record(Schema.String, Schema.mutableKey(Integer.check(Schema.isGreaterThanOrEqualTo(0))))),
+    reconnaissanceReads: Integer.check(Schema.isGreaterThanOrEqualTo(0)),
+    fileReads: Integer.check(Schema.isGreaterThanOrEqualTo(0)),
+    fileReadsByRepo: Schema.Record(Schema.String, Schema.mutableKey(Integer.check(Schema.isGreaterThanOrEqualTo(0)))),
+    refinementRounds: Integer.check(Schema.isGreaterThanOrEqualTo(0)),
+    refinementProbes: Integer.check(Schema.isGreaterThanOrEqualTo(0)),
   }),
-  reserved: z.object({ queryUnits: z.number().int().nonnegative() }).optional(),
-  startedAt: z.string().optional(),
-  deadlineAt: z.string().optional(),
-  elapsedMs: z.number().nonnegative().optional(),
-  cancelled: z.boolean(),
-  exhaustion: z.object({
-    questions: z.array(z.object({ questionId: z.string(), reason: z.string() })),
-    repositories: z.array(z.object({ repo: z.string(), reason: z.string() })),
-    referencedFiles: z.array(z.object({ repo: z.string(), path: z.string(), reason: z.string() })),
-  }).optional(),
+  reserved: optional(mutableStruct({ queryUnits: Integer.check(Schema.isGreaterThanOrEqualTo(0)) })),
+  startedAt: optional(Schema.String),
+  deadlineAt: optional(Schema.String),
+  elapsedMs: optional(JsNumber.check(Schema.isGreaterThanOrEqualTo(0))),
+  cancelled: Schema.Boolean,
+  exhaustion: optional(mutableStruct({
+    questions: mutableArray(mutableStruct({ questionId: Schema.String, reason: Schema.String })),
+    repositories: mutableArray(mutableStruct({ repo: Schema.String, reason: Schema.String })),
+    referencedFiles: mutableArray(mutableStruct({ repo: Schema.String, path: Schema.String, reason: Schema.String })),
+  })),
 });
-export type BudgetLedger = z.infer<typeof BudgetLedgerSchema>;
+export type BudgetLedger = Schema.Schema.Type<typeof BudgetLedgerSchema>;
 
 export const DEFAULT_BUDGET_LEDGER_LIMITS = Object.freeze({
   maxQuestions: 6,
@@ -92,10 +97,12 @@ export const DEFAULT_BUDGET_LEDGER_LIMITS = Object.freeze({
   deadlineMs: 60_000,
 });
 
-export const CompileFailureSchema = z.object({
-  questionId: z.string().min(1),
-  qualifier: z.string().min(1),
-  reason: z.string().min(1),
-  degraded: z.boolean(),
+export const CompileFailureSchema = mutableStruct({
+  questionId: Schema.NonEmptyString,
+  qualifier: Schema.NonEmptyString,
+  reason: Schema.NonEmptyString,
+  degraded: Schema.Boolean,
+  /** The usable probe a degraded compile produced; absent for true failures. */
+  probeId: optional(Schema.NonEmptyString),
 });
-export type CompileFailure = z.infer<typeof CompileFailureSchema>;
+export type CompileFailure = Schema.Schema.Type<typeof CompileFailureSchema>;

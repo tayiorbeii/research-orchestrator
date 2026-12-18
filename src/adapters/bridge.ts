@@ -1,3 +1,5 @@
+import { GhGitHubEvidenceProvider } from "./github-gh/GhGitHubEvidenceProvider.js";
+import { createGhRunner, hasGhAuth } from "./github-gh/ghRunner.js";
 import { isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -5,6 +7,8 @@ import {
   type OctocodeToolCaller,
 } from "./OctocodeEvidenceProvider.js";
 import { DeepWikiExplainer, type DeepWikiExplainerConfig } from "./DeepWikiExplainer.js";
+import { GitHubEvidenceProvider } from "./GitHubEvidenceProvider.js";
+import type { RepoRef, RevisionResolution } from "./EvidenceProvider.js";
 import { ResearchError, providerNotConfigured } from "../core/errors.js";
 
 /**
@@ -25,11 +29,8 @@ export const OCTOCODE_BRIDGE_ENV = "RESEARCH_OCTOCODE_BRIDGE";
 export const DEEPWIKI_BRIDGE_ENV = "RESEARCH_DEEPWIKI_BRIDGE";
 
 export const OCTOCODE_WIRING_HINT =
-  "Wire a live Octocode bridge: pass callTool to new OctocodeEvidenceProvider({ callTool }), " +
-  "call setOctocodeToolCaller(callTool) from host code, or set " +
-  `${OCTOCODE_BRIDGE_ENV}=<path to a module exporting an OctocodeToolCaller> ` +
-  "(default export, `callTool`, or a `createOctocodeToolCaller` factory). " +
-  "Otherwise run with --mock. See docs/04_octocode_integration.md.";
+  "Set RESEARCH_OCTOCODE_BRIDGE to the built bridge module or supply callTool. " +
+  "Run doctor. With GitHub auth, use --mode github without --resume. See docs/RUNBOOK.md.";
 
 export const DEEPWIKI_WIRING_HINT =
   "Wire a DeepWiki bridge: pass askQuestion to new DeepWikiExplainer({ askQuestion }), " +
@@ -67,11 +68,11 @@ async function loadBridgeModule(spec: string, envName: string): Promise<Record<s
     : pathToFileURL(isAbsolute(spec) ? spec : resolve(spec)).href;
   try {
     return (await import(url)) as Record<string, unknown>;
-  } catch (error) {
+  } catch {
     throw new ResearchError(
       "provider_not_configured",
-      `Failed to load bridge module from ${envName}=${spec}: ${(error as Error).message}`,
-      { recoverable: true, suggestedAction: `Fix or unset ${envName}.` },
+      `Could not load the module named by ${envName}. Check its path and build.`,
+      { recoverable: true, suggestedAction: envName === OCTOCODE_BRIDGE_ENV ? OCTOCODE_WIRING_HINT : `Fix or unset ${envName}.` },
     );
   }
 }
@@ -141,6 +142,8 @@ export interface ResolveOctocodeProviderOptions {
   maxResultsPerProbe?: number;
   /** Throw a structured provider_not_configured error when no bridge is found. */
   requireConfigured?: boolean;
+  /** Pin repositories to commit SHAs (see githubRevisionResolver); off by default. */
+  revisionResolver?: (input: RepoRef) => Promise<RevisionResolution>;
 }
 
 /**
@@ -168,11 +171,40 @@ export async function resolveOctocodeProvider(
   const provider = new OctocodeEvidenceProvider({
     callTool,
     maxResultsPerProbe: options.maxResultsPerProbe,
+    ...(options.revisionResolver ? { revisionResolver: options.revisionResolver } : {}),
   });
   if (options.requireConfigured && !provider.configured) {
     throw providerNotConfigured("Octocode", OCTOCODE_WIRING_HINT);
   }
   return provider;
+}
+
+/** Resolve pinned revisions through configured GitHub evidence when Octocode has no revision data. */
+export function githubRevisionResolver(config: { github?: GitHubEvidenceProvider } = {}): (input: RepoRef) => Promise<RevisionResolution> {
+  const resolve = async () => {
+    const rest = config.github ?? new GitHubEvidenceProvider();
+    if (rest.configured) return rest;
+    if (config.github) return undefined;
+    const runner = createGhRunner();
+    return await hasGhAuth(runner) ? new GhGitHubEvidenceProvider({ runner }) : undefined;
+  };
+  let provider: ReturnType<typeof resolve> | undefined;
+  return async (input) => {
+    provider ??= resolve();
+    const github = await provider;
+    if (!github) return { unavailableReason: "No GitHub token or authenticated GitHub CLI is available to pin the revision (run `gh auth login` or set GITHUB_TOKEN)." };
+    let ref = input.ref;
+    if (!ref) {
+      // Search metadata seldom names the default branch; one metadata call does.
+      try {
+        ref = (await github.getRepoMetadata({ repo: input.repo })).defaultBranch;
+      } catch (error) {
+        return { unavailableReason: `GitHub metadata lookup failed: ${(error as Error).message}` };
+      }
+      if (!ref) return { unavailableReason: "The repository default branch is unknown; no revision was fabricated." };
+    }
+    return github.resolveRevision({ repo: input.repo, ref });
+  };
 }
 
 export interface ResolveDeepWikiExplainerOptions {

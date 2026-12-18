@@ -1,3 +1,4 @@
+import { decodeSync } from "../schemas/schemaHelpers.js";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ResearchRun } from "../schemas/index.js";
@@ -9,6 +10,9 @@ import {
   downgradeImportedAnchor,
   downgradeImportedScore,
 } from "../core/evidencePolicy.js";
+import { ResearchCacheReadError, type RepoVisibilityState, type SaveRunOptions } from "../core/ports/ResearchRuntime.js";
+
+export { ResearchCacheReadError } from "../core/ports/ResearchRuntime.js";
 
 /**
  * File-based research-run cache (docs/01_architecture.md §9).
@@ -22,14 +26,21 @@ import {
  * reduced to bounded context); raw provider responses are not cached.
  */
 export class FileResearchCache {
-  constructor(private readonly rootDir: string = ".research-cache") {}
+  constructor(
+    private readonly rootDir: string = ".research-cache",
+    private readonly options: { persistPrivateEvidence?: boolean } = {},
+  ) {}
 
   private path(...segments: string[]): string {
     return join(this.rootDir, ...segments);
   }
 
-  async saveRun(run: ResearchRun): Promise<string> {
-    const completeRun = run.schemaVersion === 2 ? ResearchRunV2Schema.parse(run) : run;
+  async saveRun(run: ResearchRun, options: SaveRunOptions = {}): Promise<string> {
+    const allowPrivate = options.persistPrivateEvidence ?? this.options.persistPrivateEvidence ?? false;
+    if (!allowPrivate && !canPersistRun(run, options.repoVisibility)) {
+      return "";
+    }
+    const completeRun = run.schemaVersion === 2 ? decodeSync(ResearchRunV2Schema, run) : run;
     const versionedRun = {
       ...completeRun,
       ...("parentRunId" in run && typeof run.parentRunId === "string" ? { parentRunId: run.parentRunId } : {}),
@@ -71,7 +82,7 @@ export class FileResearchCache {
     const version = detectRunVersion(decoded);
     if (version === "unknown") return { status: "unknown_schema_version", message: `Cached run ${runId} has an unknown schema version or envelope.` };
     try {
-      const parsed = version === "v2" ? ResearchRunV2Schema.parse(decoded) : ResearchRunSchema.parse(decoded);
+      const parsed = version === "v2" ? decodeSync(ResearchRunV2Schema, decoded) : decodeSync(ResearchRunSchema, decoded);
       const currentRun = version === "v2" || (version === "v1" && parsed.evidencePolicyVersion === EVIDENCE_POLICY_VERSION);
       // Trust boundary: cache records are engine-written; caller inputs are downgraded at MCP boundaries (§5.5).
       // Legacy normalization is a read-only view; never rewrite original bytes.
@@ -133,7 +144,15 @@ export class FileResearchCache {
     }
   }
 
-  async saveRepoNotes(repo: string, notes: unknown): Promise<string> {
+  async saveRepoNotes(
+    repo: string,
+    notes: unknown,
+    options: { repoIsPrivate?: boolean; persistPrivateEvidence?: boolean } = {},
+  ): Promise<string> {
+    const allow = options.persistPrivateEvidence ?? this.options.persistPrivateEvidence ?? false;
+    if (!allow && options.repoIsPrivate !== false) {
+      return "";
+    }
     const dir = this.path("repos");
     await mkdir(dir, { recursive: true });
     const file = join(dir, `${sanitize(repo.replace("/", "__"))}.json`);
@@ -172,13 +191,36 @@ export class FileResearchCache {
   }
 }
 
-export class ResearchCacheReadError extends Error {
-  constructor(readonly code: "not_found" | "corrupt_json" | "unknown_schema_version", message: string) {
-    super(message);
-    this.name = "ResearchCacheReadError";
-  }
-}
-
 function sanitize(value: string): string {
   return value.replace(/[^a-zA-Z0-9._-]/g, "_");
+}
+
+function canPersistRun(run: ResearchRun, repoVisibility?: ReadonlyMap<string, RepoVisibilityState>): boolean {
+  for (const candidate of run.candidates) {
+    const flags = candidate as { private?: unknown; visibility?: unknown };
+    if (flags.private === true || flags.visibility === "private" || flags.visibility === "internal") {
+      return false;
+    }
+  }
+  if (run.evidenceOrigin === "synthetic_mock") return true;
+  if (!repoVisibility) {
+    return run.evidenceOrigin !== "repository_observation";
+  }
+  const referencedRepos = new Set<string>();
+  for (const candidate of run.candidates) referencedRepos.add(candidate.repo.toLowerCase());
+  for (const scored of run.scoredCandidates) referencedRepos.add(scored.repo.toLowerCase());
+  for (const repo of run.selectedRepos) referencedRepos.add(repo.toLowerCase());
+  for (const explanation of run.explanations) referencedRepos.add(explanation.repo.toLowerCase());
+  if ("observations" in run && Array.isArray(run.observations)) {
+    for (const observation of run.observations) {
+      if (observation.repo) referencedRepos.add(observation.repo.toLowerCase());
+    }
+  }
+  if ("brief" in run && run.brief && Array.isArray(run.brief.seeds)) {
+    for (const seed of run.brief.seeds) referencedRepos.add(seed.repo.toLowerCase());
+  }
+  for (const repo of referencedRepos) {
+    if (repoVisibility.get(repo) !== "public") return false;
+  }
+  return true;
 }

@@ -58,6 +58,22 @@ describe("readBridgeConfig", () => {
     expect(cfg.cwd).toBe("/tmp");
   });
 
+  it("keeps npx out of the caller's npm project unless a cwd is explicit", () => {
+    const config = { RESEARCH_OCTOCODE_COMMAND: "/usr/bin/npx", RESEARCH_OCTOCODE_ARGS: "-y @octocodeai/mcp@latest" };
+    expect(readBridgeConfig(config).cwd).toEqual(expect.stringMatching(/[/\\]bridges$/));
+    expect(readBridgeConfig({ ...config, RESEARCH_OCTOCODE_CWD: "/tmp" }).cwd).toBe("/tmp");
+    expect(readBridgeConfig({ RESEARCH_OCTOCODE_COMMAND: "./my-server" }).cwd).toBeUndefined();
+  });
+
+  it("explains a closed stdio server without exposing subprocess diagnostics", async () => {
+    const caller = createOctocodeToolCaller({ env: {
+      RESEARCH_OCTOCODE_COMMAND: process.execPath, GH_TOKEN: "fake",
+      RESEARCH_OCTOCODE_ARGS: JSON.stringify(["-e", "console.error('private');process.exit(1)"]),
+      RESEARCH_OCTOCODE_MAX_RETRIES: "0",
+    } });
+    await expect(caller("ghSearchCode", {})).rejects.toThrow(/closed.*--mode github.*without --resume/i);
+  });
+
   it("parses SSE url + api key + transport", () => {
     const cfg = readBridgeConfig({
       RESEARCH_OCTOCODE_TRANSPORT: "sse",

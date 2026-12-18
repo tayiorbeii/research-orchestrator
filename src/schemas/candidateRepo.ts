@@ -1,7 +1,8 @@
-import { z } from "zod";
+import { Schema } from "effect";
+import { JsNumber, mutableArray, mutableStruct, optional } from "./schemaHelpers.js";
 import { EvidenceAnchorSchema } from "./evidenceAnchor.js";
 
-export const SignalSourceSchema = z.enum([
+export const SignalSourceSchema = Schema.Literals([
   "metadata",
   "search",
   "file",
@@ -9,31 +10,31 @@ export const SignalSourceSchema = z.enum([
   "human",
   "mock",
 ]);
-export type SignalSource = z.infer<typeof SignalSourceSchema>;
+export type SignalSource = Schema.Schema.Type<typeof SignalSourceSchema>;
 
-export const SignalSchema = z.object({
-  key: z.string().min(1),
-  label: z.string(),
-  weight: z.number().optional(),
+export const SignalSchema = mutableStruct({
+  key: Schema.NonEmptyString,
+  label: Schema.String,
+  weight: optional(JsNumber),
   source: SignalSourceSchema,
-  evidence: z.array(EvidenceAnchorSchema).optional(),
-  confidence: z.number().min(0).max(1),
+  evidence: optional(mutableArray(EvidenceAnchorSchema)),
+  confidence: Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 })),
 });
-export type Signal = z.infer<typeof SignalSchema>;
+export type Signal = Schema.Schema.Type<typeof SignalSchema>;
 
 /** Mirrors schemas/candidate_repo.schema.json. */
-export const CandidateRepoSchema = z.object({
-  repo: z.string().min(1),
-  owner: z.string().min(1),
-  name: z.string().min(1),
-  defaultBranch: z.string().optional(),
-  url: z.string().optional(),
-  archived: z.boolean().optional(),
-  stars: z.number().optional(),
-  pushedAt: z.string().optional(),
-  discoveredBy: z.array(z.string()),
-  matchedPaths: z.array(z.string()),
-  candidateSignals: z.array(SignalSchema),
-  raw: z.unknown().optional(),
+export const CandidateRepoSchema = mutableStruct({
+  repo: Schema.NonEmptyString,
+  owner: Schema.NonEmptyString,
+  name: Schema.NonEmptyString,
+  defaultBranch: optional(Schema.String),
+  url: optional(Schema.String),
+  archived: optional(Schema.Boolean),
+  stars: optional(JsNumber),
+  pushedAt: optional(Schema.String),
+  discoveredBy: mutableArray(Schema.String),
+  matchedPaths: mutableArray(Schema.String),
+  candidateSignals: mutableArray(SignalSchema),
+  raw: optional(Schema.Unknown),
 });
-export type CandidateRepo = z.infer<typeof CandidateRepoSchema>;
+export type CandidateRepo = Schema.Schema.Type<typeof CandidateRepoSchema>;

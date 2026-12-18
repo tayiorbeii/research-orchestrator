@@ -1,7 +1,7 @@
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { planRequest } from "../src/cli.js";
@@ -13,6 +13,7 @@ import type { ResearchBrief } from "../src/schemas/researchBrief.js";
 const CLI_ENTRY = join(process.cwd(), "dist/cli.js");
 
 beforeAll(async () => {
+  if (await access(CLI_ENTRY).then(() => true, () => false)) return;
   await promisify(execFile)(process.execPath, [join(process.cwd(), "node_modules/typescript/bin/tsc"), "-p", "tsconfig.json"], { cwd: process.cwd() });
 }, 120_000);
 
@@ -89,13 +90,14 @@ afterEach(async () => {
 });
 
 describe("CLI status contract", () => {
-  it("exits two when registered assessors have not established all required claims", async () => {
+  it("exits zero when a goal term is stated in a fixture source file", async () => {
     const result = await runCli(
       "Build a Next.js + Convex app with email magic links via Resend.",
     );
-    expect(result.code, result.stderr).toBe(2);
-    // The brief-based legacy goal adapter has no assessed anchors in this mock result.
-    expect(result.stdout).toContain("status: inconclusive");
+    // Goal words are alternative leads: `convex/auth.ts` stating `Resend` satisfies the drafted question.
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stdout).toContain("status: complete");
+    expect(result.stdout).toContain("selected: 1");
   });
 
   it("exits two for an inconclusive run", async () => {
@@ -136,6 +138,33 @@ const brief: ResearchBrief = {
 };
 
 describe("CLI entry point", () => {
+  it("recommends manual verification when no credential is available", () => {
+    const result = spawnSync(process.execPath, [CLI_ENTRY, "doctor"], {
+      env: { PATH: "", GITHUB_TOKEN: "", GH_TOKEN: "" }, encoding: "utf8",
+    });
+    expect(result.status).toBe(2);
+    expect(result.stdout).toContain("GitHub auth: missing");
+    expect(result.stdout).toContain("Recommended mode: manual");
+    expect(result.stdout).not.toContain("--mode mock");
+  });
+
+  it("explains how to switch providers without resuming or issuing live requests", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "research-switch-"));
+    tempDirs.push(cwd);
+    const ready = planRequest({ goal: "Build a Next.js + Convex app with email magic links via Resend." }).brief;
+    await writeFile(join(cwd, "brief.json"), JSON.stringify(ready));
+    const args = [CLI_ENTRY, "find", "--brief", "brief.json", "--out", "out"];
+    const parent = spawnSync(process.execPath, [...args, "--mock"], { cwd, encoding: "utf8" });
+    const id = parent.stdout.match(/Research run (\S+)/)?.[1];
+    expect(id).toBeTruthy();
+    const result = spawnSync(process.execPath, [...args, "--resume", id!, "--mode", "github"], {
+      cwd, encoding: "utf8", env: { GITHUB_TOKEN: "fake" },
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("remove --resume and use a new --out directory");
+    expect(result.stderr).not.toContain("fatal:");
+  });
+
   // Regression: the global bin (npm link) runs dist/cli.js through a symlink; a lexical
   // argv[1] comparison skipped main(), so `research-orchestrator --help` printed nothing.
   it("runs when invoked through a symlink, as the installed global binary is", async () => {
@@ -157,6 +186,23 @@ describe("CLI entry point", () => {
 });
 
 describe("CLI brief planning", () => {
+  it("ignores the request itself as local evidence, including through a symlink", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "research-self-reference-"));
+    tempDirs.push(cwd);
+    await writeFile(join(cwd, "req.json"), JSON.stringify({
+      goal: brief.goal, questions: brief.questions,
+      localArtifacts: [{ path: "alias.json" }, { path: "actual.json" }],
+    }));
+    await symlink("req.json", join(cwd, "alias.json"));
+    await writeFile(join(cwd, "actual.json"), '{"actualSetting":true}');
+    const result = await runPlanCli(["--request", "req.json", "--out", "brief.json"], cwd);
+    expect(result.code).toBe(0);
+    const terms = JSON.parse(result.stdout).brief.vocabulary.map((term: {text: string}) => term.text);
+    expect(terms).toContain("actualSetting");
+    expect(terms).not.toContain("intentHints");
+    expect(result.stderr).toContain("ignored the request file");
+  });
+
   it("plans a request without suggesting that research has already happened", () => {
     const result = planRequest({ goal: brief.goal, questions: brief.questions }, {
       draftBriefFromGoal: () => brief,
@@ -205,3 +251,24 @@ async function runCliFromBrief(brief: string, out: string, cwd: string): Promise
     child.on("close", (code) => resolve({ code, stdout, stderr }));
   });
 }
+
+describe("CLI run budgets", () => {
+  it("reports and applies --deadline-minutes and --budget overrides", async () => {
+    const result = await runCli("Next.js + Convex app with email magic links via Resend", ["--deadline-minutes", "45", "--budget", "fileReads=96", "--allow-inconclusive"]);
+    expect(result.stderr).toMatch(/budgets: deadline 45m, queryUnits 16, fileReads 96/);
+  });
+
+  it("rejects malformed budget flags", async () => {
+    const bad = await runCli("Next.js + Convex app with email magic links via Resend", ["--budget", "fileReadz=5"]);
+    expect(bad.code).toBe(1);
+    expect(bad.stderr).toMatch(/invalid --budget entry/);
+    const badMinutes = await runCli("Next.js + Convex app with email magic links via Resend", ["--deadline-minutes", "soon"]);
+    expect(badMinutes.code).toBe(1);
+    expect(badMinutes.stderr).toMatch(/--deadline-minutes must be a positive number/);
+  });
+
+  it("keeps mock runs at the one-minute brief default", async () => {
+    const result = await runCli("Next.js + Convex app with email magic links via Resend", ["--allow-inconclusive"]);
+    expect(result.stderr).toMatch(/budgets: deadline 1m,/);
+  });
+});

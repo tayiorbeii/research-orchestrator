@@ -1,0 +1,450 @@
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Effect, Layer } from "effect";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MockEvidenceProvider } from "../src/adapters/MockEvidenceProvider.js";
+import {
+  CachedEvidenceProvider,
+  hashSearchCacheKey,
+  makeSqliteCacheStoreLayer,
+  makeSqliteQuotaCoordinatorLayer,
+  openResearchDb,
+  SqliteCacheStore,
+  SqliteQuotaCoordinator,
+  withImmediateTransaction,
+  type ResearchDb,
+} from "../src/adapters/sqlite-store/index.js";
+import { ResearchError } from "../src/core/errors.js";
+import { CacheStorePort } from "../src/core/ports/CacheStore.js";
+import { QuotaCoordinatorPort } from "../src/core/ports/QuotaCoordinator.js";
+import type { SearchProbe } from "../src/schemas/index.js";
+
+const repo = "example/source";
+const sha = "0123456789abcdef0123456789abcdef01234567";
+const alternateSha = "a".repeat(40);
+const query = "unique query sentinel never persisted";
+const probe: SearchProbe = { id: "probe-1", kind: "recall", query, rationale: "Test fixture", expectedSignals: [] };
+const run = Effect.runSync;
+
+let root: string;
+let handle: ResearchDb;
+let cache: SqliteCacheStore;
+let quota: SqliteQuotaCoordinator;
+let now: number;
+
+function mockProvider() {
+  return new MockEvidenceProvider({ fixture: { candidates: [], fileContents: { [repo]: {} } } });
+}
+
+function blobPath(content: string) {
+  const digest = createHash("sha256").update(content).digest("hex");
+  return join(handle.blobsDir, digest.slice(0, 2), digest);
+}
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), "research-cache-test-"));
+  handle = openResearchDb({ rootDir: root });
+  now = 1_800_000_000_000;
+  cache = new SqliteCacheStore(handle, { now: () => now });
+  quota = new SqliteQuotaCoordinator(handle, { now: () => now });
+});
+
+afterEach(() => {
+  handle.close();
+  rmSync(root, { recursive: true, force: true });
+});
+
+describe("SQLite store", () => {
+  it("configures WAL and rolls back partial writes", () => {
+    expect(handle.dbPath).toBe(join(root, ".research-cache", "store.sqlite"));
+    expect(handle.db.prepare("PRAGMA journal_mode").get()).toMatchObject({ journal_mode: "wal" });
+    expect(handle.db.prepare("PRAGMA synchronous").get()).toMatchObject({ synchronous: 1 });
+    expect(handle.db.prepare("PRAGMA busy_timeout").get()).toMatchObject({ timeout: 2_000 });
+    expect(handle.db.prepare("PRAGMA foreign_keys").get()).toMatchObject({ foreign_keys: 1 });
+    expect(() => withImmediateTransaction(handle.db, (db) => {
+      db.exec("INSERT INTO schema_meta VALUES ('test', 'partial')");
+      throw new Error("roll back");
+    })).toThrow("roll back");
+    expect(handle.db.prepare("SELECT * FROM schema_meta WHERE key = 'test'").all()).toHaveLength(0);
+    const reopened = openResearchDb({ dbPath: handle.dbPath });
+    expect(reopened.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get()).toMatchObject({ value: "1" });
+    reopened.close();
+  });
+
+  it("provides the Effect ports with managed connections", () => {
+    const layers = Layer.merge(makeSqliteCacheStoreLayer({ rootDir: root }), makeSqliteQuotaCoordinatorLayer({ rootDir: root }));
+    const services = run(Effect.all([CacheStorePort, QuotaCoordinatorPort]).pipe(Effect.provide(layers)));
+    expect(services[0]).toBeInstanceOf(SqliteCacheStore);
+    expect(services[1]).toBeInstanceOf(SqliteQuotaCoordinator);
+  });
+
+  it("keeps CAS storage independent for custom database files in the same directory", () => {
+    const custom = openResearchDb({ dbPath: join(root, ".research-cache", "custom.sqlite") });
+    try {
+      const otherCache = new SqliteCacheStore(custom);
+      const content = "independent content";
+      run(otherCache.putPublicBlob({ repo, sha, bytes: Buffer.from(content) }));
+      run(cache.clear());
+      expect(Buffer.from(run(otherCache.getPublicBlob(repo, sha))!.bytes).toString()).toBe(content);
+    } finally {
+      custom.close();
+    }
+  });
+
+  it("isolates validator and search records by credential scope, and deletes expired entries", () => {
+    const modified = "Wed, 21 Oct 2015 07:28:00 GMT";
+    const scope = "test-scope-opaque-input";
+    const scoped = new SqliteCacheStore(handle, { authScopeHash: scope, now: () => now });
+    run(scoped.putValidator("repo-metadata", { repo, etag: 'W/"metadata"', lastModified: modified, expiresAt: now + 60,
+      value: { repo, headers: { Authorization: "Basic short", GH_TOKEN: "fixture-secret-value" },
+        headerPairs: [["Authorization", "Bearer fixture-short"]] } }));
+    expect(run(cache.getValidator("repo-metadata"))).toBeUndefined();
+    expect(run(scoped.getValidator("repo-metadata"))).toMatchObject({ repo, etag: 'W/"metadata"', lastModified: modified,
+      value: { repo, headers: { Authorization: "[REDACTED]", GH_TOKEN: "[REDACTED]" },
+        headerPairs: [["Authorization", "[REDACTED]"]] } });
+    const key = hashSearchCacheKey(["code_search", query]);
+    run(scoped.putSearch(key, { value: { rawQuery: query, snippet: `Echo: ${query}` }, expiresAt: now + 60,
+      validators: { etag: '"search"' } }, { resource: "code_search", rawQueries: [query] }));
+    expect(run(cache.getSearch(key))).toBeUndefined();
+    expect(run(scoped.getSearch(key))).toMatchObject({ value: { rawQuery: "[REDACTED]", snippet: "Echo: [REDACTED]" }, validators: { etag: '"search"' } });
+    expect(handle.db.prepare("SELECT auth_scope_hash FROM http_validators").get()).toMatchObject({ auth_scope_hash: /^sha256:[a-f0-9]{64}$/ });
+    handle.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    const bytes = readFileSync(handle.dbPath);
+    for (const sensitive of [scope, query, "fixture-secret-value", "Basic short", "Bearer fixture-short"]) {
+      expect(bytes.includes(sensitive)).toBe(false);
+    }
+    now += 60;
+    expect(run(scoped.getValidator("repo-metadata"))).toBeUndefined();
+    expect(run(scoped.getSearch(key))).toBeUndefined();
+    expect(handle.db.prepare("SELECT * FROM http_validators").all()).toHaveLength(0);
+    expect(handle.db.prepare("SELECT * FROM search_cache").all()).toHaveLength(0);
+  });
+
+  it("stores redacted immutable text in the CAS and shares bytes across repos", () => {
+    const content = "GITHUB_TOKEN=secret-test-value\nsource excerpt";
+    const redacted = "GITHUB_TOKEN=[REDACTED]\nsource excerpt";
+    const bytes = Buffer.from(content);
+    run(cache.putPublicBlob({ repo, sha, bytes }));
+    run(cache.putPublicBlob({ repo: "example/other", sha, bytes }));
+    run(cache.putPublicBlob({ repo, sha: "main", bytes }));
+    run(cache.putPublicBlob({ repo, sha: alternateSha, bytes, repoIsPrivate: true }));
+    run(cache.putPublicBlob({ repo, sha: alternateSha, bytes: Uint8Array.of(0xff, 0x00) }));
+    const small = new SqliteCacheStore(handle, { maxBlobBytes: 1 });
+    run(small.putPublicBlob({ repo, sha: alternateSha, bytes }));
+    const disabled = new SqliteCacheStore(handle, { privacyPolicy: "disabled" });
+    run(disabled.putPublicBlob({ repo, sha: alternateSha, bytes }));
+    expect(handle.db.prepare("SELECT redacted, byte_length FROM public_blobs").all()).toEqual([
+      { redacted: 1, byte_length: Buffer.byteLength(redacted) }, { redacted: 1, byte_length: Buffer.byteLength(redacted) },
+    ]);
+    expect(existsSync(blobPath(content))).toBe(false);
+    expect(readFileSync(blobPath(redacted), "utf8")).toBe(redacted);
+    expect(Buffer.from(run(cache.getPublicBlob(repo, sha))!.bytes).toString()).toBe(redacted);
+    run(cache.putValidator("a", { repo, value: {} }));
+    run(cache.clear({ repo }));
+    expect(run(cache.getValidator("a"))).toBeUndefined();
+    expect(run(cache.getPublicBlob(repo, sha))).toBeUndefined();
+    expect(existsSync(blobPath(redacted))).toBe(true);
+    run(cache.clear({ repo: "example/other" }));
+    expect(existsSync(blobPath(redacted))).toBe(false);
+  });
+
+  it("clears rows, truncates the WAL and removes CAS files", () => {
+    const content = "public cache fixture";
+    run(cache.putSearch(query, { value: [], expiresAt: now + 100 }));
+    run(cache.putValidator("a", { repo, value: {} }));
+    run(cache.putPublicBlob({ repo, sha, bytes: Buffer.from(content) }));
+    run(quota.reserve("search", 1));
+    run(cache.clear());
+    expect(run(cache.getSearch(query))).toBeUndefined();
+    expect(run(cache.getValidator("a"))).toBeUndefined();
+    expect(run(cache.getPublicBlob(repo, sha))).toBeUndefined();
+    expect(existsSync(blobPath(content))).toBe(false);
+    expect(readFileSync(`${handle.dbPath}-wal`).byteLength).toBe(0);
+    expect(run(quota.snapshot("search")).remaining).toBe(29);
+    run(cache.clear({ includeQuota: true }));
+    expect(handle.db.prepare("SELECT * FROM quota_buckets").all()).toHaveLength(0);
+  });
+
+  it("hides records written with private persistence enabled from a default cache", () => {
+    const optedIn = new SqliteCacheStore(handle, { persistPrivateEvidence: true, now: () => now });
+    const key = hashSearchCacheKey(query);
+    run(optedIn.putValidator("private metadata", { repo, repoIsPrivate: true, value: { repo } }));
+    run(optedIn.putSearch(key, { value: [{ repo }], expiresAt: now + 100 }, { repoIsPrivate: true }));
+    run(optedIn.putPublicBlob({ repo, sha, repoIsPrivate: true, bytes: Buffer.from("private source") }));
+    expect(run(optedIn.getValidator("private metadata"))).toBeDefined();
+    expect(run(optedIn.getSearch(key))).toBeDefined();
+    expect(run(optedIn.getPublicBlob(repo, sha))).toBeDefined();
+    expect(run(cache.getValidator("private metadata"))).toBeUndefined();
+    expect(run(cache.getSearch(key))).toBeUndefined();
+    expect(run(cache.getPublicBlob(repo, sha))).toBeUndefined();
+  });
+});
+
+describe("SQLite quota coordinator", () => {
+  it("honors both Retry-After formats beyond the primary reset without blocking on distant resets for secondary limits", () => {
+    const common = { "X-RateLimit-Limit": "5", "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": `${now / 1_000 + 2}` };
+    run(quota.recordResponseHeaders("core", { ...common, "Retry-After": "15" }));
+    run(quota.recordResponseHeaders("graphql", new Headers({ ...common, "Retry-After": new Date(now + 20_000).toUTCString() })));
+    expect(run(quota.snapshot("core"))).toMatchObject({ remaining: 0, resetsAt: now + 15_000, cooldownUntil: now + 15_000 });
+    expect(run(quota.snapshot("graphql"))).toMatchObject({ remaining: 0, resetsAt: now + 20_000, cooldownUntil: now + 20_000 });
+    now += 2_000;
+    expect(run(quota.reserve("core", 1))).toBeUndefined();
+    expect(run(quota.tryReserveWithWait("core", 1))).toEqual({ allowed: false, waitMs: 13_000, reason: "secondary_cooldown" });
+    expect(run(quota.tryReserveWithWait("graphql", 1))).toEqual({ allowed: false, waitMs: 18_000, reason: "secondary_cooldown" });
+    now += 18_000;
+    expect(run(quota.reserve("core", 1))).toBeDefined();
+    expect(run(quota.reserve("graphql", 1))).toBeDefined();
+
+    // Positive remaining quota + 1-hour primary reset + 2-second Retry-After must wait 2s, not 1h.
+    run(quota.recordResponseHeaders("search", {
+      "X-RateLimit-Limit": "30", "X-RateLimit-Remaining": "29",
+      "X-RateLimit-Reset": `${now / 1_000 + 3_600}`, "Retry-After": "2",
+    }));
+    expect(run(quota.snapshot("search"))).toMatchObject({ remaining: 0, resetsAt: now + 2_000, cooldownUntil: now + 2_000 });
+    expect(run(quota.tryReserveWithWait("search", 1))).toEqual({ allowed: false, waitMs: 2_000, reason: "secondary_cooldown" });
+    // Explicit secondary classification with remaining:0 must not install a 1-hour primary block either.
+    run(quota.updateFromHeaders({
+      resource: "code_search", limit: 10, remaining: 0, resetsAt: now + 3_600_000, retryAfterMs: 2_000, secondary: true,
+    }));
+    expect(run(quota.snapshot("code_search"))).toMatchObject({ remaining: 0, resetsAt: now + 2_000, cooldownUntil: now + 2_000 });
+    expect(run(quota.tryReserveWithWait("code_search", 1))).toEqual({ allowed: false, waitMs: 2_000, reason: "secondary_cooldown" });
+    now += 2_000;
+    expect(run(quota.reserve("search", 1))).toBeDefined();
+    expect(run(quota.reserve("code_search", 1))).toBeDefined();
+  });
+
+  it("refunds unused reservations once and paces each scope independently", () => {
+    const limited = run(quota.reserve("code_search", 10))!;
+    expect(run(quota.tryReserveWithWait("code_search", 1))).toEqual({ allowed: false, waitMs: 60_000, reason: "sliding_window" });
+    const separateScope = new SqliteQuotaCoordinator(handle, { authScopeHash: "another-scope", now: () => now });
+    expect(run(separateScope.reserve("code_search", 1))).toBeDefined();
+    run(limited.release());
+    const replacement = run(quota.reserve("code_search", 10));
+    expect(replacement).toBeDefined();
+    run(limited.release());
+    expect(run(quota.reserve("code_search", 1))).toBeUndefined();
+    now += 60_000;
+    expect(run(quota.reserve("code_search", 1))).toBeDefined();
+
+    run(quota.updateFromHeaders({ resource: "core", limit: 3, remaining: 2, resetsAt: now + 15_000 }));
+    const primary = run(quota.reserve("core", 2))!;
+    expect(run(quota.snapshot("core")).remaining).toBe(0);
+    expect(run(quota.tryReserveWithWait("core", 1))).toEqual({ allowed: false, waitMs: 15_000, reason: "primary_reset" });
+    run(primary.release());
+    expect(run(quota.snapshot("core")).remaining).toBe(2);
+  });
+});
+
+describe("cached evidence provider", () => {
+  it("serves confirmed-public search hits for 300s, scrubs queries, and reuses clean pinned files after restarting", async () => {
+    const provider = mockProvider();
+    const code = vi.spyOn(provider, "searchCode").mockResolvedValue([
+      { repo, path: "src/code.ts", snippet: `Echo: ${query}`, probeId: probe.id, visibility: "public", raw: { query } },
+    ]);
+    const repos = vi.spyOn(provider, "searchRepos").mockResolvedValue([{ repo, visibility: "public" }]);
+    const meta = vi.spyOn(provider, "getRepoMetadata").mockResolvedValue({ repo, owner: "example", name: "source", visibility: "public" });
+    const file = vi.spyOn(provider, "getFile").mockImplementation(async (input) => ({
+      provider: "mock", ...input, resolvedRevision: sha, readStatus: "complete",
+      content: `export const from = "${input.path}:${input.startLine}";`,
+    }));
+    const cached = new CachedEvidenceProvider(provider, cache, quota);
+    expect((await cached.getRepoMetadata({ repo })).visibility).toBe("public");
+    const first = { repo, ref: sha, path: "a.ts", startLine: 2 };
+    const second = { ...first, path: "b.ts" };
+    const third = { ...first, startLine: 3 };
+    for (const req of [first, second, third]) await cached.getFile(req);
+    await cached.searchCode([probe]);
+    await cached.searchRepos({ query });
+
+    const reopened = openResearchDb({ rootDir: root });
+    try {
+      const resumed = new CachedEvidenceProvider(provider, new SqliteCacheStore(reopened, { now: () => now }), quota);
+      now += 299_999;
+      for (const req of [first, second, third]) {
+        expect((await resumed.getFile(req)).content).toBe(`export const from = "${req.path}:${req.startLine}";`);
+      }
+      expect((await resumed.searchCode([probe]))[0]).toMatchObject({ snippet: "Echo: [REDACTED]", probeId: probe.id });
+      expect(await resumed.searchRepos({ query })).toEqual([{ repo, visibility: "public" }]);
+      expect(file).toHaveBeenCalledTimes(3);
+      expect(code).toHaveBeenCalledTimes(1);
+      expect(repos).toHaveBeenCalledTimes(1);
+      expect(meta).toHaveBeenCalledTimes(1);
+      handle.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+      expect(readFileSync(handle.dbPath).includes(query)).toBe(false);
+      now += 1;
+      await resumed.searchCode([probe]);
+      await resumed.searchRepos({ query });
+      expect(code).toHaveBeenCalledTimes(2);
+      expect(repos).toHaveBeenCalledTimes(2);
+    } finally {
+      reopened.close();
+    }
+  });
+
+  it("keeps unknown visibility, secret-containing reads, missing resolvedRevision, private results, unavailable reads, and truncated trees out of default cache", async () => {
+    const provider = mockProvider();
+    // 1. Unknown visibility must fail closed even when no private flag is present.
+    vi.spyOn(provider, "searchCode").mockResolvedValue([{ repo: "unknown/repo", path: "a.ts", probeId: probe.id, snippet: "hi" }]);
+    vi.spyOn(provider, "searchRepos").mockResolvedValue([{ repo: "unknown/repo" }]);
+    const metaUnknown = vi.spyOn(provider, "getRepoMetadata").mockResolvedValue({ repo: "unknown/repo", owner: "unknown", name: "repo" });
+    const cachedUnknown = new CachedEvidenceProvider(provider, cache, quota);
+    await cachedUnknown.searchCode([probe]);
+    await cachedUnknown.searchCode([probe]);
+    await cachedUnknown.searchRepos({ query });
+    await cachedUnknown.getRepoMetadata({ repo: "unknown/repo" });
+    await cachedUnknown.getRepoMetadata({ repo: "unknown/repo" });
+    expect(metaUnknown).toHaveBeenCalledTimes(2);
+
+    // 2. Private, unavailable, truncated, missing resolvedRevision, and redacted reads must not populate exact cache.
+    const file = vi.spyOn(provider, "getFile").mockResolvedValue({ provider: "mock", repo, path: "a.ts", unavailableReason: "offline" });
+    const tree = vi.spyOn(provider, "getRepoTree").mockResolvedValue({ repo, paths: ["a.ts"], truncated: true });
+    const metadata = vi.spyOn(provider, "getRepoMetadata").mockImplementation(async () => ({
+      repo, owner: "example", name: "source", private: true,
+    }));
+    const cached = new CachedEvidenceProvider(provider, cache, quota);
+    for (let index = 0; index < 2; index += 1) {
+      await cached.getFile({ repo, ref: sha, path: "a.ts" });
+      await cached.getRepoTree!({ repo, ref: sha });
+    }
+    await cached.getRepoMetadata({ repo });
+    file.mockResolvedValue({ provider: "mock", repo, path: "a.ts", content: "private source", resolvedRevision: sha });
+    await cached.getFile({ repo, ref: sha, path: "a.ts" });
+    await cached.getRepoMetadata({ repo });
+    expect(tree).toHaveBeenCalledTimes(2);
+    expect(metadata).toHaveBeenCalledTimes(2);
+
+    // 3. Even on a confirmed-public repo, missing resolvedRevision or secret redaction must not serve altered bytes as exact evidence.
+    const secretCached = new CachedEvidenceProvider(provider, cache, quota, { repoIsPrivate: () => false });
+    file.mockReset();
+    file
+      .mockResolvedValueOnce({ provider: "mock", repo: "public/repo", path: "no-rev.ts", readStatus: "complete", content: "clean" })
+      .mockResolvedValueOnce({ provider: "mock", repo: "public/repo", path: "no-rev.ts", readStatus: "complete", content: "clean" })
+      .mockResolvedValueOnce({ provider: "mock", repo: "public/repo", path: "secret.ts", resolvedRevision: sha, readStatus: "complete", content: "GITHUB_TOKEN=secret-test-value" })
+      .mockResolvedValueOnce({ provider: "mock", repo: "public/repo", path: "secret.ts", resolvedRevision: sha, readStatus: "complete", content: "GITHUB_TOKEN=secret-test-value" });
+    await secretCached.getFile({ repo: "public/repo", ref: sha, path: "no-rev.ts" });
+    await secretCached.getFile({ repo: "public/repo", ref: sha, path: "no-rev.ts" });
+    expect((await secretCached.getFile({ repo: "public/repo", ref: sha, path: "secret.ts" })).content).toBe("GITHUB_TOKEN=secret-test-value");
+    expect((await secretCached.getFile({ repo: "public/repo", ref: sha, path: "secret.ts" })).content).toBe("GITHUB_TOKEN=secret-test-value");
+    expect(file).toHaveBeenCalledTimes(4);
+    expect(handle.db.prepare("SELECT * FROM http_validators").all()).toHaveLength(0);
+    expect(handle.db.prepare("SELECT * FROM public_blobs").all()).toHaveLength(0);
+  });
+
+  it("expires metadata and branch lookups while keeping pinned revisions and complete trees", async () => {
+    const provider = mockProvider();
+    const metadata = vi.spyOn(provider, "getRepoMetadata");
+    const resolve = vi.spyOn(provider, "resolveRevision");
+    const tree = vi.spyOn(provider, "getRepoTree");
+    const cached = new CachedEvidenceProvider(provider, cache, quota, { repoIsPrivate: () => false });
+    const pinned = { repo, ref: sha };
+    const branch = { repo, ref: "main" };
+    for (let step = 0; step < 3; step += 1) {
+      await cached.getRepoMetadata({ repo });
+      await cached.resolveRevision!(branch);
+      await cached.resolveRevision!(pinned);
+      await cached.getRepoTree!(pinned);
+      now += step === 0 ? 60_000 : 240_000;
+    }
+    expect(metadata).toHaveBeenCalledTimes(3);
+    expect(resolve.mock.calls).toEqual([[branch], [pinned], [branch]]);
+    expect(tree).toHaveBeenCalledTimes(1);
+  });
+
+  it("paces cache misses outside the transaction and fails fast on longer gaps", async () => {
+    const provider = mockProvider();
+    const code = vi.spyOn(provider, "searchCode").mockImplementation(async () => {
+      expect(handle.db.isTransaction).toBe(false);
+      return [];
+    });
+    const wallQuota = new SqliteQuotaCoordinator(handle, { authScopeHash: "test-timer" });
+    const cached = new CachedEvidenceProvider(provider, cache, wallQuota, { maxWaitMs: 50 });
+    run(wallQuota.updateFromHeaders({ resource: "code_search", retryAfterMs: 20 }));
+    expect(await cached.searchCode([probe])).toEqual([]);
+    expect(code).toHaveBeenCalledTimes(1);
+    run(wallQuota.updateFromHeaders({ resource: "code_search", retryAfterMs: 10_000 }));
+    await expect(cached.searchCode([{ ...probe, query: "other fixture" }])).rejects.toMatchObject({ code: "rate_limited" });
+    expect(code).toHaveBeenCalledTimes(1);
+  });
+
+  it("refunds provider configuration failures and retries a subsequent search", async () => {
+    const provider = mockProvider();
+    const code = vi.spyOn(provider, "searchCode").mockRejectedValueOnce(new ResearchError("provider_not_configured", "Missing credentials."));
+    const cached = new CachedEvidenceProvider(provider, cache, quota);
+    await expect(cached.searchCode([probe])).rejects.toMatchObject({ code: "provider_not_configured" });
+    expect(run(quota.snapshot("code_search")).remaining).toBe(10);
+    expect(await cached.searchCode([probe])).toEqual([]);
+    expect(code).toHaveBeenCalledTimes(2);
+    expect(run(quota.snapshot("code_search")).remaining).toBe(9);
+  });
+
+  it("never authorizes new writes from stale cached metadata when a repo becomes private", async () => {
+    const targetRepo = "example/reclassified";
+    const provider = mockProvider();
+    const meta = vi.spyOn(provider, "getRepoMetadata")
+      .mockResolvedValueOnce({ repo: targetRepo, owner: "example", name: "reclassified", visibility: "public" })
+      .mockResolvedValueOnce({ repo: targetRepo, owner: "example", name: "reclassified", visibility: "private" });
+    const file = vi.spyOn(provider, "getFile").mockResolvedValue({
+      provider: "mock", repo: targetRepo, path: "secret.ts", ref: sha, resolvedRevision: sha,
+      readStatus: "complete", content: "export const tokenHint = 'visible-before-recheck';",
+    });
+
+    const session1 = new CachedEvidenceProvider(provider, cache, quota);
+    expect((await session1.getRepoMetadata({ repo: targetRepo })).visibility).toBe("public");
+
+    // Second instance starts without live session confirmation: reading cached metadata must NOT mark it public for new writes.
+    const session2 = new CachedEvidenceProvider(provider, cache, quota);
+    expect((await session2.getRepoMetadata({ repo: targetRepo })).visibility).toBe("public");
+    expect((await session2.getFile({ repo: targetRepo, path: "secret.ts", ref: sha })).content).toContain("visible-before-recheck");
+    expect(meta).toHaveBeenCalledTimes(1);
+    expect(file).toHaveBeenCalledTimes(1);
+    expect(handle.db.prepare("SELECT * FROM public_blobs WHERE LOWER(repo) = ?").all(targetRepo)).toHaveLength(0);
+
+    // Expire metadata TTL, fetch live private metadata, and confirm future requests still do not leak into public_blobs.
+    now += 61_000;
+    expect((await session2.getRepoMetadata({ repo: targetRepo })).visibility).toBe("private");
+    await session2.getFile({ repo: targetRepo, path: "secret.ts", ref: sha });
+    expect(meta).toHaveBeenCalledTimes(2);
+    expect(file).toHaveBeenCalledTimes(2);
+    expect(handle.db.prepare("SELECT * FROM public_blobs WHERE LOWER(repo) = ?").all(targetRepo)).toHaveLength(0);
+  });
+
+  it("rejects tampered CAS blob bytes and re-fetches from upstream", async () => {
+    const targetRepo = "example/tampered";
+    const clean = "export const intact = true;";
+    const provider = mockProvider();
+    const file = vi.spyOn(provider, "getFile").mockResolvedValue({
+      provider: "mock", repo: targetRepo, path: "intact.ts", ref: sha, resolvedRevision: sha,
+      readStatus: "complete", content: clean,
+    });
+    const cached = new CachedEvidenceProvider(provider, cache, quota, { repoIsPrivate: () => false });
+    expect((await cached.getFile({ repo: targetRepo, path: "intact.ts", ref: sha })).content).toBe(clean);
+
+    const row = handle.db.prepare("SELECT sha, blob_sha256 FROM public_blobs WHERE LOWER(repo) = ?").get(targetRepo) as { sha: string; blob_sha256: string };
+    writeFileSync(join(handle.blobsDir, row.blob_sha256.slice(0, 2), row.blob_sha256), "export const intact = false;", "utf8");
+
+    expect(run(cache.getPublicBlob(targetRepo, row.sha))).toBeUndefined();
+    expect((await cached.getFile({ repo: targetRepo, path: "intact.ts", ref: sha })).content).toBe(clean);
+    expect(file).toHaveBeenCalledTimes(2);
+  });
+
+  it("clears per-repo search cache rows case-insensitively while preserving unrelated repos", async () => {
+    const provider = mockProvider();
+    const search = vi.spyOn(provider, "searchCode")
+      .mockResolvedValueOnce([{ repo: "Example/First", path: "a.ts", probeId: "p1", snippet: "a", visibility: "public" }])
+      .mockResolvedValueOnce([{ repo: "Example/Second", path: "b.ts", probeId: "p2", snippet: "b", visibility: "public" }])
+      .mockResolvedValueOnce([{ repo: "Example/First", path: "a.ts", probeId: "p1", snippet: "a2", visibility: "public" }]);
+
+    const cached = new CachedEvidenceProvider(provider, cache, quota);
+    const p1 = { ...probe, id: "p1", query: "alpha" };
+    const p2 = { ...probe, id: "p2", query: "beta" };
+    await cached.searchCode([p1]);
+    await cached.searchCode([p2]);
+
+    run(cache.clear({ repo: "example/first" }));
+    expect((await cached.searchCode([p2]))[0]?.snippet).toBe("b");
+    expect((await cached.searchCode([p1]))[0]?.snippet).toBe("a2");
+    expect(search).toHaveBeenCalledTimes(3);
+  });
+});

@@ -1,39 +1,40 @@
-import { z } from "zod";
+import { Schema } from "effect";
+import { Integer, mutableStruct, optional } from "./schemaHelpers.js";
 
-export const EvidenceProviderNameSchema = z.enum([
+export const EvidenceProviderNameSchema = Schema.Literals([
   "octocode",
   "github",
   "deepwiki",
   "local",
   "mock",
 ]);
-export type EvidenceProviderName = z.infer<typeof EvidenceProviderNameSchema>;
+export type EvidenceProviderName = Schema.Schema.Type<typeof EvidenceProviderNameSchema>;
 
-export const ProofLevelSchema = z.enum(["candidate", "partial", "proved"]);
-export type ProofLevel = z.infer<typeof ProofLevelSchema>;
+export const ProofLevelSchema = Schema.Literals(["candidate", "partial", "proved"]);
+export type ProofLevel = Schema.Schema.Type<typeof ProofLevelSchema>;
 
-export const EvidencePolicyVersionSchema = z.enum([
+export const EvidencePolicyVersionSchema = Schema.Literals([
   "phase1_exact_quotation_v1",
   "phase2_claim_evidence_v2",
   "legacy_unvalidated",
 ]);
-export const EvidenceSupportMethodSchema = z.enum(["exact_source_quotation"]);
+export const EvidenceSupportMethodSchema = Schema.Literals(["exact_source_quotation"]);
 
 /** Mirrors schemas/evidence_anchor.schema.json. */
-export const EvidenceAnchorSchema = z.object({
-  id: z.string().min(1),
+export const EvidenceAnchorSchema = mutableStruct({
+  id: Schema.NonEmptyString,
   provider: EvidenceProviderNameSchema,
-  repo: z.string().optional(),
-  ref: z.string().optional(),
-  path: z.string().min(1),
-  startLine: z.number().int().min(1).optional(),
-  endLine: z.number().int().min(1).optional(),
-  matchText: z.string().optional(),
-  matchedSignal: z.string().optional(),
-  url: z.string().optional(),
-  role: z.string().min(1),
+  repo: optional(Schema.String),
+  ref: optional(Schema.String),
+  path: Schema.NonEmptyString,
+  startLine: optional(Integer.check(Schema.isGreaterThanOrEqualTo(1))),
+  endLine: optional(Integer.check(Schema.isGreaterThanOrEqualTo(1))),
+  matchText: optional(Schema.String),
+  matchedSignal: optional(Schema.String),
+  url: optional(Schema.String),
+  role: Schema.NonEmptyString,
   proofLevel: ProofLevelSchema,
-  evidencePolicyVersion: EvidencePolicyVersionSchema.optional(),
-  supportMethod: EvidenceSupportMethodSchema.optional(),
+  evidencePolicyVersion: optional(EvidencePolicyVersionSchema),
+  supportMethod: optional(EvidenceSupportMethodSchema),
 });
-export type EvidenceAnchor = z.infer<typeof EvidenceAnchorSchema>;
+export type EvidenceAnchor = Schema.Schema.Type<typeof EvidenceAnchorSchema>;

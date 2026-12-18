@@ -6,7 +6,8 @@
   "license": "MIT",
   "author": "Taylor Bell",
   "bin": {
-    "research-orchestrator": "dist/cli.js"
+    "research-orchestrator": "dist/cli.js",
+    "ro": "dist/cli.js"
   },
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -30,7 +31,7 @@
     "cli"
   ],
   "engines": {
-    "node": ">=20"
+    "node": ">=24.0.0"
   },
   "files": [
     "dist",
@@ -42,22 +43,26 @@
     "build": "tsc -p tsconfig.json && npm run build:bridges",
     "build:core": "tsc -p tsconfig.json",
     "build:bridges": "tsc -p bridges/tsconfig.json",
+    "pretest": "npm run build",
     "test": "vitest run",
     "test:watch": "vitest",
     "cli": "tsx src/cli.ts",
     "mcp": "tsx src/cli.ts mcp",
     "eval": "tsx src/cli.ts eval",
     "eval:receipts": "tsx scripts/generate-phase6-receipts.ts",
-    "smoke:octocode": "tsx scripts/smoke-octocode-bridge.ts"
+    "smoke:octocode": "tsx scripts/smoke-octocode-bridge.ts",
+    "lint:boundaries": "tsx scripts/check-boundaries.ts"
   },
   "dependencies": {
+    "@ast-grep/napi": "0.51.4",
+    "@effect/platform-node": "4.2.1",
     "@modelcontextprotocol/sdk": "^1.12.0",
-    "zod": "^3.25.0"
+    "effect": "4.2.1",
+    "typescript": "^5.5.0"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
     "tsx": "^4.19.0",
-    "typescript": "^5.5.0",
     "vitest": "^3.0.0"
   }
 }

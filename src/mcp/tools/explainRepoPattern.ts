@@ -1,4 +1,5 @@
-import { z } from "zod";
+import { Schema } from "effect";
+import { Integer, JsNumber, decodeStrictSync, mutableArray, mutableStruct, optional } from "../../schemas/schemaHelpers.js";
 import { FeatureSpecSchema, type RepoPatternExplanation, type CandidateRepo, type ScoredCandidate, type RepoExplanationResult, type ResearchRunV2 } from "../../schemas/index.js";
 import { extractPattern } from "../../core/extractPattern.js";
 import { scoreCandidate } from "../../core/scoreCandidate.js";
@@ -8,27 +9,25 @@ import { candidateShell, type EvidenceProvider, type ExplainOutput } from "../..
 import { resolveDeepWikiExplainer, resolveOctocodeProvider } from "../../adapters/bridge.js";
 import { EVIDENCE_POLICY_VERSION, RESEARCH_RUN_V2_EVIDENCE_POLICY_VERSION } from "../../core/evidencePolicy.js";
 import { FileResearchCache } from "../../cache/FileResearchCache.js";
+import { inferRepoVisibility, trackRepoVisibility } from "../../core/ports/ResearchRuntime.js";
+import type { LiveLayerOptions } from "../../surfaces/layers.js";
 import { deriveCoverage } from "../../core/assessment/coverage.js";
 import type { SourceObservation } from "../../schemas/researchContracts.js";
 
-export const explainRepoPatternInputShape = {
+export const explainRepoPatternInputSchema = mutableStruct({
   featureSpec: FeatureSpecSchema,
-  repos: z.array(z.string().min(1)).min(1),
-  questions: z.array(z.string()).optional(),
-  preferDeepWiki: z.boolean().optional(),
-  fallbackToOctocode: z.boolean().optional(),
-  freshnessPolicy: z
-    .object({
-      maxAgeDays: z.number().positive().optional(),
-      requireCommitCheck: z.boolean().optional(),
-    })
-    .optional(),
-  maxFiles: z.number().int().positive().optional(),
-  mode: z.enum(["mock", "octocode", "hybrid"]).optional(),
-};
-
-const InputSchema = z.object(explainRepoPatternInputShape);
-export type ExplainRepoPatternInput = z.infer<typeof InputSchema>;
+  repos: mutableArray(Schema.NonEmptyString).check(Schema.isMinLength(1)),
+  questions: optional(mutableArray(Schema.String)),
+  preferDeepWiki: optional(Schema.Boolean),
+  fallbackToOctocode: optional(Schema.Boolean),
+  freshnessPolicy: optional(mutableStruct({
+    maxAgeDays: optional(JsNumber.check(Schema.isGreaterThan(0))),
+    requireCommitCheck: optional(Schema.Boolean),
+  })),
+  maxFiles: optional(Integer.check(Schema.isGreaterThan(0))),
+  mode: optional(Schema.Literals(["mock", "octocode", "hybrid"])),
+});
+export type ExplainRepoPatternInput = Schema.Schema.Type<typeof explainRepoPatternInputSchema>;
 
 /**
  * research.explainRepoPattern — answer implementation questions for selected
@@ -36,8 +35,8 @@ export type ExplainRepoPatternInput = z.infer<typeof InputSchema>;
  * is configured), while every free-form answer remains unverified. Read
  * excerpts support only narrow statements about what a source says.
  */
-export async function explainRepoPattern(input: ExplainRepoPatternInput) {
-  const parsed = InputSchema.parse(input);
+export async function explainRepoPattern(input: unknown, options: LiveLayerOptions = {}) {
+  const parsed = decodeStrictSync(explainRepoPatternInputSchema, input);
   const warnings: string[] = [];
   const explanations: RepoPatternExplanation[] = [];
   const explanationResults: RepoExplanationResult[] = [];
@@ -46,12 +45,24 @@ export async function explainRepoPattern(input: ExplainRepoPatternInput) {
   const scoredCandidates: ScoredCandidate[] = [];
 
   const mode = parsed.mode ?? "mock";
-  const provider: EvidenceProvider =
+  const rawProvider: EvidenceProvider =
     mode === "mock"
       ? new MockEvidenceProvider()
       : await resolveOctocodeProvider({ requireConfigured: true });
+  const { provider, visibility } = trackRepoVisibility(rawProvider);
 
-  const deepwiki = await resolveDeepWikiExplainer();
+  const deepwiki = await resolveDeepWikiExplainer({
+    config: {
+      getVisibility: async (ref) => {
+        try {
+          const meta = await provider.getRepoMetadata({ repo: ref.repo });
+          return inferRepoVisibility(meta);
+        } catch {
+          return "unknown";
+        }
+      },
+    },
+  });
   const wantDeepWiki = parsed.preferDeepWiki ?? deepwiki.configured;
   if (parsed.preferDeepWiki && !deepwiki.configured) {
     warnings.push(
@@ -149,8 +160,13 @@ export async function explainRepoPattern(input: ExplainRepoPatternInput) {
     explanations, artifacts: [], warnings: [...new Set(warnings)], observations,
     assessments: [], coverage, outcome, candidateStates, explanationResults,
   };
-  await new FileResearchCache().saveRun(run);
-  return { runId, explanations, explanationResults, candidateStates, coverage, outcome, warnings };
+  if (!options.noCache) {
+    const saved = await new FileResearchCache(options.cacheDir).saveRun(run, { repoVisibility: visibility });
+    if (!saved) {
+      run.warnings.push("Run was not cached locally because repository visibility could not be confirmed as public.");
+    }
+  }
+  return { runId, explanations, explanationResults, candidateStates, coverage, outcome, warnings: run.warnings };
 }
 
 function sourceFromProvider(

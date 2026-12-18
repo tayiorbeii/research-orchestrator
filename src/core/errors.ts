@@ -5,6 +5,11 @@ export type ResearchErrorCode =
   | "incomplete_results"
   | "access_denied"
   | "deepwiki_unavailable"
+  | "invalid_brief"
+  | "invalid_resume"
+  | "invalid_request"
+  | "invalid_submission"
+  | "local_artifact_unavailable"
   | "invalid_feature_spec"
   | "artifact_write_failed";
 
