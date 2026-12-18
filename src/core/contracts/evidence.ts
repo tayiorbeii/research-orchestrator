@@ -5,7 +5,11 @@ import { EvidenceProviderPort } from "../ports/EvidenceProvider.js";
 import { CacheStorePort } from "../ports/CacheStore.js";
 import { CodeIndexPort, RepoMaterializerPort } from "../ports/CodeIndex.js";
 import { RepoExplainerPort } from "../ports/RepoExplainer.js";
-import { ResearchRuntimePort } from "../ports/ResearchRuntime.js";
+import {
+  markObservedRepoVisibility,
+  readObservedRepoVisibility,
+  ResearchRuntimePort,
+} from "../ports/ResearchRuntime.js";
 import { attempt, jsonOutput, capabilityFailure, capabilityFailureSchema } from "./failure.js";
 
 const failure = capabilityFailureSchema;
@@ -142,7 +146,15 @@ export const searchReposCapability = implement(searchReposContract, (input) =>
 export const getFileCapability = implement(getFileContract, ({ match, ...input }) =>
   Effect.gen(function* () {
     const provider = yield* github;
-    return jsonOutput({ ...yield* attempt(() => provider.getFile({ ...input, ...(match === undefined ? {} : { matchString: match }) })) });
+    const file = yield* attempt(() => provider.getFile({ ...input, ...(match === undefined ? {} : { matchString: match }) }));
+    const observed = readObservedRepoVisibility(file);
+    const normalized = file.errorKind === "not_found" && "content" in file
+      ? (() => {
+          const { content: _discarded, ...rest } = file;
+          return jsonOutput(rest);
+        })()
+      : jsonOutput({ ...file });
+    return observed ? markObservedRepoVisibility(normalized, observed) : normalized;
   }).pipe(Effect.scoped),
 );
 export const getTreeCapability = implement(getTreeContract, (input) =>

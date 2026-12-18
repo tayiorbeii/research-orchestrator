@@ -612,6 +612,379 @@ describe("commit-pinned trees and files", () => {
     await expect(provider.searchIssues({ query: "bug", repo: "", maxResults: 5 })).rejects.toMatchObject({ code: "access_denied" });
     expect(run.mock.calls.length).toBe(callsBefore);
   });
+
+  it("distinguishes confirmed public-repo 404s from access_denied without leaking denial wording", async () => {
+    for (const repoMeta of [
+      { full_name: REPO, owner: { login: "sample" }, name: "project", private: false },
+      { full_name: REPO, owner: { login: "sample" }, name: "project", private: false, visibility: "public" },
+    ]) {
+      const { runner, endpoints } = fixture(
+        json({ message: "Not Found" }, {}, "404 Not Found", 1),
+        json(repoMeta),
+        frame(COMMIT),
+      );
+      const result = await new GhGitHubEvidenceProvider({ runner }).getFile({
+        repo: REPO,
+        path: "missing/file.ts",
+        ref: COMMIT,
+      });
+      expect(result).toMatchObject({
+        provider: "github",
+        repo: REPO,
+        path: "missing/file.ts",
+        ref: COMMIT,
+        readStatus: "unavailable",
+        errorKind: "not_found",
+        unavailableReason: "File not found in public repository (HTTP 404): missing/file.ts.",
+      });
+      expect(result.unavailableReason).not.toMatch(/denied access/i);
+      expect(result.resolvedRevision).toBeUndefined();
+      expect(result.content).toBeUndefined();
+      expect(endpoints()).toEqual([`${ROOT}/contents/missing/file.ts?ref=${COMMIT}`, ROOT, `${ROOT}/commits/${COMMIT}`]);
+    }
+  });
+
+  it("does not fall back to git blobs when raw Contents returns 403 or 404", async () => {
+    const body = "x".repeat(1024 * 1024 + 1);
+    const bigBlob = blobSha(Buffer.from(body));
+    for (const status of ["403 Forbidden", "404 Not Found"] as const) {
+      const { runner, endpoints } = fixture(
+        json({ type: "file", encoding: "none", size: body.length, sha: bigBlob }),
+        json({ message: "Denied" }, { "X-Ratelimit-Remaining": "50" }, status, 1),
+      );
+      await expect(new GhGitHubEvidenceProvider({ runner }).getFile({
+        repo: REPO,
+        path: "oversized-or-private.ts",
+        ref: COMMIT,
+      })).rejects.toMatchObject({ code: "access_denied", recoverable: false });
+      expect(endpoints()).toEqual([
+        `${ROOT}/contents/oversized-or-private.ts?ref=${COMMIT}`,
+        `${ROOT}/contents/oversized-or-private.ts?ref=${COMMIT}`,
+      ]);
+    }
+  });
+
+  it("fails closed with access_denied on 404 for an unknown SHA, missing branch, or renamed canonical slug", async () => {
+    // Unknown 40-char SHA on a public repo
+    const unknownSha = "f".repeat(40);
+    const shaFixture = fixture(
+      json({ message: "Not Found" }, {}, "404 Not Found", 1),
+      json({ full_name: REPO, owner: { login: "sample" }, name: "project", private: false, visibility: "public" }),
+      json({ message: "No commit found" }, {}, "404 Not Found", 1),
+    );
+    await expect(new GhGitHubEvidenceProvider({ runner: shaFixture.runner }).getFile({
+      repo: REPO,
+      path: "missing.ts",
+      ref: unknownSha,
+    })).rejects.toMatchObject({ code: "access_denied", recoverable: false });
+    expect(shaFixture.endpoints()).toEqual([
+      `${ROOT}/contents/missing.ts?ref=${unknownSha}`, ROOT, `${ROOT}/commits/${unknownSha}`,
+    ]);
+
+    // Missing named branch ref
+    const branchFixture = fixture(
+      json({ message: "Not Found" }, {}, "404 Not Found", 1),
+    );
+    await expect(new GhGitHubEvidenceProvider({ runner: branchFixture.runner }).getFile({
+      repo: REPO,
+      path: "missing.ts",
+      ref: "nonexistent-branch",
+    })).rejects.toMatchObject({ code: "access_denied", recoverable: false });
+    expect(branchFixture.endpoints()).toEqual([`${ROOT}/commits/nonexistent-branch`]);
+
+    // Renamed canonical repo slug on public metadata
+    const renameFixture = fixture(
+      json({ message: "Not Found" }, {}, "404 Not Found", 1),
+      json({ full_name: "sample/renamed-project", owner: { login: "sample" }, name: "renamed-project", private: false, visibility: "public" }),
+    );
+    const tracked = trackRepoVisibility(new GhGitHubEvidenceProvider({ runner: renameFixture.runner }));
+    await expect(tracked.provider.getFile({
+      repo: REPO,
+      path: "missing.ts",
+      ref: COMMIT,
+    })).rejects.toMatchObject({ code: "access_denied", recoverable: false });
+    expect(tracked.visibility.get(REPO)).toBe("unknown");
+  });
+
+  it.each(["401 Unauthorized", "403 Forbidden"])("throws access_denied for %s in gh getFile without falling back to metadata lookup", async (status) => {
+    const { runner, endpoints } = fixture(
+      json({ message: "Access blocked" }, { "X-Ratelimit-Remaining": "50" }, status, 1),
+    );
+    await expect(new GhGitHubEvidenceProvider({ runner }).getFile({
+      repo: REPO,
+      path: "secret.ts",
+      ref: COMMIT,
+    })).rejects.toMatchObject({
+      code: "access_denied",
+      recoverable: false,
+      message: `GitHub denied access (HTTP ${status.slice(0, 3)}).`,
+    });
+    expect(endpoints()).toEqual([`${ROOT}/contents/secret.ts?ref=${COMMIT}`]);
+  });
+
+  it.each([
+    { private: true },
+    { visibility: "private" },
+    { visibility: "internal" },
+  ])("fails closed with access_denied when a non-public repo (%j) returns 404 in gh getFile", async (flags) => {
+    const { runner, endpoints } = fixture(
+      json({ message: "Not Found" }, {}, "404 Not Found", 1),
+      json({ full_name: REPO, owner: { login: "sample" }, name: "project", ...flags }),
+    );
+    await expect(new GhGitHubEvidenceProvider({ runner }).getFile({
+      repo: REPO,
+      path: "missing.ts",
+      ref: COMMIT,
+    })).rejects.toMatchObject({ code: "access_denied", recoverable: false });
+    expect(endpoints()).toEqual([`${ROOT}/contents/missing.ts?ref=${COMMIT}`, ROOT]);
+  });
+
+  it.each([
+    ["404 Not Found", json({ message: "Not Found" }, {}, "404 Not Found", 1)],
+    ["500 Internal Server Error", json({ message: "Server Error" }, {}, "500 Internal Server Error", 1)],
+    ["401 Unauthorized", json({ message: "Unauthorized" }, {}, "401 Unauthorized", 1)],
+    ["403 Forbidden", json({ message: "Forbidden" }, { "X-Ratelimit-Remaining": "50" }, "403 Forbidden", 1)],
+    ["malformed JSON", frame("not-json", { "Content-Type": "application/json" })],
+    ["missing visibility flags", json({ full_name: REPO, owner: { login: "sample" }, name: "project" })],
+  ] as const)("fails closed with access_denied when repo visibility is unknown (%s) on 404", async (_label, metaResponse) => {
+    const { runner } = fixture(
+      json({ message: "Not Found" }, {}, "404 Not Found", 1),
+      metaResponse,
+    );
+    await expect(new GhGitHubEvidenceProvider({ runner }).getFile({
+      repo: REPO,
+      path: "missing.ts",
+      ref: COMMIT,
+    })).rejects.toMatchObject({ code: "access_denied", recoverable: false });
+  });
+
+  it("bypasses cached public metadata when a repo flips to private and blocks subsequent cache persistence", async () => {
+    let now = 1_000;
+    const dir = mkdtempSync(join(tmpdir(), "gh-cli-flip-"));
+    const db = openResearchDb({ rootDir: dir });
+    try {
+      const secretText = "private token notes";
+      const secretBytes = Buffer.from(secretText);
+      const secretBlob = blobSha(secretBytes);
+      const { runner, run, endpoints } = fixture(
+        json({ full_name: REPO, owner: { login: "sample" }, name: "project", private: false, visibility: "public", default_branch: "main" }),
+        json({ message: "Not Found" }, {}, "404 Not Found", 1),
+        json({ full_name: REPO, owner: { login: "sample" }, name: "project", private: true, visibility: "private" }),
+        contentResponse(secretBytes),
+      );
+      const cache = new SqliteCacheStore(db);
+      const quota = new SqliteQuotaCoordinator(db);
+      const raw = new GhGitHubEvidenceProvider({ runner, metadataTtlMs: 60_000, now: () => new Date(now) });
+      const wrapped = new CachedEvidenceProvider(raw, cache, quota, { metadataTtlMs: 60_000 });
+      const tracked = trackRepoVisibility(wrapped);
+
+      expect((await tracked.provider.getRepoMetadata({ repo: REPO })).visibility).toBe("public");
+      expect((await tracked.provider.getRepoMetadata({ repo: REPO })).visibility).toBe("public");
+      expect(tracked.visibility.get(REPO)).toBe("public");
+      expect(run).toHaveBeenCalledTimes(1);
+
+      await expect(tracked.provider.getFile({ repo: REPO, path: "missing.ts", ref: COMMIT })).rejects.toMatchObject({
+        code: "access_denied",
+        recoverable: false,
+      });
+      expect(tracked.visibility.get(REPO)).toBe("private");
+
+      const read = await tracked.provider.getFile({ repo: REPO, path: "src/file name.ts", ref: COMMIT });
+      expect(read.content).toBe(secretText);
+      expect(await Effect.runPromise(cache.getPublicBlob(REPO, secretBlob))).toBeUndefined();
+      expect(endpoints()).toEqual([
+        ROOT,
+        `${ROOT}/contents/missing.ts?ref=${COMMIT}`,
+        ROOT,
+        `${ROOT}/contents/src/file%20name.ts?ref=${COMMIT}`,
+      ]);
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["429 Too Many Requests", { "Retry-After": "7" }],
+    ["403 Forbidden", { "X-Ratelimit-Remaining": "9" }, { message: "You have exceeded a secondary rate limit." }],
+    ["403 Forbidden", { "X-Ratelimit-Remaining": "0" }],
+  ] as const)("propagates rate_limited when metadata check during 404 is throttled (%s)", async (status, headers, body = {}) => {
+    const { runner } = fixture(
+      json({ message: "Not Found" }, {}, "404 Not Found", 1),
+      json(body, headers, status, 1),
+    );
+    await expect(new GhGitHubEvidenceProvider({ runner }).getFile({
+      repo: REPO,
+      path: "missing.ts",
+      ref: COMMIT,
+    })).rejects.toMatchObject({ code: "rate_limited" });
+  });
+
+  it("treats a denied 403 commit probe as unknown visibility and blocks subsequent SQLite cache persistence", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gh-cli-commit-403-"));
+    try {
+      const db = openResearchDb({ rootDir: dir });
+      try {
+        const secretText = "private token notes";
+        const secretBytes = Buffer.from(secretText);
+        const secretBlob = blobSha(secretBytes);
+        const { runner } = fixture(
+          json({ full_name: REPO, owner: { login: "sample" }, name: "project", private: false, visibility: "public", default_branch: "main" }),
+          json({ message: "Not Found" }, {}, "404 Not Found", 1),
+          json({ full_name: REPO, owner: { login: "sample" }, name: "project", private: false, visibility: "public", default_branch: "main" }),
+          json({ message: "Forbidden" }, { "X-Ratelimit-Remaining": "50" }, "403 Forbidden", 1),
+          contentResponse(secretBytes),
+        );
+        const cache = new SqliteCacheStore(db);
+        const quota = new SqliteQuotaCoordinator(db);
+        const raw = new GhGitHubEvidenceProvider({ runner, metadataTtlMs: 60_000 });
+        const wrapped = new CachedEvidenceProvider(raw, cache, quota, { metadataTtlMs: 60_000 });
+        const tracked = trackRepoVisibility(wrapped);
+
+        expect((await tracked.provider.getRepoMetadata({ repo: REPO })).visibility).toBe("public");
+        expect(tracked.visibility.get(REPO)).toBe("public");
+
+        await expect(tracked.provider.getFile({ repo: REPO, path: "missing.ts", ref: COMMIT })).rejects.toMatchObject({
+          code: "access_denied",
+          recoverable: false,
+        });
+        expect(tracked.visibility.get(REPO)).toBe("unknown");
+
+        const read = await tracked.provider.getFile({ repo: REPO, path: "src/secret.ts", ref: COMMIT });
+        expect(read.content).toBe(secretText);
+        expect(await Effect.runPromise(cache.getPublicBlob(REPO, secretBlob))).toBeUndefined();
+      } finally {
+        db.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed with access_denied and evicts memo when a warmed branch is deleted before 404", async () => {
+    const newSha = "d".repeat(40);
+    const { runner, endpoints } = fixture(
+      frame(COMMIT),
+      json({ message: "Not Found" }, {}, "404 Not Found", 1),
+      json({ full_name: REPO, owner: { login: "sample" }, name: "project", private: false, visibility: "public", default_branch: "main" }),
+      json({ message: "Not Found" }, {}, "404 Not Found", 1),
+      frame(newSha),
+    );
+    const provider = new GhGitHubEvidenceProvider({ runner, mutableRefTtlMs: 60_000, metadataTtlMs: 60_000 });
+    expect(await provider.resolveRevision({ repo: REPO, ref: "feature" })).toEqual({
+      sha: COMMIT,
+      ref: "feature",
+      source: "provider",
+    });
+
+    await expect(provider.getFile({ repo: REPO, path: "missing.ts", ref: "feature" })).rejects.toMatchObject({
+      code: "access_denied",
+      recoverable: false,
+    });
+
+    // Memo was evicted when /commits/feature returned 404, so re-resolving hits the network again.
+    expect(await provider.resolveRevision({ repo: REPO, ref: "feature" })).toEqual({
+      sha: newSha,
+      ref: "feature",
+      source: "provider",
+    });
+    expect(endpoints()).toEqual([
+      `${ROOT}/commits/feature`,
+      `${ROOT}/contents/missing.ts?ref=${COMMIT}`,
+      ROOT,
+      `${ROOT}/commits/feature`,
+      `${ROOT}/commits/feature`,
+    ]);
+  });
+
+  it("propagates confirmed public visibility from gh 404 results to tracker and SQLite cache", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gh-cli-404-public-"));
+    try {
+      const db = openResearchDb({ rootDir: dir });
+      try {
+        const publicText = "export const ok = true;\n";
+        const publicBytes = Buffer.from(publicText);
+        const publicBlob = blobSha(publicBytes);
+        const { runner } = fixture(
+          json({ message: "Not Found" }, {}, "404 Not Found", 1),
+          json({ full_name: REPO, owner: { login: "sample" }, name: "project", private: false, visibility: "public", default_branch: "main" }),
+          frame(COMMIT),
+          contentResponse(publicBytes),
+        );
+        const cache = new SqliteCacheStore(db);
+        const quota = new SqliteQuotaCoordinator(db);
+        const raw = new GhGitHubEvidenceProvider({ runner });
+        const wrapped = new CachedEvidenceProvider(raw, cache, quota);
+        const tracked = trackRepoVisibility(wrapped);
+
+        const missing = await tracked.provider.getFile({ repo: REPO, path: "missing.ts", ref: COMMIT });
+        expect(missing).toMatchObject({ errorKind: "not_found", readStatus: "unavailable" });
+        expect(tracked.visibility.get(REPO)).toBe("public");
+
+        const read = await tracked.provider.getFile({ repo: REPO, path: "src/ok.ts", ref: COMMIT });
+        expect(read.content).toBe(publicText);
+        expect(await Effect.runPromise(cache.getPublicBlob(REPO, publicBlob))).toBeDefined();
+      } finally {
+        db.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("evicts memos, invalidates visibility on throttled 429 probes, and fails closed on unrecognized visibility values", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gh-cli-429-unknown-"));
+    try {
+      const db = openResearchDb({ rootDir: dir });
+      try {
+        const secretText = "secret after 429";
+        const secretBytes = Buffer.from(secretText);
+        const secretBlob = blobSha(secretBytes);
+        const { runner, endpoints } = fixture(
+          json({ full_name: REPO, owner: { login: "sample" }, name: "project", private: false, visibility: "public", default_branch: "main" }),
+          frame(COMMIT),
+          json({ message: "Not Found" }, {}, "404 Not Found", 1),
+          json({ full_name: REPO, owner: { login: "sample" }, name: "project", private: false, visibility: "public", default_branch: "main" }),
+          json({ message: "Slow down" }, { "Retry-After": "1" }, "429 Too Many Requests", 1),
+          contentResponse(secretBytes),
+          json({ full_name: REPO, owner: { login: "sample" }, name: "project", private: false, visibility: "private" }),
+        );
+        const cache = new SqliteCacheStore(db);
+        const quota = new SqliteQuotaCoordinator(db);
+        const raw = new GhGitHubEvidenceProvider({ runner, metadataTtlMs: 60_000, mutableRefTtlMs: 60_000 });
+        const wrapped = new CachedEvidenceProvider(raw, cache, quota, { metadataTtlMs: 60_000 });
+        const tracked = trackRepoVisibility(wrapped);
+
+        expect((await tracked.provider.getRepoMetadata({ repo: REPO })).visibility).toBe("public");
+        expect(await raw.resolveRevision({ repo: REPO, ref: "feature" })).toMatchObject({ sha: COMMIT });
+
+        await expect(tracked.provider.getFile({ repo: REPO, path: "missing.ts", ref: "feature" })).rejects.toMatchObject({
+          code: "rate_limited",
+        });
+        expect(tracked.visibility.get(REPO)).toBe("unknown");
+
+        const read = await tracked.provider.getFile({ repo: REPO, path: "src/secret.ts", ref: COMMIT });
+        expect(read.content).toBe(secretText);
+        expect(await Effect.runPromise(cache.getPublicBlob(REPO, secretBlob))).toBeUndefined();
+
+        // Raw metadata memo was cleared when commit check was throttled.
+        expect((await raw.getRepoMetadata({ repo: REPO })).visibility).toBe("private");
+        expect(endpoints().filter((ep) => ep === ROOT)).toHaveLength(3);
+      } finally {
+        db.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    const unexpectedFixture = fixture(
+      json({ message: "Not Found" }, {}, "404 Not Found", 1),
+      json({ full_name: REPO, owner: { login: "sample" }, name: "project", private: false, visibility: "unexpected" }),
+    );
+    await expect(new GhGitHubEvidenceProvider({ runner: unexpectedFixture.runner }).getFile({
+      repo: REPO, path: "missing.ts", ref: COMMIT,
+    })).rejects.toMatchObject({ code: "access_denied", recoverable: false });
+  });
 });
 
 describe("pull request GraphQL and REST routes", () => {

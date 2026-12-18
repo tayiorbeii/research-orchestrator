@@ -4,6 +4,7 @@ export type ResearchErrorCode =
   | "no_results"
   | "incomplete_results"
   | "access_denied"
+  | "not_found"
   | "deepwiki_unavailable"
   | "invalid_brief"
   | "invalid_mode"
