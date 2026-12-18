@@ -260,6 +260,14 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
     if (reportsOversizedFile(frame)) {
       return unavailable("The file exceeds GitHub's 100 MiB file read limit.");
     }
+    if (frame.status === 404 && await this.isConfirmedPublicRepo(root)) {
+      return {
+        ...base,
+        readStatus: "unavailable",
+        errorKind: "not_found",
+        unavailableReason: `File not found in public repository (HTTP 404): ${input.path}.`,
+      };
+    }
     const data = jsonResponse<GitHubContent>(frame);
     if (data.size !== undefined && data.size > MAX_FILE_BYTES) {
       return unavailable("The file exceeds GitHub's 100 MiB file read limit.", data.size);
@@ -285,6 +293,25 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
       );
     }
     return { ...base, resolvedRevision: revision.sha, url, ...sliceFile(bytes, input) };
+  }
+
+  private async isConfirmedPublicRepo(rootEndpoint: string): Promise<boolean> {
+    const cacheKey = rootEndpoint.slice("/repos/".length).toLowerCase();
+    try {
+      const frame = await this.api.request(rootEndpoint);
+      if (frame.status !== 200) {
+        this.metadata.delete(cacheKey);
+        return false;
+      }
+      const meta = jsonResponse<GitHubRepo>(frame);
+      if (repoVisibility(meta) === "public") return true;
+    } catch (error) {
+      if (error instanceof ResearchError && (error.code === "rate_limited" || error.code === "provider_not_configured")) {
+        throw error;
+      }
+    }
+    this.metadata.delete(cacheKey);
+    return false;
   }
 
   private async readRawFile(endpoint: string, root: string, metadata: GitHubContent): Promise<Buffer | undefined> {

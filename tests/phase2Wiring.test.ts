@@ -16,6 +16,9 @@ import { explainRepoPattern } from "../src/mcp/tools/explainRepoPattern.js";
 import type { ClaimAssessor } from "../src/core/assessment/types.js";
 import { collectEvidence } from "../src/core/collectEvidence.js";
 import type { EvidenceProvider } from "../src/adapters/EvidenceProvider.js";
+import { GhGitHubEvidenceProvider, type GhCommandRunner } from "../src/adapters/github-gh/index.js";
+import { GitHubEvidenceProvider } from "../src/adapters/GitHubEvidenceProvider.js";
+import { ResearchError } from "../src/core/errors.js";
 
 const GOAL = "Build a Next.js + Convex app with email magic links via Resend.";
 
@@ -132,6 +135,118 @@ describe("Phase 2 v2 wiring", () => {
     } as unknown as EvidenceProvider;
     const unavailable = await collectEvidence(unavailableProvider, run.featureSpec, candidate, () => new Date(0));
     expect(unavailable.observations[0]).toMatchObject({ path: `provider/${candidate.matchedPaths[0]}`, readStatus: "unavailable" });
+  });
+
+  it("records public-repo 404s and thrown not_found as unavailable with 'not found' warnings while keeping access_denied as failed", async () => {
+    const sha = "a".repeat(40);
+    const run = await runPipeline({ goal: GOAL, provider: new MockEvidenceProvider(), deterministic: true });
+    const candidate = {
+      ...run.candidates[0]!,
+      repo: "acme/tool",
+      owner: "acme",
+      name: "tool",
+      defaultBranch: sha,
+      matchedPaths: ["src/missing.ts"],
+    };
+
+    const ghPublicRunner: GhCommandRunner = {
+      run: async (args) => {
+        const endpoint = args[4];
+        if (endpoint?.includes("/contents/src/missing.ts")) {
+          return {
+            exitCode: 1,
+            stdout: Buffer.from("HTTP/2.0 404 Not Found\r\nContent-Type: application/json\r\n\r\n{\"message\":\"Not Found\"}"),
+          };
+        }
+        return {
+          exitCode: 0,
+          stdout: Buffer.from(`HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n${JSON.stringify({ full_name: "acme/tool", owner: { login: "acme" }, name: "tool", private: false, visibility: "public" })}`),
+        };
+      },
+    };
+    const restPublicProvider = new GitHubEvidenceProvider({
+      token: "token",
+      fetchImpl: async (input) => {
+        if (String(input).includes("/contents/src/missing.ts")) {
+          return Response.json({ message: "Not Found" }, { status: 404 });
+        }
+        return Response.json({ full_name: "acme/tool", owner: { login: "acme" }, name: "tool", private: false, visibility: "public" });
+      },
+    });
+
+    for (const provider of [new GhGitHubEvidenceProvider({ runner: ghPublicRunner }), restPublicProvider]) {
+      const collected = await collectEvidence(provider, run.featureSpec, candidate, () => new Date(0));
+      expect(collected.observations[0]).toMatchObject({ path: "src/missing.ts", readStatus: "unavailable" });
+      const warning = collected.warnings.find((entry) => entry.startsWith("missingProof:"));
+      expect(warning).toBe("missingProof: acme/tool:src/missing.ts not found (File not found in public repository (HTTP 404): src/missing.ts.).");
+      expect(warning).not.toMatch(/could not be read|read failed|denied access/i);
+    }
+
+    const fallbackNotFoundProvider = {
+      name: "github" as const,
+      getFile: async ({ repo, path }: { repo: string; path: string }) => ({
+        provider: "github" as const,
+        repo,
+        path,
+        readStatus: "unavailable" as const,
+        errorKind: "not_found" as const,
+      }),
+    } as unknown as EvidenceProvider;
+    const fallbackResult = await collectEvidence(fallbackNotFoundProvider, run.featureSpec, candidate, () => new Date(0));
+    expect(fallbackResult.observations[0]).toMatchObject({ path: "src/missing.ts", readStatus: "unavailable" });
+    expect(fallbackResult.warnings).toContain("missingProof: acme/tool:src/missing.ts not found (File not found (HTTP 404).).");
+
+    const thrownNotFoundProvider = {
+      name: "github" as const,
+      getFile: async () => {
+        throw new ResearchError("not_found", "File absent at pinned commit.");
+      },
+    } as unknown as EvidenceProvider;
+    const thrownResult = await collectEvidence(thrownNotFoundProvider, run.featureSpec, candidate, () => new Date(0));
+    expect(thrownResult.observations[0]).toMatchObject({
+      path: "src/missing.ts",
+      readStatus: "unavailable",
+      truncationNotice: "File absent at pinned commit.",
+    });
+    expect(thrownResult.warnings).toContain("missingProof: acme/tool:src/missing.ts not found (File absent at pinned commit.).");
+
+    const ghDeniedRunner = (status: string): GhCommandRunner => ({
+      run: async (args) => {
+        const endpoint = args[4];
+        if (endpoint?.includes("/contents/src/missing.ts")) {
+          return {
+            exitCode: 1,
+            stdout: Buffer.from(`HTTP/2.0 ${status}\r\nContent-Type: application/json\r\n\r\n{"message":"Denied"}`),
+          };
+        }
+        return {
+          exitCode: 0,
+          stdout: Buffer.from(`HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n${JSON.stringify({ full_name: "acme/tool", owner: { login: "acme" }, name: "tool", private: true, visibility: "private" })}`),
+        };
+      },
+    });
+    const restDeniedProvider = (status: number) => new GitHubEvidenceProvider({
+      token: "token",
+      fetchImpl: async (input) => {
+        if (String(input).includes("/contents/src/missing.ts")) {
+          return Response.json({ message: "Denied" }, { status, headers: { "X-RateLimit-Remaining": "50" } });
+        }
+        return Response.json({ full_name: "acme/tool", owner: { login: "acme" }, name: "tool", private: true, visibility: "private" });
+      },
+    });
+
+    for (const provider of [
+      new GhGitHubEvidenceProvider({ runner: ghDeniedRunner("401 Unauthorized") }),
+      new GhGitHubEvidenceProvider({ runner: ghDeniedRunner("403 Forbidden") }),
+      new GhGitHubEvidenceProvider({ runner: ghDeniedRunner("404 Not Found") }),
+      restDeniedProvider(401),
+      restDeniedProvider(403),
+      restDeniedProvider(404),
+    ]) {
+      const denied = await collectEvidence(provider, run.featureSpec, candidate, () => new Date(0));
+      expect(denied.observations[0]).toMatchObject({ path: "src/missing.ts", readStatus: "failed" });
+      expect(denied.warnings.some((entry) => entry.startsWith("missingProof: acme/tool:src/missing.ts read failed ("))).toBe(true);
+    }
   });
 
   it("stores bounded excerpts for large source reads with matching line ranges", async () => {

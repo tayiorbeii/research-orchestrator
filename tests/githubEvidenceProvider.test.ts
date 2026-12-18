@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { Effect } from "effect";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GitHubEvidenceProvider } from "../src/adapters/GitHubEvidenceProvider.js";
-import { openResearchDb, SqliteQuotaCoordinator } from "../src/adapters/sqlite-store/index.js";
+import { CachedEvidenceProvider, openResearchDb, SqliteCacheStore, SqliteQuotaCoordinator } from "../src/adapters/sqlite-store/index.js";
 import { looksLikeSecret, redactSecrets } from "../src/core/redact.js";
 
 const scratchDirs: string[] = [];
@@ -658,5 +658,148 @@ describe("GitHubEvidenceProvider REST parity", () => {
       unavailableReason: expect.stringContaining("100 MiB"),
     });
     expect(oversized.resolvedRevision).toBeUndefined();
+  });
+
+  it("distinguishes confirmed public-repo 404s from access_denied in REST getFile", async () => {
+    for (const repoMeta of [
+      { full_name: "acme/tool", owner: { login: "acme" }, name: "tool", private: false },
+      { full_name: "acme/tool", owner: { login: "acme" }, name: "tool", private: false, visibility: "public" },
+    ]) {
+      const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/contents/missing/file.ts")) {
+          return Response.json({ message: "Not Found" }, { status: 404 });
+        }
+        if (url.endsWith("/repos/acme/tool")) {
+          return Response.json(repoMeta, { status: 200 });
+        }
+        return new Response("unexpected", { status: 500 });
+      });
+      const provider = new GitHubEvidenceProvider({ token: "token", fetchImpl });
+      const file = await provider.getFile({ repo: "acme/tool", path: "missing/file.ts", ref: LOWER_SHA });
+      expect(file).toMatchObject({
+        provider: "github",
+        repo: "acme/tool",
+        path: "missing/file.ts",
+        ref: LOWER_SHA,
+        readStatus: "unavailable",
+        errorKind: "not_found",
+        unavailableReason: "File not found in public repository (HTTP 404): missing/file.ts.",
+      });
+      expect(file.unavailableReason).not.toMatch(/denied access/i);
+      expect(file.resolvedRevision).toBeUndefined();
+      expect(file.content).toBeUndefined();
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+    }
+  });
+
+  it.each([401, 403])("rethrows access_denied for HTTP %s in REST getFile without falling back to metadata lookup", async (status) => {
+    const fetchImpl = vi.fn(async () =>
+      Response.json({ message: "Denied" }, { status, headers: { "X-RateLimit-Remaining": "50" } }),
+    );
+    const provider = new GitHubEvidenceProvider({ token: "token", fetchImpl });
+    await expect(provider.getFile({ repo: "acme/tool", path: "secret.ts", ref: LOWER_SHA })).rejects.toMatchObject({
+      code: "access_denied",
+      recoverable: false,
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { private: true },
+    { visibility: "private" },
+    { visibility: "internal" },
+  ])("fails closed with access_denied when a non-public repo (%j) returns 404 in REST getFile", async (flags) => {
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/contents/missing.ts")) return Response.json({ message: "Not Found" }, { status: 404 });
+      if (url.endsWith("/repos/acme/tool")) {
+        return Response.json({ full_name: "acme/tool", owner: { login: "acme" }, name: "tool", ...flags });
+      }
+      return new Response("unexpected", { status: 500 });
+    });
+    const provider = new GitHubEvidenceProvider({ token: "token", fetchImpl });
+    await expect(provider.getFile({ repo: "acme/tool", path: "missing.ts", ref: LOWER_SHA })).rejects.toMatchObject({
+      code: "access_denied",
+      recoverable: false,
+    });
+  });
+
+  it.each([
+    ["404", () => Response.json({ message: "Not Found" }, { status: 404 })],
+    ["500", () => Response.json({ message: "Server Error" }, { status: 500 })],
+    ["401", () => Response.json({ message: "Unauthorized" }, { status: 401 })],
+    ["403", () => Response.json({ message: "Forbidden" }, { status: 403, headers: { "X-RateLimit-Remaining": "50" } })],
+    ["malformed JSON", () => new Response("not-json", { status: 200, headers: { "Content-Type": "application/json" } })],
+    ["missing visibility flags", () => Response.json({ full_name: "acme/tool", owner: { login: "acme" }, name: "tool" })],
+  ] as const)("fails closed with access_denied when REST repo visibility is unknown (%s) on 404", async (_label, makeMetaResponse) => {
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/contents/missing.ts")) return Response.json({ message: "Not Found" }, { status: 404 });
+      if (url.endsWith("/repos/acme/tool")) return makeMetaResponse();
+      return new Response("unexpected", { status: 500 });
+    });
+    const provider = new GitHubEvidenceProvider({ token: "token", fetchImpl });
+    await expect(provider.getFile({ repo: "acme/tool", path: "missing.ts", ref: LOWER_SHA })).rejects.toMatchObject({
+      code: "access_denied",
+      recoverable: false,
+    });
+  });
+
+  it("performs a live uncached visibility check on 404 even when CachedEvidenceProvider holds public metadata", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gh-rest-flip-"));
+    scratchDirs.push(dir);
+    const db = openResearchDb({ rootDir: dir });
+    try {
+      const cache = new SqliteCacheStore(db);
+      const quota = new SqliteQuotaCoordinator(db);
+      let repoMetaCalls = 0;
+      const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/repos/acme/tool")) {
+          repoMetaCalls += 1;
+          return Response.json(
+            repoMetaCalls === 1
+              ? { full_name: "acme/tool", owner: { login: "acme" }, name: "tool", private: false, visibility: "public" }
+              : { full_name: "acme/tool", owner: { login: "acme" }, name: "tool", private: true, visibility: "private" },
+          );
+        }
+        if (url.includes("/contents/missing.ts")) {
+          return Response.json({ message: "Not Found" }, { status: 404 });
+        }
+        return new Response("unexpected", { status: 500 });
+      });
+      const raw = new GitHubEvidenceProvider({ token: "token", fetchImpl, quota });
+      const wrapped = new CachedEvidenceProvider(raw, cache, quota, { metadataTtlMs: 60_000 });
+
+      expect((await wrapped.getRepoMetadata({ repo: "acme/tool" })).visibility).toBe("public");
+      expect((await wrapped.getRepoMetadata({ repo: "acme/tool" })).visibility).toBe("public");
+      expect(repoMetaCalls).toBe(1);
+
+      await expect(wrapped.getFile({ repo: "acme/tool", path: "missing.ts", ref: LOWER_SHA })).rejects.toMatchObject({
+        code: "access_denied",
+        recoverable: false,
+      });
+      expect(repoMetaCalls).toBe(2);
+    } finally {
+      db.close();
+    }
+  });
+
+  it.each([
+    ["429", () => new Response("slow down", { status: 429, headers: { "Retry-After": "7" } })],
+    ["secondary 403", () => Response.json({ message: "You have exceeded a secondary rate limit." }, { status: 403, headers: { "X-RateLimit-Remaining": "9" } })],
+    ["primary 403 remaining=0", () => Response.json({ message: "API rate limit exceeded" }, { status: 403, headers: { "X-RateLimit-Remaining": "0" } })],
+  ] as const)("propagates rate_limited when REST metadata check during 404 is throttled (%s)", async (_label, makeThrottleResponse) => {
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/contents/missing.ts")) return Response.json({ message: "Not Found" }, { status: 404 });
+      if (url.endsWith("/repos/acme/tool")) return makeThrottleResponse();
+      return new Response("unexpected", { status: 500 });
+    });
+    const provider = new GitHubEvidenceProvider({ token: "token", fetchImpl });
+    await expect(provider.getFile({ repo: "acme/tool", path: "missing.ts", ref: LOWER_SHA })).rejects.toMatchObject({
+      code: "rate_limited",
+    });
   });
 });

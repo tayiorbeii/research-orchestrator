@@ -8,6 +8,7 @@ import type { SourceObservationKind } from "../schemas/researchContracts.js";
 import { selectSourceReads, type SourceRead } from "./sourceSelection.js";
 import type { UntouchedSource } from "./sourceSelection.js";
 import { redactObject } from "./redact.js";
+import { ResearchError } from "./errors.js";
 import { QUOTATION_SIGNAL_WINDOW_LINES } from "./assessment/types.js";
 
 export interface CollectedEvidence {
@@ -169,10 +170,12 @@ export async function collectEvidence(
       file = await provider.getFile(request);
       options.onFileRead?.(file, request);
       fileProvider = file.provider;
-      if (file.unavailableReason || file.readStatus === "unavailable") {
+      if (file.unavailableReason || file.readStatus === "unavailable" || file.errorKind === "not_found") {
         observations.push(observation(candidate, path, file, file.content, "unavailable", nextSequence(), now, pinnedRevision));
         warnings.push(
-          `missingProof: ${candidate.repo}:${path} could not be read (${file.unavailableReason ?? "provider marked the source unavailable"}).`,
+          file.errorKind === "not_found"
+            ? `missingProof: ${candidate.repo}:${path} not found (${file.unavailableReason ?? "File not found (HTTP 404)."}).`
+            : `missingProof: ${candidate.repo}:${path} could not be read (${file.unavailableReason ?? "provider marked the source unavailable"}).`,
         );
         continue;
       }
@@ -185,17 +188,21 @@ export async function collectEvidence(
       }
       content = file.content;
     } catch (error) {
+      const isNotFound = error instanceof ResearchError && error.code === "not_found";
       observations.push({
         id: `obs_${candidate.owner}_${candidate.name}_${nextSequence()}`,
         kind: "repository_file", repo: candidate.repo, path,
-        requestedRevision: requestedRef,
+        ...(requestedRef ? { requestedRevision: requestedRef } : {}),
         ...(pinnedRevision ? { resolvedRevision: pinnedRevision } : {}),
         revisionStatus: pinnedRevision ? "immutable" : candidate.defaultBranch ? "moving_ref" : "unknown",
         retrievedAt: now().toISOString(), provider: fileProvider,
-        retrievalMethod: "getFile", readStatus: "failed", origin: provider.name === "mock" ? "synthetic" : "engine",
+        retrievalMethod: "getFile", readStatus: isNotFound ? "unavailable" : "failed", origin: provider.name === "mock" ? "synthetic" : "engine",
+        ...(isNotFound && error.message ? { truncationNotice: error.message } : {}),
       });
       warnings.push(
-        `missingProof: ${candidate.repo}:${path} read failed (${(error as Error).message}).`,
+        isNotFound
+          ? `missingProof: ${candidate.repo}:${path} not found (${error.message}).`
+          : `missingProof: ${candidate.repo}:${path} read failed (${(error as Error).message}).`,
       );
       continue;
     }

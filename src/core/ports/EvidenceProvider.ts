@@ -80,6 +80,7 @@ export interface FileEvidence {
   /** Provider-returned immutable commit/revision, when available. */
   resolvedRevision?: string;
   readStatus?: "complete" | "partial" | "unavailable";
+  errorKind?: "not_found" | "unavailable";
   startLine?: number;
   endLine?: number;
   offsetStart?: number;

@@ -452,11 +452,24 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
       const encodedPath = pathParts.map(encodeURIComponent).join("/");
       const contentPath = `${endpoint}/contents/${encodedPath}?ref=${revision.sha}`;
       const base: FileEvidence = { provider: "github", repo: input.repo, path: input.path, ref: input.ref };
-      const metadataFrame = await this.sendRaw(contentPath, {
-        accept: OBJECT_CONTENT_ACCEPT,
-        resource: "core",
-        allowOversized: true,
-      });
+      let metadataFrame: RawResponse;
+      try {
+        metadataFrame = await this.sendRaw(contentPath, {
+          accept: OBJECT_CONTENT_ACCEPT,
+          resource: "core",
+          allowOversized: true,
+        });
+      } catch (error) {
+        if (httpStatusOf(error) === 404 && await this.isConfirmedPublicRepo(endpoint)) {
+          return {
+            ...base,
+            readStatus: "unavailable",
+            errorKind: "not_found",
+            unavailableReason: `File not found in public repository (HTTP 404): ${input.path}.`,
+          };
+        }
+        throw error;
+      }
       if (metadataFrame.oversized) {
         return {
           ...base,
@@ -519,7 +532,11 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
         url: `https://github.com/${endpoint.slice("/repos/".length)}/blob/${revision.sha}/${encodedPath}`,
       };
     } catch (error) {
-      if (error instanceof ResearchError && (error.code === "provider_not_configured" || error.code === "rate_limited")) {
+      if (error instanceof ResearchError && (
+        error.code === "provider_not_configured" ||
+        error.code === "rate_limited" ||
+        error.code === "access_denied"
+      )) {
         throw error;
       }
       return {
@@ -530,6 +547,21 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
         readStatus: "unavailable",
         unavailableReason: (error as Error).message,
       };
+    }
+  }
+
+  private async isConfirmedPublicRepo(rootEndpoint: string): Promise<boolean> {
+    try {
+      const raw = await this.sendRaw(rootEndpoint, { resource: "core" });
+      if (raw.status !== 200) return false;
+      const meta = JSON.parse(raw.body.toString("utf8")) as unknown;
+      if (!meta || typeof meta !== "object" || Array.isArray(meta)) return false;
+      return repoVisibility(meta as { private?: boolean; visibility?: string }) === "public";
+    } catch (error) {
+      if (error instanceof ResearchError && (error.code === "rate_limited" || error.code === "provider_not_configured")) {
+        throw error;
+      }
+      return false;
     }
   }
 
@@ -544,9 +576,7 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
       const frame = await this.sendRaw(contentPath, { accept: RAW_CONTENT_ACCEPT, resource: "core" });
       if (metadata.size === undefined || metadata.size === frame.body.length) return frame.body;
     } catch (error) {
-      const status = error instanceof ResearchError
-        ? (error as ResearchError & { [HTTP_STATUS]?: number })[HTTP_STATUS]
-        : undefined;
+      const status = httpStatusOf(error);
       if (!(error instanceof ResearchError) || !hasBlobFallback || error.code === "rate_limited"
           || error.code === "provider_not_configured" || status === 401) {
         throw error;
@@ -684,6 +714,12 @@ interface GitHubIssue {
   html_url: string;
   created_at: string;
   updated_at: string;
+}
+
+function httpStatusOf(error: unknown): number | undefined {
+  return error instanceof ResearchError
+    ? (error as ResearchError & { [HTTP_STATUS]?: number })[HTTP_STATUS]
+    : undefined;
 }
 
 function withHttpStatus(error: ResearchError, status: number): ResearchError {
