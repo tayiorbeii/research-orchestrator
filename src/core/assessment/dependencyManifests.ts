@@ -1298,6 +1298,8 @@ function decodePythonStringBody(raw: string, isRaw: boolean): string {
   return out;
 }
 
+const PY_IDENT_RE = /[\p{ID_Start}_][\p{ID_Continue}]*/uy;
+
 function tokenizePython(src: string): PyToken[] | undefined {
   const tokens: PyToken[] = [];
   const bracketStack: string[] = [];
@@ -1416,11 +1418,23 @@ function tokenizePython(src: string): PyToken[] | undefined {
       continue;
     }
 
-    if (/[A-Za-z_]/.test(ch)) {
-      const match = src.slice(pos).match(/^[A-Za-z_][A-Za-z0-9_]*/)!;
-      tokens.push({ kind: "ident", value: match[0], depth: bracketStack.length, lineStart, sameLineContinuation, indent });
-      pos += match[0].length;
+    PY_IDENT_RE.lastIndex = pos;
+    const identMatch = PY_IDENT_RE.exec(src);
+    if (identMatch) {
+      tokens.push({
+        kind: "ident",
+        value: identMatch[0].normalize("NFKC"),
+        depth: bracketStack.length,
+        lineStart,
+        sameLineContinuation,
+        indent,
+      });
+      pos += identMatch[0].length;
       continue;
+    }
+    if ((src.codePointAt(pos) ?? 0) > 0x7f) {
+      // Non-ASCII code point outside strings/comments that isn't a valid identifier start: fail closed.
+      return undefined;
     }
 
     if (ch === "(" || ch === "[" || ch === "{") {
@@ -1796,6 +1810,30 @@ function isMainGuardHeader(tokens: readonly PyToken[], start: number, end: numbe
   return Boolean(leftMain || rightMain);
 }
 
+function isDirectUnconditionalCall(
+  tokens: readonly PyToken[],
+  stmtStart: number,
+  stmtEnd: number,
+  calleeStart: number,
+  openIdx: number,
+  closeCall: number,
+  isMainGuard: boolean,
+): boolean {
+  if (calleeStart < 0 || tokens[openIdx]!.depth !== 0) return false;
+  const effectiveEnd = tokens[stmtEnd - 1]?.kind === "punct" && tokens[stmtEnd - 1]?.value === ";"
+    ? stmtEnd - 1
+    : stmtEnd;
+  if (closeCall + 1 !== effectiveEnd) return false;
+  const exprStart = isMainGuard && effectiveEnd > stmtStart + 5 ? stmtStart + 5 : stmtStart;
+  if (calleeStart === exprStart) return true;
+  return (
+    calleeStart === exprStart + 2 &&
+    tokens[exprStart]?.kind === "ident" &&
+    tokens[exprStart + 1]?.kind === "punct" &&
+    tokens[exprStart + 1]?.value === "="
+  );
+}
+
 function isInsideLambdaInStatement(tokens: readonly PyToken[], stmtStart: number, openIdx: number): boolean {
   const callDepth = tokens[openIdx]!.depth;
   let minSeenDepth = callDepth;
@@ -1924,12 +1962,12 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
     }
   };
 
-  const classifyCallAt = (openIdx: number): { verified: boolean; setupLike: boolean } => {
-    if (openIdx <= 0) return { verified: false, setupLike: false };
+  const classifyCallAt = (openIdx: number): { verified: boolean; setupLike: boolean; calleeStart: number } => {
+    if (openIdx <= 0) return { verified: false, setupLike: false, calleeStart: -1 };
     const callDepth = tokens[openIdx]!.depth;
     let cursor = openIdx - 1;
     if (tokens[cursor]?.kind !== "ident" || tokens[cursor]!.depth !== callDepth) {
-      return { verified: false, setupLike: false };
+      return { verified: false, setupLike: false, calleeStart: -1 };
     }
     const parts = [tokens[cursor]!.value];
     while (
@@ -1942,9 +1980,10 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
       cursor -= 2;
       parts.unshift(tokens[cursor]!.value);
     }
+    const calleeStart = cursor;
     const beforeChain = cursor > 0 ? tokens[cursor - 1] : undefined;
     if (beforeChain?.value === "." || (beforeChain?.kind === "ident" && (beforeChain.value === "def" || beforeChain.value === "class"))) {
-      return { verified: false, setupLike: false };
+      return { verified: false, setupLike: false, calleeStart: -1 };
     }
 
     const setupLike =
@@ -1952,7 +1991,7 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
       (parts.length === 1 && everBoundPackagingAliases.has(parts[0]!));
 
     if (fileHasUnsafeDynamicBindings || sawWildcardPackagingImport) {
-      return { verified: false, setupLike };
+      return { verified: false, setupLike, calleeStart };
     }
 
     if (parts.length === 1) {
@@ -1960,32 +1999,35 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
       return {
         verified: packagingSetupAliases.has(fn) && !globalMutatedNames.has(fn),
         setupLike,
+        calleeStart,
       };
     }
 
     if (parts.at(-1) !== "setup" || packagingModuleAttrTainted || globalMutatedNames.has(parts[0]!)) {
-      return { verified: false, setupLike };
+      return { verified: false, setupLike, calleeStart };
     }
     const prefix = parts.slice(0, -1).join(".");
     if (verifiedDottedModules.has(prefix)) {
-      return { verified: true, setupLike };
+      return { verified: true, setupLike, calleeStart };
     }
     const resolvedBase = moduleAliases.get(parts[0]!);
-    if (!resolvedBase) return { verified: false, setupLike };
+    if (!resolvedBase) return { verified: false, setupLike, calleeStart };
     const fullModule = parts.length === 2 ? resolvedBase : `${resolvedBase}.${parts.slice(1, -1).join(".")}`;
-    return { verified: PACKAGING_SETUP_MODULES.has(fullModule), setupLike };
+    return { verified: PACKAGING_SETUP_MODULES.has(fullModule), setupLike, calleeStart };
   };
 
   const packagingCalls: Array<{
     openIdx: number;
     closeIdx: number;
     insideDef: boolean;
+    unreachable: boolean;
     directInstallRequires: Array<{ rhsStart: number; argEnd: number }>;
   }> = [];
 
   const defClassIndents: number[] = [];
   const nonMainControlIndents: number[] = [];
   const matchFrames: Array<{ matchIndent: number; caseIndent?: number }> = [];
+  let sawUnconditionalAbort = false;
 
   for (const stmt of statements) {
     const first = tokens[stmt.start]!;
@@ -2075,7 +2117,7 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
       const closeCall = findMatchingClose(tokens, index);
       if (closeCall === -1) continue;
 
-      const { verified, setupLike } = classifyCallAt(index);
+      const { verified, setupLike, calleeStart } = classifyCallAt(index);
       if (!verified && !setupLike) continue;
 
       const argDepth = token.depth + 1;
@@ -2119,10 +2161,14 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
       if (callHasKwargsStarStar) {
         sawUnpackedKwargs = true;
       }
+      const directUnconditional = isDirectUnconditionalCall(
+        tokens, stmt.start, stmt.end, calleeStart, index, closeCall, isMainGuard,
+      );
       packagingCalls.push({
         openIdx: index,
         closeIdx: closeCall,
         insideDef: insideUncertainScope || isInsideLambdaInStatement(tokens, stmt.start, index),
+        unreachable: sawUnconditionalAbort || !directUnconditional,
         directInstallRequires,
       });
     }
@@ -2148,6 +2194,10 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
     }
 
     if (insideDef) continue;
+
+    if (!insideUncertainScope && first.kind === "ident" && first.value === "raise") {
+      sawUnconditionalAbort = true;
+    }
 
     if (caseHeaderColon !== -1) {
       for (const captured of extractCaseCaptureNames(tokens, stmt.start, caseHeaderColon)) {
@@ -2186,7 +2236,7 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
       continue;
     }
 
-    if (first.indent === 0) {
+    if (first.indent === 0 && !insideUncertainScope) {
       if (first.kind === "ident" && first.value === "import") {
         let cursor = stmt.start + 1;
         while (cursor < stmt.end) {
@@ -2357,7 +2407,7 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
 
   const allowedVarRhsIndices = new Set<number>();
   for (const call of packagingCalls) {
-    if (call.insideDef) continue;
+    if (call.insideDef || call.unreachable) continue;
     for (const arg of call.directInstallRequires) {
       if (arg.argEnd - arg.rhsStart === 1 && tokens[arg.rhsStart]?.kind === "ident") {
         allowedVarRhsIndices.add(arg.rhsStart);
@@ -2389,6 +2439,11 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
       addUnique(limitations, "setup.py invokes packaging setup() inside a function, class, or conditional block; static inspection cannot determine full dependency coverage.");
       continue;
     }
+    if (call.unreachable) {
+      incompleteCoverage = true;
+      addUnique(limitations, "setup.py invokes packaging setup() in an unreachable or non-direct expression; static inspection cannot determine full dependency coverage.");
+    }
+    const emitItems = call.unreachable ? () => {} : pushStaticItems;
     for (const { rhsStart, argEnd } of call.directInstallRequires) {
       foundInstallRequires = true;
       const rhsCount = argEnd - rhsStart;
@@ -2396,17 +2451,17 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
       if (rhsCount > 0 && firstRhs && (firstRhs.value === "[" || firstRhs.value === "(")) {
         const seq = parseStaticStringSequence(tokens, rhsStart);
         if (seq.kind === "static" && seq.endIdx + 1 === argEnd) {
-          pushStaticItems(seq.items);
+          emitItems(seq.items);
         } else {
           incompleteCoverage = true;
           addUnique(limitations, "setup.py uses a dynamic install_requires expression; static inspection cannot determine full dependency coverage.");
         }
       } else if (rhsCount > 0 && tokens.slice(rhsStart, argEnd).every((item) => item.kind === "string" && item.isStaticString)) {
-        pushStaticItems([tokens.slice(rhsStart, argEnd).map((item) => item.value).join("")]);
+        emitItems([tokens.slice(rhsStart, argEnd).map((item) => item.value).join("")]);
       } else if (rhsCount === 1 && firstRhs?.kind === "ident") {
-        const resolved = hasSafeStaticVar(firstRhs.value, call.openIdx);
+        const resolved = call.unreachable ? undefined : hasSafeStaticVar(firstRhs.value, call.openIdx);
         if (resolved) {
-          pushStaticItems(resolved.items);
+          emitItems(resolved.items);
         } else {
           incompleteCoverage = true;
           addUnique(limitations, "setup.py uses a dynamic install_requires expression; static inspection cannot determine full dependency coverage.");
