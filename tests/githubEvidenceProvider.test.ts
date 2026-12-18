@@ -659,4 +659,20 @@ describe("GitHubEvidenceProvider REST parity", () => {
     });
     expect(oversized.resolvedRevision).toBeUndefined();
   });
+
+  it("extracts non-empty language metadata and omits null or blank language", async () => {
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/repos/acme/py")) {
+        return Response.json({ full_name: "acme/py", owner: { login: "acme" }, name: "py", language: "Python" });
+      }
+      if (url.endsWith("/repos/acme/blank")) {
+        return Response.json({ full_name: "acme/blank", owner: { login: "acme" }, name: "blank", language: null });
+      }
+      return new Response("missing", { status: 404 });
+    });
+    const provider = new GitHubEvidenceProvider({ token: "token", fetchImpl });
+    expect((await provider.getRepoMetadata({ repo: "acme/py" })).language).toBe("Python");
+    expect((await provider.getRepoMetadata({ repo: "acme/blank" })).language).toBeUndefined();
+  });
 });

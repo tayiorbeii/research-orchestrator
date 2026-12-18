@@ -2,6 +2,7 @@ import type { ResearchBrief } from "../../schemas/researchBrief.js";
 import type { ClaimAssessment, QuestionCoverage, RunOutcome, SourceObservation } from "../../schemas/researchContracts.js";
 import type { ProbeOutcome, SearchProbeV2 } from "../../schemas/searchProbeV2.js";
 import { assessmentMatchesFact } from "./claimLedger.js";
+import { isDependencyManifestPath } from "./dependencyManifests.js";
 
 type BriefFact = ResearchBrief["questions"][number]["obligations"][number]["facts"][number];
 
@@ -29,7 +30,7 @@ export function deriveBriefCoverage(input: BriefCoverageInput): { coverage: Ques
     const questionAttempted = probeOutcomes.some((outcome) => {
       const probe = probes.find((item) => item.id === outcome.probeId);
       return probe?.questionIds.includes(question.id) && outcome.status !== "not_attempted";
-    }) || observations.some((observation) => question.obligations.some((obligation) => obligation.facts.some((fact) => factPath(fact) === observation.path)));
+    }) || observations.some((observation) => question.obligations.some((obligation) => obligation.facts.some((fact) => factObservedBy(fact, observation))));
     const satisfied = questionAttempted && question.obligations.every((obligation, obligationIndex) =>
       obligationSatisfied(question.id, obligation, obligationIndex, candidateRepos, assessments));
     const status = satisfied ? "satisfied" as const : partial.length || supported.length ? "partial" as const : questionAttempted ? "unresolved" as const : "not_attempted" as const;
@@ -86,6 +87,13 @@ export function factLabel(fact: BriefFact): string {
   return fact.kind === "dependency" ? `${fact.packageName} declared` : fact.kind === "config" ? `${fact.keyPath} configuration` : fact.kind === "workflow" ? `workflow command ${fact.command}` : fact.signals.join(" and ");
 }
 
+function factObservedBy(fact: BriefFact, observation: SourceObservation): boolean {
+  if (fact.kind === "dependency" && !fact.file) {
+    return observation.path !== undefined && isDependencyManifestPath(observation.path);
+  }
+  return factPath(fact) === observation.path;
+}
+
 function factPath(fact: BriefFact): string | undefined {
-  return fact.kind === "quotation" ? fact.path : fact.kind === "dependency" ? fact.file ?? "package.json" : fact.kind === "config" ? fact.file ?? "README.md" : fact.file ?? ".github/workflows/ci.yml";
+  return fact.kind === "quotation" ? fact.path : fact.kind === "dependency" ? fact.file : fact.kind === "config" ? fact.file ?? "README.md" : fact.file ?? ".github/workflows/ci.yml";
 }

@@ -22,6 +22,7 @@
       "properties": {
         "queryUnits": { "type": "integer", "minimum": 0 }, "rpcCount": { "type": "integer", "minimum": 0 },
         "unbudgetedMetadataCalls": { "type": "integer", "minimum": 0 },
+        "metadataCallBreakdown": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } },
         "reconnaissanceReads": { "type": "integer", "minimum": 0 }, "fileReads": { "type": "integer", "minimum": 0 },
         "fileReadsByRepo": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } },
         "refinementRounds": { "type": "integer", "minimum": 0 }, "refinementProbes": { "type": "integer", "minimum": 0 }

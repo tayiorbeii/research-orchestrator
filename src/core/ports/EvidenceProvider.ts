@@ -48,6 +48,7 @@ export interface RepoMetadata {
   owner: string;
   name: string;
   defaultBranch?: string;
+  language?: string;
   url?: string;
   archived?: boolean;
   stars?: number;

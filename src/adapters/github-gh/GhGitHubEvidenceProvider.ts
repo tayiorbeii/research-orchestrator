@@ -37,6 +37,7 @@ interface GitHubRepo {
   owner: { login: string };
   name: string;
   default_branch?: string;
+  language?: string | null;
   html_url?: string;
   description?: string | null;
   private?: boolean;
@@ -179,10 +180,12 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
       if (!data.full_name || !data.owner?.login || !data.name) {
         throw new ResearchError("incomplete_results", "GitHub returned incomplete repository metadata.");
       }
+      const language = typeof data.language === "string" && data.language.trim() ? data.language.trim() : undefined;
       const visibility = repoVisibility(data);
       return {
         repo: data.full_name, owner: data.owner.login, name: data.name, defaultBranch: data.default_branch,
         url: data.html_url, archived: data.archived, stars: data.stargazers_count, pushedAt: data.pushed_at,
+        ...(language ? { language } : {}),
         ...(visibility ? { visibility } : {}),
       };
     }, () => true, markCachedVisibilityResult);

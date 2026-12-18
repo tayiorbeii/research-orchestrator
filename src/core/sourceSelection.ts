@@ -1,4 +1,6 @@
 /** Deterministic, budget-bounded ordering for repository source reads. */
+import { isDependencyManifestPath } from "./assessment/dependencyManifests.js";
+
 export type SourceReadReason =
   | "exact_hit"
   | "caller_path"
@@ -107,6 +109,7 @@ function ecosystemList(value: SourceSelectionInput["ecosystem"]): string[] {
 }
 
 function isEcosystemConfig(path: string, ecosystems: string[]): boolean {
+  if (isDependencyManifestPath(normalizePath(path))) return true;
   const normalized = path.toLowerCase();
   const basename = normalized.split("/").at(-1) ?? normalized;
   if (ECOSYSTEM_CONFIGS.has(basename)) return true;

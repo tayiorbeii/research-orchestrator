@@ -8,6 +8,7 @@ import type { SourceObservationKind } from "../schemas/researchContracts.js";
 import { selectSourceReads, type SourceRead } from "./sourceSelection.js";
 import type { UntouchedSource } from "./sourceSelection.js";
 import { redactObject } from "./redact.js";
+import { isDependencyManifestPath } from "./assessment/dependencyManifests.js";
 import { QUOTATION_SIGNAL_WINDOW_LINES } from "./assessment/types.js";
 
 export interface CollectedEvidence {
@@ -236,7 +237,7 @@ export async function collectEvidence(
 
     const lines = content.split("\n");
     const isDocs = DOCS_PATH_PATTERN.test(path);
-    const isManifest = MANIFEST_PATH_PATTERN.test(path);
+    const isManifest = isDependencyManifestPath(path) || MANIFEST_PATH_PATTERN.test(path);
 
     for (const req of targets.requirements) {
       const isResearchProof = targets.goalKind === "research" && req.key !== "dependency_proof";
@@ -331,7 +332,7 @@ function resolveRelativePath(sourcePath: string, target: string): string | undef
 
 /** Whole files up to this size are kept; larger ones are cut to their hit clusters. */
 const WHOLE_FILE_EXCERPT_BYTES = 8_192;
-const WHOLE_MANIFEST_EXCERPT_BYTES = 16_384;
+const WHOLE_MANIFEST_EXCERPT_BYTES = 131_072;
 /** A cluster stops growing here so a dense file cannot return itself whole. */
 const MAX_CLUSTER_LINES = 80;
 /** Most windows one file may keep; the densest clusters win the slots. */
@@ -389,8 +390,12 @@ function compactLargeObservation(
     const excerpt = lines.slice(start - firstLine, end - firstLine + 1).join("\n");
     const inside = relevantAnchors.filter((anchor) => anchor.startLine !== undefined && anchor.startLine >= start && anchor.startLine <= end);
     for (const anchor of inside) retainedAnchors.add(anchor);
+    const cropped = start > firstLine || end < lastLine;
     return {
-      ...source, excerpt, startLine: start, endLine: end,
+      ...source,
+      ...(cropped && source.readStatus === "complete" ? { readStatus: "partial" as const } : {}),
+      ...(cropped && !source.truncationNotice ? { truncationNotice: "Excerpt cropped around signal hits from a larger file." } : {}),
+      excerpt, startLine: start, endLine: end,
       contentHash: createHash("sha256").update(excerpt).digest("hex"),
       anchor: inside.at(-1),
     };

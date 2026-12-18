@@ -742,12 +742,16 @@ describe("pull request GraphQL and REST routes", () => {
 
   it("supports metadataTtlMs: 0 for live metadata checks and marks inner GhApi search cache hits", async () => {
     const { runner, run } = fixture(
-      json({ full_name: REPO, owner: { login: "sample" }, name: "project", private: false, visibility: "public" }),
-      json({ full_name: REPO, owner: { login: "sample" }, name: "project", private: true, visibility: "private" }),
+      json({ full_name: REPO, owner: { login: "sample" }, name: "project", language: "Python", private: false, visibility: "public" }),
+      json({ full_name: REPO, owner: { login: "sample" }, name: "project", language: "", private: true, visibility: "private" }),
     );
     const liveOnly = new GhGitHubEvidenceProvider({ runner, metadataTtlMs: 0, mutableRefTtlMs: 60_000 });
-    expect((await liveOnly.getRepoMetadata({ repo: REPO })).visibility).toBe("public");
-    expect((await liveOnly.getRepoMetadata({ repo: REPO })).visibility).toBe("private");
+    const first = await liveOnly.getRepoMetadata({ repo: REPO });
+    expect(first.visibility).toBe("public");
+    expect(first.language).toBe("Python");
+    const second = await liveOnly.getRepoMetadata({ repo: REPO });
+    expect(second.visibility).toBe("private");
+    expect(second.language).toBeUndefined();
     expect(run).toHaveBeenCalledTimes(2);
 
     const { cache } = makeCache();
