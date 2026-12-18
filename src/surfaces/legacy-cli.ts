@@ -29,7 +29,7 @@ Usage:
   research-orchestrator gh pr --repo <owner/name> --number <n>
   research-orchestrator gh search-issues --query <query> [--repo <owner/name>] [--max-results <n>]
   research-orchestrator gh issue --repo <owner/name> --number <n>
-  research-orchestrator repo explain --repo <owner/name> --question <question> [--ref <ref>] [--allow-private]
+  research-orchestrator repo explain --repo <owner/name> --question <question> [--ref <ref>]
   research-orchestrator repo map (--path <dir> | --repo <owner/name> --ref <sha40>)
                                  [--focus-paths <json>] [--query-terms <json>] [--max-lines <n>] [--max-tokens <n>]
   research-orchestrator repo call-graph (--path <dir> | --repo <owner/name> --ref <sha40>)

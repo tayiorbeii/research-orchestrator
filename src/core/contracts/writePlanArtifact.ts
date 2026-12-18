@@ -115,15 +115,17 @@ export function downgradeInlineRun(run: ResearchRun): ResearchRun {
 }
 
 function downgradeExplanation(explanation: ResearchRun["explanations"][number]): ResearchRun["explanations"][number] {
+  const stripEnrichmentConfidence = explanation.source === "deepwiki" || explanation.source === "hybrid";
   return {
     ...explanation,
     evidencePolicyVersion: LEGACY_EVIDENCE_POLICY_VERSION,
     answers: explanation.answers.map((answer) => {
       const { confidence, ...rest } = answer;
+      const omitConfidence = stripEnrichmentConfidence || answer.source === "deepwiki";
       return {
         ...rest,
         verified: false,
-        ...(confidence !== undefined ? { confidence: Math.min(confidence, 0.5) } : {}),
+        ...(!omitConfidence && confidence !== undefined ? { confidence: Math.min(confidence, 0.5) } : {}),
         evidence: answer.evidence.map(downgradeImportedAnchor),
       };
     }),

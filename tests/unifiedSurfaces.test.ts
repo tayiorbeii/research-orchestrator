@@ -293,6 +293,14 @@ describe("unified surfaces", () => {
     expect(privateRepo.code).toBe(1);
     expect(privateRepo.stderr).toContain("access_denied");
 
+    const badExplain = await invoke(work, ["repo", "explain", "--input", "-"], {
+      repo,
+      question: "Where is the entry point?",
+      allowPrivate: true,
+    });
+    expect(badExplain.code).toBe(1);
+    expect(badExplain.stderr).toContain("allowPrivate");
+
     await writeFile(join(work.cwd, "clear.json"), JSON.stringify({ includeQuota: true }));
     expect(await read(["cache", "clear", "--cache-dir", "custom-cache", "--input", "clear.json"])).toMatchObject({ cleared: true, includeQuota: true });
     await access(join(work.cwd, "custom-cache", "store.sqlite"));
@@ -362,8 +370,9 @@ describe("unified surfaces", () => {
     }).explain({ repo: { repo, ref: sha }, feature, questions: ["What is enabled?"] });
     const answer = result.answers[0]!;
     expect(answer.verified).toBe(false);
-    expect(answer.confidence).toBeLessThanOrEqual(0.5);
-    expect(answer.evidence[0]).toMatchObject({ verified: true, proofLevel: "proved", supportMethod: "exact_source_quotation" });
+    expect(answer.confidence).toBeUndefined();
+    expect("confidence" in answer).toBe(false);
+    expect(answer.evidence[0]).toMatchObject({ verified: true, proofLevel: "proved", supportMethod: "exact_source_quotation", role: "deepwiki_citation" });
     for (const rejected of answer.evidence.slice(1)) {
       expect(rejected).toMatchObject({ verified: false, proofLevel: "partial", supportMethod: undefined });
     }

@@ -19,8 +19,8 @@ import {
 export type DeepWikiRepoRef = RepoRef & { visibility?: DeepWikiRepoVisibility; private?: boolean };
 
 export interface DeepWikiOrientationOptions extends Omit<DeepWikiMcpClientOptions, "getVisibility"> {
-  allowPrivate?: boolean;
   getVisibility?: (repo: RepoRef) => DeepWikiRepoVisibility | Promise<DeepWikiRepoVisibility>;
+  operationTimeoutMs?: number;
   now?: () => Date;
 }
 
@@ -57,10 +57,13 @@ export type DeepWikiOrientationOutput = Omit<ExplainOutput, "answers" | "freshne
 const STOP_WORDS = new Set(
   "a an and are can does do for how i in is it of or the this to what when where which with you".split(" "),
 );
+const DEFAULT_OPERATION_TIMEOUT_MS = 75_000;
+const DEFAULT_CONTEXT_STEP_TIMEOUT_MS = 8_000;
 const NO_EVIDENCE_NOTE = "DeepWiki returned no structured source evidence for this answer.";
 const VERIFICATION_GUIDANCE =
   "Verify DeepWiki claims against pinned GitHub source anchors using gh.searchCode, gh.getTree, and gh.getFile at a 40-character commit SHA, or run research.find with a structured brief.";
 const MAX_STRUCTURE_SUMMARY_CHARS = 1200;
+const FIXED_CITATION_ROLE = "deepwiki_citation";
 
 function orientationWarning(evidenceStatus: DeepWikiEvidenceStatus): string {
   const evidenceSummary =
@@ -98,12 +101,52 @@ function extractToolTexts(result: unknown): string[] {
 
 function isValidRelativeRepoPath(rawPath: string): boolean {
   const trimmed = rawPath.trim();
-  if (!trimmed || trimmed.startsWith("/") || trimmed.includes("\\")) return false;
+  if (!trimmed || trimmed.startsWith("/") || trimmed.includes("\\") || /[\r\n\0#?]/.test(trimmed)) return false;
   return trimmed.split("/").every((part) => part !== "" && part !== "." && part !== "..");
 }
 
 function isValidRepoSlug(rawRepo: string): boolean {
   return /^[\w.-]+\/[\w.-]+$/.test(rawRepo) && !rawRepo.split("/").some((part) => part === "." || part === "..");
+}
+
+function isValidCitationRef(rawRef: string): boolean {
+  return /^[A-Za-z0-9._/-]+$/.test(rawRef)
+    && !rawRef.includes("..")
+    && !rawRef.startsWith("/")
+    && !rawRef.endsWith("/")
+    && !rawRef.startsWith("-");
+}
+
+function safeCitationUrl(rawUrl: unknown, repo: string, path: string, ref?: string): string | undefined {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) return undefined;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== "https:" || parsed.hostname.toLowerCase() !== "github.com") return undefined;
+    if (parsed.username || parsed.password || parsed.port || parsed.search) return undefined;
+    if (parsed.hash && !/^#L\d+(?:-L\d+)?$/.test(parsed.hash)) return undefined;
+    const segments = parsed.pathname.split("/").filter(Boolean).map((segment) => decodeURIComponent(segment));
+    if (segments.length < 5) return undefined;
+    const [owner, name, kind, ...restAfterKind] = segments;
+    if (`${owner}/${name}`.toLowerCase() !== repo.toLowerCase()) return undefined;
+    if (kind !== "blob" && kind !== "raw") return undefined;
+    if (ref !== undefined) {
+      if (restAfterKind.join("/") !== `${ref}/${path}`) return undefined;
+    } else {
+      const [refSegment, ...rest] = restAfterKind;
+      if (!refSegment || refSegment === "." || refSegment === ".." || rest.some((part) => part === "." || part === "..")) return undefined;
+      if (rest.join("/") !== path) return undefined;
+    }
+    return parsed.href;
+  } catch {
+    return undefined;
+  }
+}
+
+function firstDefined(entry: Record<string, unknown>, ...keys: string[]): unknown {
+  for (const key of keys) {
+    if (Object.hasOwn(entry, key) && entry[key] !== undefined) return entry[key];
+  }
+  return undefined;
 }
 
 function firstNonEmptyString(...values: unknown[]): string | undefined {
@@ -118,7 +161,7 @@ function extractStructuredCitations(
   defaultRepo: string,
   questionIndex: number,
 ): CitationEvidenceAnchor[] {
-  if (!isRecord(result)) return [];
+  if (!isRecord(result) || !isValidRepoSlug(defaultRepo)) return [];
   const containers: Record<string, unknown>[] = [];
   if (isRecord(result.structuredContent)) containers.push(result.structuredContent);
   containers.push(result);
@@ -133,20 +176,40 @@ function extractStructuredCitations(
         if (!isRecord(entry)) continue;
         const rawPath = firstNonEmptyString(entry.path, entry.filePath, entry.file);
         if (!rawPath || !isValidRelativeRepoPath(rawPath)) continue;
-        const rawRepo = firstNonEmptyString(entry.repo);
-        const repo = rawRepo && isValidRepoSlug(rawRepo) ? rawRepo : defaultRepo;
-        const ref = firstNonEmptyString(entry.ref, entry.commit, entry.sha);
-        const rawStart = entry.startLine ?? entry.line;
-        const startLine = typeof rawStart === "number" && Number.isInteger(rawStart) && rawStart >= 1 ? rawStart : undefined;
+
+        let repo = defaultRepo;
+        if (Object.hasOwn(entry, "repo") && entry.repo !== undefined) {
+          if (typeof entry.repo !== "string") continue;
+          const suppliedRepo = entry.repo.trim();
+          if (!isValidRepoSlug(suppliedRepo) || suppliedRepo.toLowerCase() !== defaultRepo.toLowerCase()) continue;
+          repo = defaultRepo;
+        }
+
+        const rawRefValue = firstDefined(entry, "ref", "commit", "sha");
+        let ref: string | undefined;
+        if (rawRefValue !== undefined) {
+          if (typeof rawRefValue !== "string") continue;
+          const trimmedRef = rawRefValue.trim();
+          if (!isValidCitationRef(trimmedRef)) continue;
+          ref = trimmedRef;
+        }
+
+        const rawStart = firstDefined(entry, "startLine", "line");
+        let startLine: number | undefined;
+        if (rawStart !== undefined) {
+          if (typeof rawStart !== "number" || !Number.isInteger(rawStart) || rawStart < 1) continue;
+          startLine = rawStart;
+        }
+
         const rawEnd = entry.endLine;
-        const endLine =
-          typeof rawEnd === "number" && Number.isInteger(rawEnd) && rawEnd >= (startLine ?? 1)
-            ? rawEnd
-            : undefined;
+        let endLine: number | undefined;
+        if (rawEnd !== undefined) {
+          if (startLine === undefined || typeof rawEnd !== "number" || !Number.isInteger(rawEnd) || rawEnd < startLine) continue;
+          endLine = rawEnd;
+        }
+
         const matchText = firstNonEmptyString(entry.matchText, entry.excerpt, entry.quote, entry.snippet);
-        const rawUrl = firstNonEmptyString(entry.url);
-        const url = rawUrl && /^https?:\/\//i.test(rawUrl) ? rawUrl : undefined;
-        const role = firstNonEmptyString(entry.role) ?? "orientation_citation";
+        const url = safeCitationUrl(entry.url, repo, rawPath, ref);
 
         const dedupKey = `${repo}|${ref ?? ""}|${rawPath}|${startLine ?? ""}|${endLine ?? ""}|${matchText ?? ""}|${url ?? ""}`;
         if (seen.has(dedupKey)) continue;
@@ -162,7 +225,7 @@ function extractStructuredCitations(
           ...(endLine !== undefined ? { endLine } : {}),
           ...(matchText ? { matchText } : {}),
           ...(url ? { url } : {}),
-          role,
+          role: FIXED_CITATION_ROLE,
           proofLevel: "candidate",
           verified: false,
         });
@@ -220,10 +283,14 @@ function excerptForQuestion(question: string, sections: ReturnType<typeof wikiSe
   return best?.text;
 }
 
+function operationTimeoutError(message = "DeepWiki MCP operation exceeded its deadline."): ResearchError {
+  return new ResearchError("deepwiki_unavailable", message);
+}
+
 export class DeepWikiOrientationExplainer implements RepoExplainer {
   constructor(private readonly options: DeepWikiOrientationOptions = {}) {}
 
-  private clientFor(repo: DeepWikiRepoRef, allowPrivate = this.options.allowPrivate): { client: DeepWikiMcpClient; args: DeepWikiCallToolArgs } {
+  private clientFor(repo: DeepWikiRepoRef): { client: DeepWikiMcpClient; args: DeepWikiCallToolArgs } {
     let checked: Promise<DeepWikiRepoVisibility> | undefined;
     const getVisibility = this.options.getVisibility;
     return {
@@ -231,7 +298,6 @@ export class DeepWikiOrientationExplainer implements RepoExplainer {
         endpoint: this.options.endpoint,
         timeoutMs: this.options.timeoutMs,
         questionTimeoutMs: this.options.questionTimeoutMs,
-        allowPrivate,
         getVisibility: getVisibility
           ? (repoName) => {
               checked ??= Promise.resolve(getVisibility(repoName === repo.repo ? repo : { repo: repoName }));
@@ -248,10 +314,13 @@ export class DeepWikiOrientationExplainer implements RepoExplainer {
     tool: "read_wiki_structure" | "read_wiki_contents",
     args: DeepWikiCallToolArgs,
     warnings: string[],
+    signal: AbortSignal,
+    timeoutMs: number,
   ): Promise<string[]> {
     try {
-      return extractToolTexts(await client.callTool(tool, args));
+      return extractToolTexts(await client.callTool(tool, args, { signal, timeoutMs }));
     } catch (error) {
+      if (signal.aborted) throw operationTimeoutError();
       if (error instanceof ResearchError && error.code === "deepwiki_unavailable") {
         warnings.push(`DeepWiki ${tool} failed (${error.message}); continuing without that context.`);
         return [];
@@ -261,28 +330,52 @@ export class DeepWikiOrientationExplainer implements RepoExplainer {
   }
 
   async canExplain(repo: DeepWikiRepoRef): Promise<CapabilityResult> {
+    const { client, args } = this.clientFor(repo);
     try {
-      const { client, args } = this.clientFor(repo);
-      try {
-        const structure = extractToolTexts(await client.callTool("read_wiki_structure", args));
-        return structure.length
-          ? { provider: "deepwiki", available: true, indexed: true }
-          : { provider: "deepwiki", available: false, indexed: false, reason: "DeepWiki returned no wiki structure." };
-      } finally {
-        await client.close();
+      const access = await client.checkPublicAccess(args);
+      if (!access.allowed) {
+        return { provider: "deepwiki", available: false, reason: access.reason };
       }
-    } catch (error) {
-      return { provider: "deepwiki", available: false, reason: error instanceof ResearchError
-        ? error.message : "DeepWiki availability could not be determined." };
+      return { provider: "deepwiki", available: true };
+    } finally {
+      await client.close();
     }
   }
 
   async explain(input: ExplainInput & { repo: DeepWikiRepoRef }): Promise<DeepWikiOrientationOutput> {
-    const { client, args } = this.clientFor(input.repo, input.allowPrivate);
+    const { client, args } = this.clientFor(input.repo);
+    const totalTimeoutMs = this.options.operationTimeoutMs ?? DEFAULT_OPERATION_TIMEOUT_MS;
+    const deadlineAt = Date.now() + Math.max(1, totalTimeoutMs);
+    const deadlineSignal = AbortSignal.timeout(Math.max(1, totalTimeoutMs));
+    const operationSignal = input.signal ? AbortSignal.any([input.signal, deadlineSignal]) : deadlineSignal;
+    const remainingMs = () => deadlineAt - Date.now();
     try {
       const contextWarnings: string[] = [];
-      const structure = await this.readContextBestEffort(client, "read_wiki_structure", args, contextWarnings);
-      const contents = await this.readContextBestEffort(client, "read_wiki_contents", args, contextWarnings);
+      const contextStepCap = this.options.timeoutMs ?? DEFAULT_CONTEXT_STEP_TIMEOUT_MS;
+      const structure = remainingMs() > 0 && !operationSignal.aborted
+        ? await this.readContextBestEffort(
+            client,
+            "read_wiki_structure",
+            args,
+            contextWarnings,
+            operationSignal,
+            Math.min(contextStepCap, Math.max(1, remainingMs())),
+          )
+        : [];
+      const contents = remainingMs() > 0 && !operationSignal.aborted
+        ? await this.readContextBestEffort(
+            client,
+            "read_wiki_contents",
+            args,
+            contextWarnings,
+            operationSignal,
+            Math.min(contextStepCap, Math.max(1, remainingMs())),
+          )
+        : [];
+      if (operationSignal.aborted || remainingMs() <= 0) {
+        throw operationTimeoutError();
+      }
+
       const sections = wikiSections([...contents, ...structure]);
       const rawStructure = structure.join("\n\n").trim();
       const structureSummary = rawStructure
@@ -305,7 +398,14 @@ export class DeepWikiOrientationExplainer implements RepoExplainer {
       let answeredCount = 0;
 
       for (const [index, question] of input.questions.entries()) {
-        const raw = await client.askQuestion({ ...args, question });
+        if (operationSignal.aborted || remainingMs() <= 0) {
+          throw operationTimeoutError();
+        }
+        const questionBudget = Math.min(
+          this.options.questionTimeoutMs ?? (this.options.timeoutMs !== undefined ? this.options.timeoutMs : 60_000),
+          Math.max(1, remainingMs()),
+        );
+        const raw = await client.askQuestion({ ...args, question }, { signal: operationSignal, timeoutMs: questionBudget });
         const answerTexts = extractToolTexts(raw);
         const answerText = answerTexts.join("\n\n").trim();
         if (answerText) answeredCount += 1;

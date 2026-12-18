@@ -111,12 +111,16 @@
               "properties": {
                 "question": { "type": "string" },
                 "answer": { "type": "string" },
+                "source": { "type": "string", "enum": ["deepwiki", "github_fallback", "hybrid", "mock"] },
                 "evidence": {
                   "type": "array",
                   "items": { "$ref": "evidence_anchor.schema.json" }
                 },
+                "evidenceStatus": { "type": "string", "enum": ["attached", "none"] },
+                "evidenceNote": { "type": "string" },
                 "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
-                "verified": { "type": "boolean" }
+                "verified": { "type": "boolean" },
+                "retrievedAt": { "type": "string" }
               }
             }
           },

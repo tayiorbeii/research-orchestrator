@@ -133,9 +133,12 @@ export class HybridRepoExplainer implements RepoExplainer {
       return this.fallback(input, anchors, observations, warnings, capability);
     }
 
-    anchors.push(...verifyAnchorsAgainstSnapshots(enriched.anchors ?? [], snapshots).verifiedAnchors);
+    const sanitizedEnrichedAnchors = (enriched.anchors ?? []).map((anchor) =>
+      sanitizeEnrichmentAnchor(anchor, enriched.provider),
+    );
+    anchors.push(...verifyAnchorsAgainstSnapshots(sanitizedEnrichedAnchors, snapshots).verifiedAnchors);
     const answers = enriched.answers.map((answer) =>
-      verifyAnswerAgainstAnchors(answer, input.feature, anchors, snapshots),
+      verifyAnswerAgainstAnchors(answer, input.feature, anchors, snapshots, enriched.provider),
     );
     const verifiedCount = answers.filter((a) => a.verified).length;
     warnings.push(...enriched.warnings.filter((w) => !w.includes("unverified enrichment")));
@@ -246,6 +249,13 @@ export class HybridRepoExplainer implements RepoExplainer {
   }
 }
 
+function sanitizeEnrichmentAnchor(anchor: EvidenceAnchor, provider?: string): EvidenceAnchor {
+  return {
+    ...anchor,
+    role: provider === "deepwiki" || anchor.provider === "deepwiki" ? "deepwiki_citation" : "enrichment_citation",
+  };
+}
+
 /**
  * Free prose remains unverified in Phase 1. Exact source quotations support
  * only the narrow "this source states X" statement, not an answer as a whole.
@@ -255,14 +265,17 @@ export function verifyAnswerAgainstAnchors(
   _spec: FeatureSpec,
   _anchors: EvidenceAnchor[],
   snapshots?: readonly VerifiedFileSnapshot[],
+  provider?: string,
 ): RepoQuestionAnswer & { evidence: CitationEvidenceAnchor[] } {
-  const { confidence, ...rest } = answer;
+  const { confidence: _dropped, ...rest } = answer;
+  const sanitizedEvidence = answer.evidence.map((anchor) =>
+    sanitizeEnrichmentAnchor(anchor, provider ?? answer.source),
+  );
   return {
     ...rest,
     evidence: snapshots
-      ? verifyAnchorsAgainstSnapshots(answer.evidence, snapshots).verifiedAnchors
-      : answer.evidence.map(downgradeImportedAnchor),
+      ? verifyAnchorsAgainstSnapshots(sanitizedEvidence, snapshots).verifiedAnchors
+      : sanitizedEvidence.map(downgradeImportedAnchor),
     verified: false,
-    ...(confidence !== undefined ? { confidence: Math.min(confidence, 0.5) } : {}),
   };
 }

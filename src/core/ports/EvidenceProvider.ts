@@ -223,7 +223,7 @@ export interface ExplainInput {
   repo: RepoRef;
   feature: FeatureSpec;
   questions: string[];
-  allowPrivate?: boolean;
+  signal?: AbortSignal;
   freshnessPolicy?: {
     maxAgeDays?: number;
     requireCommitCheck?: boolean;

@@ -81,7 +81,9 @@ function toolInputAndDeadline(legacy: ReadonlyMap<string, RegisteredTool>) {
       const fiber = yield* Effect.forkDetach(run, { startImmediately: true });
       return yield* Fiber.join(fiber).pipe(Effect.timeoutOrElse({
         duration: Duration.millis(timeoutMsFor(target)),
-        orElse: () => Effect.fail(new McpSchema.InternalError({ message: "Tool call timed out." })),
+        orElse: () => Effect.forkDetach(Fiber.interrupt(fiber)).pipe(
+          Effect.andThen(Effect.fail(new McpSchema.InternalError({ message: "Tool call timed out." }))),
+        ),
       }));
     })));
   });

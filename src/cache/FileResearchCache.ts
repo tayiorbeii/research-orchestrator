@@ -223,40 +223,16 @@ export class FileResearchCache {
             ),
           })),
         })),
-        explanations: parsed.explanations.map((explanation) => {
-          const currentExplanation =
-            currentRun && explanation.evidencePolicyVersion === EVIDENCE_POLICY_VERSION;
-          return {
-            ...explanation,
-            evidencePolicyVersion: currentExplanation
-              ? explanation.evidencePolicyVersion
-              : LEGACY_EVIDENCE_POLICY_VERSION,
-            answers: explanation.answers.map((answer) => {
-              const { confidence, ...rest } = answer;
-              return {
-                ...rest,
-                verified: false,
-                ...(confidence !== undefined ? { confidence: currentExplanation ? confidence : Math.min(confidence, 0.5) } : {}),
-                evidence: answer.evidence.map((anchor) =>
-                  currentExplanation && anchor.evidencePolicyVersion === EVIDENCE_POLICY_VERSION
-                    ? anchor
-                    : downgradeImportedAnchor(anchor),
-                ),
-              };
-            }),
-            implementationMap: {
-              ...explanation.implementationMap,
-              files: explanation.implementationMap.files.map((file) => ({
-                ...file,
-                evidence: file.evidence.map((anchor) =>
-                  currentExplanation && anchor.evidencePolicyVersion === EVIDENCE_POLICY_VERSION
-                    ? anchor
-                    : downgradeImportedAnchor(anchor),
-                ),
-              })),
-            },
-          };
-        }),
+        explanations: parsed.explanations.map((explanation) => normalizeExplanation(explanation, currentRun)),
+        ...(parsed.explanationResults
+          ? {
+              explanationResults: parsed.explanationResults.map((result) =>
+                result.status === "succeeded"
+                  ? { ...result, explanation: normalizeExplanation(result.explanation, currentRun) }
+                  : result,
+              ),
+            }
+          : {}),
       } as ResearchRun;
       if (isRecord(decoded) && typeof decoded.providerName === "string" && isRecord(migrated) && decoded.providerName !== migrated.providerName) {
         Object.defineProperty(run, LEGACY_MIGRATED_PROVIDER, {
@@ -315,6 +291,48 @@ export class FileResearchCache {
   async clear(): Promise<void> {
     await rm(this.rootDir, { recursive: true, force: true });
   }
+}
+
+function normalizeExplanation(
+  explanation: ResearchRun["explanations"][number],
+  currentRun: boolean,
+): ResearchRun["explanations"][number] {
+  const currentExplanation =
+    currentRun && explanation.evidencePolicyVersion === EVIDENCE_POLICY_VERSION;
+  const stripEnrichmentConfidence = explanation.source === "deepwiki" || explanation.source === "hybrid";
+  return {
+    ...explanation,
+    evidencePolicyVersion: currentExplanation
+      ? explanation.evidencePolicyVersion
+      : LEGACY_EVIDENCE_POLICY_VERSION,
+    answers: explanation.answers.map((answer) => {
+      const { confidence, ...rest } = answer;
+      const omitConfidence = stripEnrichmentConfidence || answer.source === "deepwiki";
+      return {
+        ...rest,
+        verified: false,
+        ...(!omitConfidence && confidence !== undefined
+          ? { confidence: currentExplanation ? confidence : Math.min(confidence, 0.5) }
+          : {}),
+        evidence: answer.evidence.map((anchor) =>
+          currentExplanation && anchor.evidencePolicyVersion === EVIDENCE_POLICY_VERSION
+            ? anchor
+            : downgradeImportedAnchor(anchor),
+        ),
+      };
+    }),
+    implementationMap: {
+      ...explanation.implementationMap,
+      files: explanation.implementationMap.files.map((file) => ({
+        ...file,
+        evidence: file.evidence.map((anchor) =>
+          currentExplanation && anchor.evidencePolicyVersion === EVIDENCE_POLICY_VERSION
+            ? anchor
+            : downgradeImportedAnchor(anchor),
+        ),
+      })),
+    },
+  };
 }
 
 function sanitize(value: string): string {

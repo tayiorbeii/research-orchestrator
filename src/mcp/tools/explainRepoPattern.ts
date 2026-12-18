@@ -105,6 +105,8 @@ export async function explainRepoPattern(input: unknown, options: ExplainRepoPat
         };
         const scored = scoreCandidate(parsed.featureSpec, candidate, anchors);
         const pattern = extractPattern(parsed.featureSpec, [scored], anchors);
+        const source = sourceFromProvider(out.provider);
+        const stripConfidence = source === "deepwiki" || source === "hybrid";
         const explanation: RepoPatternExplanation = {
           repo,
           evidencePolicyVersion: EVIDENCE_POLICY_VERSION,
@@ -112,7 +114,7 @@ export async function explainRepoPattern(input: unknown, options: ExplainRepoPat
             anchors.some((anchor) => anchor.provider === "mock") || out.provider === "mock"
               ? "synthetic_mock"
               : "repository_observation",
-          source: sourceFromProvider(out.provider),
+          source,
           ...(out.freshness
             ? {
                 freshness: {
@@ -125,10 +127,11 @@ export async function explainRepoPattern(input: unknown, options: ExplainRepoPat
             : {}),
           answers: out.answers.map((answer) => {
             const { confidence, ...rest } = answer;
+            const omitConfidence = stripConfidence || answer.source === "deepwiki";
             return {
               ...rest,
               verified: false,
-              ...(confidence !== undefined ? { confidence: Math.min(confidence, 0.5) } : {}),
+              ...(!omitConfidence && confidence !== undefined ? { confidence: Math.min(confidence, 0.5) } : {}),
             };
           }),
           implementationMap: pattern.implementationMap,

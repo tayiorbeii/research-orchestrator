@@ -14,6 +14,7 @@ import { MockEvidenceProvider } from "../src/adapters/MockEvidenceProvider.js";
 import type { EvidenceProvider } from "../src/adapters/EvidenceProvider.js";
 import { collectEvidence } from "../src/core/collectEvidence.js";
 import { normalizeFeatureSpec } from "../src/core/normalizeFeatureSpec.js";
+import { scoreCandidate } from "../src/core/scoreCandidate.js";
 import { explainRepoPattern } from "../src/mcp/tools/explainRepoPattern.js";
 import { syntheticCases } from "./fixtures/research-integrity/synthetic-cases.js";
 
@@ -198,7 +199,8 @@ describe("HybridRepoExplainer (DeepWiki explains, exact evidence verifies)", () 
     );
 
     expect(answer.verified).toBe(false);
-    expect(answer.confidence).toBeLessThan(0.85);
+    expect(answer.confidence).toBeUndefined();
+    expect("confidence" in answer).toBe(false);
   });
 
   // flips in Phase 1: Fallback explanations identify unanswered questions even when observations exist.
@@ -273,7 +275,8 @@ describe("HybridRepoExplainer (DeepWiki explains, exact evidence verifies)", () 
     );
 
     expect(answer.verified).toBe(false);
-    expect(answer.confidence).toBeLessThan(0.85);
+    expect(answer.confidence).toBeUndefined();
+    expect("confidence" in answer).toBe(false);
   });
 
   it("keeps enrichment answers unverified even when exact quotations are available", async () => {
@@ -389,7 +392,7 @@ describe("HybridRepoExplainer (DeepWiki explains, exact evidence verifies)", () 
     expect(verified.verified).toBe(false);
   });
 
-  it("verifyAnswerAgainstAnchors omits undefined confidence and clamps defined confidence", () => {
+  it("verifyAnswerAgainstAnchors omits confidence even when supplied on input", () => {
     const omitted = verifyAnswerAgainstAnchors(
       { question: "q", answer: "a", evidence: [], verified: false },
       spec,
@@ -398,12 +401,109 @@ describe("HybridRepoExplainer (DeepWiki explains, exact evidence verifies)", () 
     expect(omitted.confidence).toBeUndefined();
     expect("confidence" in omitted).toBe(false);
 
-    const clamped = verifyAnswerAgainstAnchors(
+    const stripped = verifyAnswerAgainstAnchors(
       { question: "q", answer: "a", evidence: [], confidence: 0.9, verified: false },
       spec,
       [],
     );
-    expect(clamped.confidence).toBe(0.5);
+    expect(stripped.confidence).toBeUndefined();
+    expect("confidence" in stripped).toBe(false);
+  });
+
+  it("strips upstream behavior_proof roles on enrichment citations so they cannot earn research proof score", async () => {
+    const sha = "c".repeat(40);
+    const quote = "export const featureFlag = true;";
+    const provider = {
+      name: "github",
+      getFile: async (input: { repo: string; path: string; ref?: string }) => ({
+        ...input,
+        provider: "github" as const,
+        resolvedRevision: sha,
+        readStatus: "complete" as const,
+        content: quote + "\n",
+      }),
+    } as unknown as EvidenceProvider;
+
+    const { endpoint } = await (async () => {
+      const server = createServer(async (incoming, response: ServerResponse) => {
+        let body = "";
+        for await (const chunk of incoming) body += chunk.toString();
+        const parsed = body ? (JSON.parse(body) as { id?: number; method: string; params?: { name: string } }) : undefined;
+        if (parsed?.method === "initialize") {
+          response.writeHead(200, { "Content-Type": "application/json" }).end(
+            JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: { protocolVersion: "2025-03-26" } }),
+          );
+        } else if (parsed?.method === "notifications/initialized") {
+          response.writeHead(202).end();
+        } else if (incoming.method === "DELETE") {
+          response.writeHead(200).end();
+        } else if (parsed?.params?.name === "read_wiki_structure") {
+          response.writeHead(500).end();
+        } else if (parsed?.params?.name === "read_wiki_contents") {
+          response.writeHead(200, { "Content-Type": "application/json" }).end(
+            JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: { content: [{ type: "text", text: "Overview" }] } }),
+          );
+        } else {
+          response.writeHead(200, { "Content-Type": "application/json" }).end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: parsed?.id,
+              result: {
+                structuredContent: {
+                  result: "Feature flag is configured.",
+                  citations: [
+                    {
+                      repo: "example/invalid repo",
+                      path: "src/flag.ts",
+                      ref: sha,
+                      startLine: 1,
+                      endLine: 1,
+                      matchText: quote,
+                      role: "behavior_proof",
+                    },
+                    {
+                      path: "src/flag.ts",
+                      ref: sha,
+                      startLine: 1,
+                      endLine: 1,
+                      matchText: quote,
+                      role: "behavior_proof",
+                    },
+                  ],
+                },
+              },
+            }),
+          );
+        }
+      });
+      await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+      closeServers.push(() => new Promise((done, reject) => {
+        server.close((error) => (error ? reject(error) : done()));
+        server.closeAllConnections();
+      }));
+      return { endpoint: `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp` };
+    })();
+
+    const deepwiki = new DeepWikiOrientationExplainer({ endpoint, getVisibility: () => "public" });
+    const researchSpec = normalizeFeatureSpec("Research featureFlag behavior", {
+      goalKind: "research",
+      proofRequirements: [{ key: "behavior_proof", description: "Check featureFlag", signals: ["never-matched-signal"], required: true }],
+    });
+    const candidate = { repo: REPO, owner: "headcodecms", name: "headcodecms", matchedPaths: ["src/flag.ts"], discoveredBy: [], candidateSignals: [] };
+    const hybrid = new HybridRepoExplainer({
+      provider,
+      explainer: deepwiki,
+      resolveCandidate: async () => candidate,
+    });
+
+    const out = await hybrid.explain({ repo: { repo: REPO, ref: sha, visibility: "public" }, feature: researchSpec, questions: ["How?"] });
+    expect(out.provider).toBe("hybrid");
+    expect(out.answers[0]?.evidence).toHaveLength(1);
+    expect(out.answers[0]?.evidence[0]).toMatchObject({ role: "deepwiki_citation", verified: true });
+    expect(out.anchors.some((anchor) => anchor.role === "behavior_proof")).toBe(false);
+
+    const scored = scoreCandidate(researchSpec, candidate, out.anchors);
+    expect(scored.positiveSignals.some((signal) => signal.key === "behavior_proof")).toBe(false);
   });
 });
 

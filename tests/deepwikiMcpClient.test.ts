@@ -449,7 +449,7 @@ describe("DeepWikiOrientationExplainer", () => {
         startLine: 10,
         endLine: 15,
         matchText: "def analyze(self):",
-        role: "orientation_citation",
+        role: "deepwiki_citation",
         proofLevel: "candidate",
         verified: false,
       },
@@ -553,6 +553,272 @@ describe("DeepWikiOrientationExplainer", () => {
     ).rejects.toMatchObject({ code: "access_denied" });
     await expect(new DeepWikiOrientationExplainer({ endpoint }).canExplain({ repo: args.repoName })).resolves.toMatchObject({
       available: false,
+    });
+    expect(requests).toEqual([]);
+  });
+
+  it("rejects allowPrivate on repo.explain contract schema and refuses private repos with zero requests", async () => {
+    const { endpoint, requests } = await mcpServer(() => {});
+    const { decodeToolInput } = await import("../src/capability/index.js");
+    const { explainContract } = await import("../src/core/contracts/evidence.js");
+    const decode = decodeToolInput(explainContract);
+    const badExit = await Effect.runPromiseExit(
+      decode({ repo: args.repoName, question: "How?", allowPrivate: true }),
+    );
+    expect(badExit._tag).toBe("Failure");
+
+    const privateLayer = makeDeepWikiOrientationLayer({ endpoint, getVisibility: () => "private" });
+    const exit = await Effect.runPromiseExit(
+      explainCapability.handler({
+        repo: args.repoName,
+        question: "How?",
+        allowPrivate: true,
+      } as never).pipe(Effect.provide(privateLayer)),
+    );
+    expect(exit._tag).toBe("Failure");
+    expect(JSON.stringify(exit)).toContain("access_denied");
+    expect(requests).toEqual([]);
+  });
+
+  it("maps HTTP 401/403 to access_denied and halts before later tool calls", async () => {
+    const { endpoint, requests } = await mcpServer((request, response) => {
+      if (initialize(request, response)) return;
+      if (request.body?.params?.name === "read_wiki_structure") {
+        response.writeHead(403).end();
+      } else {
+        json(response, { jsonrpc: "2.0", id: request.body?.id, result: payload("should not run") });
+      }
+    });
+    const explainer = new DeepWikiOrientationExplainer({ endpoint, getVisibility: () => "public" });
+    await expect(
+      explainer.explain({
+        repo: { repo: args.repoName, visibility: "public" },
+        questions: ["How?"],
+        feature: {} as ExplainInput["feature"],
+      }),
+    ).rejects.toMatchObject({ code: "access_denied" });
+    expect(requests.filter(({ body }) => body?.method === "tools/call").map(({ body }) => body?.params?.name)).toEqual([
+      "read_wiki_structure",
+    ]);
+
+    const questionDenied = await mcpServer((request, response) => {
+      if (initialize(request, response)) return;
+      response.writeHead(401).end();
+    });
+    const client = new DeepWikiMcpClient({ endpoint: questionDenied.endpoint });
+    await expect(client.askQuestion({ ...args, question: "How?" })).rejects.toMatchObject({ code: "access_denied" });
+    await client.close();
+  });
+
+  it("never falls back on initialize -32601, wrong-tool errors, or tools/call method errors", async () => {
+    const initUnsupported = await mcpServer((request, response) => {
+      if (request.body?.method === "initialize") {
+        json(response, { jsonrpc: "2.0", id: request.body.id, error: { code: -32601, message: "Method not found" } });
+        return;
+      }
+      json(response, { jsonrpc: "2.0", id: request.body?.id, result: payload("unexpected") });
+    });
+    const initClient = new DeepWikiMcpClient({ endpoint: initUnsupported.endpoint });
+    await expect(initClient.askQuestion({ ...args, question: "Where?" })).rejects.toMatchObject({
+      code: "deepwiki_unavailable",
+    });
+    await initClient.close();
+    expect(initUnsupported.requests.filter(({ body }) => body?.method === "tools/call")).toEqual([]);
+
+    const otherToolServer = await mcpServer((request, response) => {
+      if (initialize(request, response)) return;
+      const q = request.body?.params?.arguments.question;
+      if (q === "other-rpc") {
+        json(response, {
+          jsonrpc: "2.0",
+          id: request.body?.id,
+          error: { code: -32601, message: "Unknown tool: dep_helper" },
+        });
+      } else if (q === "tools-call-method") {
+        json(response, {
+          jsonrpc: "2.0",
+          id: request.body?.id,
+          error: { code: -32601, message: "Method not found: tools/call" },
+        });
+      } else {
+        json(response, {
+          jsonrpc: "2.0",
+          id: request.body?.id,
+          result: { isError: true, content: [{ type: "text", text: "Tool 'dep_helper' is not supported" }] },
+        });
+      }
+    });
+    const client = new DeepWikiMcpClient({ endpoint: otherToolServer.endpoint });
+    await expect(client.askQuestion({ ...args, question: "other-rpc" })).rejects.toMatchObject({
+      code: "deepwiki_unavailable",
+    });
+    await expect(client.askQuestion({ ...args, question: "tools-call-method" })).rejects.toMatchObject({
+      code: "deepwiki_unavailable",
+    });
+    await expect(client.askQuestion({ ...args, question: "other-result" })).rejects.toMatchObject({
+      code: "deepwiki_unavailable",
+    });
+    await client.close();
+    expect(
+      otherToolServer.requests.filter(({ body }) => body?.method === "tools/call").map(({ body }) => body?.params?.name),
+    ).toEqual(["ask_question", "ask_question", "ask_question"]);
+  });
+
+  it("rejects malformed citation coordinates, fixes role, and validates citation URLs against source", async () => {
+    const validSha = "a".repeat(40);
+    const { endpoint } = await mcpServer((request, response) => {
+      if (initialize(request, response)) return;
+      const name = request.body?.params?.name;
+      if (name === "read_wiki_structure" || name === "read_wiki_contents") {
+        json(response, { jsonrpc: "2.0", id: request.body?.id, result: payload("Overview") });
+        return;
+      }
+      json(response, {
+        jsonrpc: "2.0",
+        id: request.body?.id,
+        result: {
+          structuredContent: {
+            result: "Uses analyzer.",
+            citations: [
+              {
+                repo: "bad repo",
+                path: "src/analyzer.py",
+                startLine: 1,
+                endLine: 2,
+                role: "behavior_proof",
+                url: "https://github.com/example/reader/blob/main/src/analyzer.py",
+              },
+              {
+                repo: "other/repo",
+                path: "src/analyzer.py",
+                startLine: 1,
+              },
+              {
+                path: "src/analyzer.py",
+                startLine: -1,
+              },
+              {
+                path: "src/analyzer.py",
+                startLine: 5,
+                endLine: 3,
+              },
+              {
+                path: "src/analyzer.py",
+                endLine: 3,
+              },
+              {
+                path: "src/analyzer.py",
+                ref: "-bad-ref",
+                startLine: 1,
+              },
+              {
+                path: "src/analyzer.py",
+                ref: validSha,
+                startLine: 10,
+                endLine: 12,
+                matchText: "class Analyzer:",
+                role: "behavior_proof",
+                url: "https://github.com/evil/other/blob/main/src/analyzer.py#L10-L12",
+              },
+              {
+                path: "src/good.py",
+                ref: validSha,
+                startLine: 4,
+                endLine: 6,
+                matchText: "return ok",
+                role: "behavior_proof",
+                url: `https://github.com/${args.repoName}/blob/${validSha}/src/good.py#L4-L6`,
+              },
+            ],
+          },
+        },
+      });
+    });
+
+    const explainer = new DeepWikiOrientationExplainer({ endpoint, getVisibility: () => "public" });
+    const result = await explainer.explain({
+      repo: { repo: args.repoName, visibility: "public" },
+      questions: ["How?"],
+      feature: {} as ExplainInput["feature"],
+    });
+    expect(result.answers[0]?.evidence).toEqual([
+      {
+        id: "deepwiki_citation_q1_1",
+        provider: "deepwiki",
+        repo: args.repoName,
+        ref: validSha,
+        path: "src/analyzer.py",
+        startLine: 10,
+        endLine: 12,
+        matchText: "class Analyzer:",
+        role: "deepwiki_citation",
+        proofLevel: "candidate",
+        verified: false,
+      },
+      {
+        id: "deepwiki_citation_q1_2",
+        provider: "deepwiki",
+        repo: args.repoName,
+        ref: validSha,
+        path: "src/good.py",
+        startLine: 4,
+        endLine: 6,
+        matchText: "return ok",
+        url: `https://github.com/${args.repoName}/blob/${validSha}/src/good.py#L4-L6`,
+        role: "deepwiki_citation",
+        proofLevel: "candidate",
+        verified: false,
+      },
+    ]);
+  });
+
+  it("propagates Effect interruption and operation deadlines without blocking close", async () => {
+    const { Duration, Fiber } = await import("effect");
+    let questionAborted = false;
+    const { endpoint } = await mcpServer((request, response) => {
+      if (initialize(request, response, "sess-abort")) return;
+      if (request.method === "DELETE") {
+        // Deliberately hang DELETE to ensure close bounds cleanup <= timeoutMs.
+        return;
+      }
+      if (request.body?.params?.name === "ask_question") {
+        response.on("close", () => {
+          if (!response.writableEnded) questionAborted = true;
+        });
+        return;
+      }
+      json(response, { jsonrpc: "2.0", id: request.body?.id, result: payload("ok") });
+    });
+
+    const layer = makeDeepWikiOrientationLayer({ endpoint, timeoutMs: 80, operationTimeoutMs: 5_000, getVisibility: () => "public" });
+    const started = Date.now();
+    const exit = await Effect.runPromiseExit(
+      Effect.gen(function* () {
+        const fiber = yield* Effect.forkDetach(
+          explainCapability.handler({ repo: args.repoName, question: "Slow question?" }).pipe(Effect.provide(layer)),
+          { startImmediately: true },
+        );
+        return yield* Fiber.join(fiber).pipe(
+          Effect.timeoutOrElse({
+            duration: Duration.millis(120),
+            orElse: () => Fiber.interrupt(fiber).pipe(Effect.andThen(Effect.fail("timed_out" as const))),
+          }),
+        );
+      }),
+    );
+    const elapsed = Date.now() - started;
+    expect(exit._tag).toBe("Failure");
+    expect(elapsed).toBeLessThan(2_000);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(questionAborted).toBe(true);
+  });
+
+  it("canExplain succeeds without calling read_wiki_structure", async () => {
+    const { endpoint, requests } = await mcpServer(() => {});
+    const explainer = new DeepWikiOrientationExplainer({ endpoint, getVisibility: () => "public" });
+    await expect(explainer.canExplain({ repo: args.repoName })).resolves.toEqual({
+      provider: "deepwiki",
+      available: true,
     });
     expect(requests).toEqual([]);
   });
