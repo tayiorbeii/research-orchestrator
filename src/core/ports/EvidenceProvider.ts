@@ -72,21 +72,18 @@ export interface FileReadRequest {
   view?: "raw" | "slice" | "symbols";
 }
 
-export interface FileEvidence {
+export interface FileEvidenceBase {
   provider: EvidenceProviderName;
   repo: string;
   path: string;
   ref?: string;
   /** Provider-returned immutable commit/revision, when available. */
   resolvedRevision?: string;
-  readStatus?: "complete" | "partial" | "unavailable";
-  errorKind?: "not_found" | "unavailable";
   startLine?: number;
   endLine?: number;
   offsetStart?: number;
   offsetSemantics?: string;
   truncationNotice?: string;
-  content?: string;
   url?: string;
   /** Set when the file could not be read; the reason becomes a missingProof entry. */
   unavailableReason?: string;
@@ -95,6 +92,20 @@ export interface FileEvidence {
   byteLength?: number;
   symbols?: Array<{ name: string; kind: string; line: number; endLine?: number }>;
 }
+
+export type FoundFileEvidence = FileEvidenceBase & {
+  readStatus?: "complete" | "partial" | "unavailable";
+  errorKind?: "unavailable";
+  content?: string;
+};
+
+export type NotFoundFileEvidence = FileEvidenceBase & {
+  readStatus: "unavailable";
+  errorKind: "not_found";
+  content?: undefined;
+};
+
+export type FileEvidence = FoundFileEvidence | NotFoundFileEvidence;
 
 export interface RepoTree {
   repo: string;

@@ -1,8 +1,8 @@
 import { isUtf8 } from "node:buffer";
 import { sourceLines } from "../../core/citations/verifyCitations.js";
-import type { FileEvidence, FileReadRequest } from "../../core/ports/EvidenceProvider.js";
+import type { FileEvidence, FileReadRequest, FoundFileEvidence } from "../../core/ports/EvidenceProvider.js";
 
-type FileView = Omit<FileEvidence, "provider" | "repo" | "path" | "ref" | "resolvedRevision" | "url">;
+type FileView = Omit<FoundFileEvidence, "provider" | "repo" | "path" | "ref" | "resolvedRevision" | "url">;
 type LineRange = { startLine: number; endLine: number };
 const LFS_POINTER = /^version https:\/\/git-lfs\.github\.com\/spec\/v1\r?\noid (sha256:[a-f0-9]{64})\r?\nsize (0|[1-9][0-9]*)(?:\r?\n)?(?![\s\S])/;
 

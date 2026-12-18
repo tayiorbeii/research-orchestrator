@@ -8,6 +8,7 @@ import type { QuotaCoordinator, QuotaResource, RateLimitHeaderUpdate } from "../
 import type {
   EvidenceProvider,
   FileEvidence,
+  FileEvidenceBase,
   FileReadRequest,
   NormalizedSearchResult,
   PullRequestDetail,
@@ -24,6 +25,7 @@ import type {
 } from "./EvidenceProvider.js";
 import type { SearchProbe } from "../schemas/index.js";
 import { providerNotConfigured, ResearchError } from "../core/errors.js";
+import { inferRepoVisibility, markObservedRepoVisibility, type RepoVisibilityState } from "../core/ports/ResearchRuntime.js";
 
 export interface GitHubEvidenceProviderConfig {
   /** Personal access token; use a low-scope token (docs/09_security_privacy.md). */
@@ -451,7 +453,7 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
       }
       const encodedPath = pathParts.map(encodeURIComponent).join("/");
       const contentPath = `${endpoint}/contents/${encodedPath}?ref=${revision.sha}`;
-      const base: FileEvidence = { provider: "github", repo: input.repo, path: input.path, ref: input.ref };
+      const base: FileEvidenceBase = { provider: "github", repo: input.repo, path: input.path, ref: input.ref };
       let metadataFrame: RawResponse;
       try {
         metadataFrame = await this.sendRaw(contentPath, {
@@ -460,13 +462,23 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
           allowOversized: true,
         });
       } catch (error) {
-        if (httpStatusOf(error) === 404 && await this.isConfirmedPublicRepo(endpoint)) {
-          return {
-            ...base,
-            readStatus: "unavailable",
-            errorKind: "not_found",
-            unavailableReason: `File not found in public repository (HTTP 404): ${input.path}.`,
-          };
+        if (httpStatusOf(error) === 404) {
+          const check = await this.verifyPublicMissingFile(endpoint, input.repo, revision.sha);
+          if (check.confirmed) {
+            return {
+              ...base,
+              readStatus: "unavailable",
+              errorKind: "not_found",
+              unavailableReason: `File not found in public repository (HTTP 404): ${input.path}.`,
+            };
+          }
+          if (error instanceof ResearchError) {
+            throw markObservedRepoVisibility(error, {
+              repo: input.repo,
+              canonicalRepo: check.canonicalRepo,
+              visibility: check.visibility,
+            });
+          }
         }
         throw error;
       }
@@ -550,18 +562,54 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
     }
   }
 
-  private async isConfirmedPublicRepo(rootEndpoint: string): Promise<boolean> {
+  private async verifyPublicMissingFile(
+    rootEndpoint: string,
+    requestedRepo: string,
+    sha: string,
+  ): Promise<{ confirmed: true } | { confirmed: false; canonicalRepo?: string; visibility: RepoVisibilityState }> {
+    let canonicalRepo: string | undefined;
+    let visibility: RepoVisibilityState = "unknown";
     try {
       const raw = await this.sendRaw(rootEndpoint, { resource: "core" });
-      if (raw.status !== 200) return false;
-      const meta = JSON.parse(raw.body.toString("utf8")) as unknown;
-      if (!meta || typeof meta !== "object" || Array.isArray(meta)) return false;
-      return repoVisibility(meta as { private?: boolean; visibility?: string }) === "public";
+      if (raw.status !== 200) return { confirmed: false, visibility: "unknown" };
+      const parsed = JSON.parse(raw.body.toString("utf8")) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return { confirmed: false, visibility: "unknown" };
+      }
+      const meta = parsed as { full_name?: unknown; private?: boolean; visibility?: string };
+      canonicalRepo = typeof meta.full_name === "string" ? meta.full_name : undefined;
+      visibility = repoVisibility(meta) ?? inferRepoVisibility(meta);
+      if (visibility !== "public") {
+        return { confirmed: false, canonicalRepo, visibility };
+      }
+      if (!canonicalRepo || canonicalRepo.toLowerCase() !== requestedRepo.toLowerCase()) {
+        return { confirmed: false, canonicalRepo, visibility: "unknown" };
+      }
     } catch (error) {
       if (error instanceof ResearchError && (error.code === "rate_limited" || error.code === "provider_not_configured")) {
         throw error;
       }
-      return false;
+      return { confirmed: false, canonicalRepo, visibility: "unknown" };
+    }
+
+    try {
+      const commitFrame = await this.sendRaw(`${rootEndpoint}/commits/${encodeURIComponent(sha)}`, {
+        accept: "application/vnd.github.sha",
+        resource: "core",
+      });
+      if (commitFrame.status !== 200) {
+        return { confirmed: false, canonicalRepo, visibility: "public" };
+      }
+      const resolvedSha = commitFrame.body.toString("utf8").trim().toLowerCase();
+      if (!/^[a-f0-9]{40}$/.test(resolvedSha) || resolvedSha !== sha.toLowerCase()) {
+        return { confirmed: false, canonicalRepo, visibility: "public" };
+      }
+      return { confirmed: true };
+    } catch (error) {
+      if (error instanceof ResearchError && (error.code === "rate_limited" || error.code === "provider_not_configured")) {
+        throw error;
+      }
+      return { confirmed: false, canonicalRepo, visibility: "public" };
     }
   }
 
@@ -578,7 +626,7 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
     } catch (error) {
       const status = httpStatusOf(error);
       if (!(error instanceof ResearchError) || !hasBlobFallback || error.code === "rate_limited"
-          || error.code === "provider_not_configured" || status === 401) {
+          || error.code === "provider_not_configured" || error.code === "access_denied" || status === 401) {
         throw error;
       }
     }

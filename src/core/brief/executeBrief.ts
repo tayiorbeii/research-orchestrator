@@ -37,6 +37,12 @@ function probeFailureKind(error: unknown): ProbeOutcome["failureKind"] {
   return "transport_failure";
 }
 
+const BUDGET_GUARD_REASONS = new Set([
+  "run deadline reached",
+  "per-repository file-read budget exhausted",
+  "file-read budget exhausted",
+]);
+
 const DEFAULT_TIME = "2026-06-30T00:00:00.000Z";
 /** Bounds for budget reinvestment after the first proving pass. */
 const REINVESTMENT_ROUNDS = 12;
@@ -381,7 +387,8 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
   const untouchedQuestions = coverage.filter((item) => brief.questions.find((question) => question.id === item.questionId)?.required && item.status !== "satisfied").map((item) => ({ questionId: item.questionId, reason: item.status === "not_attempted" ? "No probe or source read was attempted." : "The question was attempted but remains unresolved." }));
   const untouchedRepos = candidates.filter((candidate) => {
     const repoObservations = observations.filter((observation) => observation.repo === candidate.repo);
-    return repoObservations.length === 0 || repoObservations.every((observation) => observation.readStatus === "unavailable" && /budget|deadline/i.test(observation.truncationNotice ?? ""));
+    return repoObservations.length === 0 || repoObservations.every((observation) =>
+      observation.readStatus === "unavailable" && BUDGET_GUARD_REASONS.has(observation.truncationNotice ?? ""));
   }).map((candidate) => ({ repo: candidate.repo, reason: ledger.consumed.fileReads >= ledger.limits.fileReads ? "file-read budget exhausted" : ledger.cancelled ? "run deadline reached" : "repository was not inspected within the candidate/proof cap" }));
   const referencedFiles = (ledger.exhaustion?.referencedFiles ?? []);
   if (untouchedQuestions.length || untouchedRepos.length || referencedFiles.length) ledger.exhaustion = { questions: untouchedQuestions, repositories: untouchedRepos, referencedFiles };

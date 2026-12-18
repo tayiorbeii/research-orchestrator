@@ -170,8 +170,9 @@ export async function collectEvidence(
       file = await provider.getFile(request);
       options.onFileRead?.(file, request);
       fileProvider = file.provider;
-      if (file.unavailableReason || file.readStatus === "unavailable" || file.errorKind === "not_found") {
-        observations.push(observation(candidate, path, file, file.content, "unavailable", nextSequence(), now, pinnedRevision));
+      if (file.errorKind === "not_found" || file.unavailableReason || file.readStatus === "unavailable") {
+        const content = file.errorKind === "not_found" ? undefined : file.content;
+        observations.push(observation(candidate, path, file, content, "unavailable", nextSequence(), now, pinnedRevision));
         warnings.push(
           file.errorKind === "not_found"
             ? `missingProof: ${candidate.repo}:${path} not found (${file.unavailableReason ?? "File not found (HTTP 404)."}).`
@@ -425,7 +426,7 @@ function observation(
   now: () => Date,
   pinnedRevision?: string,
 ): SourceObservation {
-  const excerpt = content;
+  const excerpt = file?.errorKind === "not_found" ? undefined : content;
   const requestedRevision = pinnedRevision
     ? candidate.defaultBranch ?? pinnedRevision
     : file?.ref ?? candidate.defaultBranch;

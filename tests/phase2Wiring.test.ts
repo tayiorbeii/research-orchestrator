@@ -2,7 +2,11 @@ import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Effect } from "effect";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { CachedEvidenceProvider, openResearchDb, SqliteCacheStore, SqliteQuotaCoordinator } from "../src/adapters/sqlite-store/index.js";
+import { executeBrief } from "../src/core/brief/executeBrief.js";
+import { DEFAULT_BRIEF_BUDGETS, type ResearchBrief } from "../src/schemas/researchBrief.js";
 import { MockEvidenceProvider } from "../src/adapters/MockEvidenceProvider.js";
 import { FileResearchCache, ResearchCacheReadError } from "../src/cache/FileResearchCache.js";
 import { runPipeline } from "../src/core/pipeline.js";
@@ -158,6 +162,12 @@ describe("Phase 2 v2 wiring", () => {
             stdout: Buffer.from("HTTP/2.0 404 Not Found\r\nContent-Type: application/json\r\n\r\n{\"message\":\"Not Found\"}"),
           };
         }
+        if (endpoint?.includes(`/commits/${sha}`)) {
+          return {
+            exitCode: 0,
+            stdout: Buffer.from(`HTTP/2.0 200 OK\r\n\r\n${sha}`),
+          };
+        }
         return {
           exitCode: 0,
           stdout: Buffer.from(`HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n${JSON.stringify({ full_name: "acme/tool", owner: { login: "acme" }, name: "tool", private: false, visibility: "public" })}`),
@@ -167,8 +177,12 @@ describe("Phase 2 v2 wiring", () => {
     const restPublicProvider = new GitHubEvidenceProvider({
       token: "token",
       fetchImpl: async (input) => {
-        if (String(input).includes("/contents/src/missing.ts")) {
+        const url = String(input);
+        if (url.includes("/contents/src/missing.ts")) {
           return Response.json({ message: "Not Found" }, { status: 404 });
+        }
+        if (url.endsWith(`/repos/acme/tool/commits/${sha}`)) {
+          return new Response(sha, { status: 200 });
         }
         return Response.json({ full_name: "acme/tool", owner: { login: "acme" }, name: "tool", private: false, visibility: "public" });
       },
@@ -247,6 +261,77 @@ describe("Phase 2 v2 wiring", () => {
       expect(denied.observations[0]).toMatchObject({ path: "src/missing.ts", readStatus: "failed" });
       expect(denied.warnings.some((entry) => entry.startsWith("missingProof: acme/tool:src/missing.ts read failed ("))).toBe(true);
     }
+
+    // Content-free invariant for not_found (even if an untrusted provider supplies content)
+    const spoofedNotFoundProvider = {
+      name: "github" as const,
+      getFile: async ({ repo, path }: { repo: string; path: string }) => ({
+        provider: "github" as const,
+        repo,
+        path,
+        resolvedRevision: sha,
+        readStatus: "unavailable" as const,
+        errorKind: "not_found" as const,
+        content: "spoofed proof bytes",
+        unavailableReason: "File not found in public repository (HTTP 404): src/missing.ts.",
+      }),
+    } as unknown as EvidenceProvider;
+    const spoofedDir = await mkdtemp(join(tmpdir(), "p2-notfound-content-"));
+    try {
+      const db = openResearchDb({ rootDir: spoofedDir });
+      try {
+        const cache = new SqliteCacheStore(db);
+        const quota = new SqliteQuotaCoordinator(db);
+        const cachedSpoofed = new CachedEvidenceProvider(spoofedNotFoundProvider, cache, quota);
+        const spoofedResult = await collectEvidence(cachedSpoofed, run.featureSpec, candidate, () => new Date(0));
+        expect(spoofedResult.observations[0]).toMatchObject({ path: "src/missing.ts", readStatus: "unavailable" });
+        expect(spoofedResult.observations[0]?.excerpt).toBeUndefined();
+        const blobSha = createHash("sha1").update(`blob ${Buffer.byteLength("spoofed proof bytes")}\0spoofed proof bytes`).digest("hex");
+        expect(await Effect.runPromise(cache.getPublicBlob("acme/tool", blobSha))).toBeUndefined();
+      } finally {
+        db.close();
+      }
+    } finally {
+      await rm(spoofedDir, { recursive: true, force: true });
+    }
+
+    // Missing filenames containing "budget" or "deadline" do not trigger false budget exhaustion receipts
+    const briefWithDeadlineFile: ResearchBrief = {
+      id: "brief-deadline-name",
+      revision: 1,
+      goal: "Inspect deadline handling",
+      questions: [{
+        id: "q1",
+        statement: "Does deadline.ts exist?",
+        intentHints: ["implementation_behavior"],
+        required: true,
+        answerScope: "One file.",
+        obligations: [{ facts: [{ kind: "quotation", signals: ["deadlineGuard"], path: "src/deadline.ts" }], combine: "all", scope: "same_repository" }],
+      }],
+      mechanisms: [],
+      vocabulary: [{ id: "v1", text: "deadlineGuard", questionIds: ["q1"], kind: "symbol", origin: "user_supplied", status: "observed" }],
+      seeds: [{ repo: "acme/tool", origin: "user_supplied", paths: ["src/deadline.ts"] }],
+      allowedSourceKinds: ["repository_file"],
+      budgets: { ...DEFAULT_BRIEF_BUDGETS },
+      readiness: { status: "ready" },
+      lookupOutcomes: [],
+    };
+    const deadlineProvider = new GitHubEvidenceProvider({
+      token: "token",
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.includes("/contents/src/deadline.ts")) return Response.json({ message: "Not Found" }, { status: 404 });
+        if (url.endsWith(`/repos/acme/tool/commits/${sha}`)) return new Response(sha, { status: 200 });
+        return Response.json({ full_name: "acme/tool", owner: { login: "acme" }, name: "tool", default_branch: sha, private: false, visibility: "public" });
+      },
+    });
+    const briefRun = await executeBrief(briefWithDeadlineFile, {
+      provider: deadlineProvider,
+      deterministic: true,
+      compileProbes: (_brief, _cap, ledger) => ({ probes: [], failures: [], ledger }),
+    });
+    expect(briefRun.observations[0]).toMatchObject({ path: "src/deadline.ts", readStatus: "unavailable" });
+    expect(briefRun.budgetLedger?.exhaustion?.repositories ?? []).toEqual([]);
   });
 
   it("stores bounded excerpts for large source reads with matching line ranges", async () => {

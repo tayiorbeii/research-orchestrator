@@ -6,6 +6,7 @@ import { Effect } from "effect";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GitHubEvidenceProvider } from "../src/adapters/GitHubEvidenceProvider.js";
 import { CachedEvidenceProvider, openResearchDb, SqliteCacheStore, SqliteQuotaCoordinator } from "../src/adapters/sqlite-store/index.js";
+import { trackRepoVisibility } from "../src/core/ports/ResearchRuntime.js";
 import { looksLikeSecret, redactSecrets } from "../src/core/redact.js";
 
 const scratchDirs: string[] = [];
@@ -673,6 +674,9 @@ describe("GitHubEvidenceProvider REST parity", () => {
         if (url.endsWith("/repos/acme/tool")) {
           return Response.json(repoMeta, { status: 200 });
         }
+        if (url.endsWith(`/repos/acme/tool/commits/${LOWER_SHA}`)) {
+          return new Response(LOWER_SHA, { status: 200 });
+        }
         return new Response("unexpected", { status: 500 });
       });
       const provider = new GitHubEvidenceProvider({ token: "token", fetchImpl });
@@ -689,8 +693,69 @@ describe("GitHubEvidenceProvider REST parity", () => {
       expect(file.unavailableReason).not.toMatch(/denied access/i);
       expect(file.resolvedRevision).toBeUndefined();
       expect(file.content).toBeUndefined();
-      expect(fetchImpl).toHaveBeenCalledTimes(2);
+      expect(fetchImpl).toHaveBeenCalledTimes(3);
     }
+  });
+
+  it("does not fall back to git blobs when REST raw Contents returns 403 or 404", async () => {
+    const bigBytes = Buffer.from("x".repeat(1024 * 1024 + 1));
+    const bigSha = blobDigest(bigBytes);
+    for (const status of [403, 404] as const) {
+      const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const accept = new Headers(init?.headers).get("Accept");
+        if (url.includes("/contents/secret.bin")) {
+          if (accept === "application/vnd.github.raw+json") {
+            return Response.json({ message: "Denied" }, { status, headers: { "X-RateLimit-Remaining": "50" } });
+          }
+          return Response.json({ type: "file", path: "secret.bin", encoding: "none", size: bigBytes.length, sha: bigSha });
+        }
+        return new Response("unexpected", { status: 500 });
+      });
+      const provider = new GitHubEvidenceProvider({ token: "token", fetchImpl });
+      await expect(provider.getFile({ repo: "acme/tool", path: "secret.bin", ref: LOWER_SHA })).rejects.toMatchObject({
+        code: "access_denied",
+        recoverable: false,
+      });
+      expect(fetchImpl.mock.calls.some(([url]) => String(url).includes("/git/blobs/"))).toBe(false);
+    }
+  });
+
+  it("fails closed with access_denied on REST 404 for unknown SHA, missing branch, or renamed canonical slug", async () => {
+    const unknownSha = "f".repeat(40);
+    const shaFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/contents/missing.ts")) return Response.json({ message: "Not Found" }, { status: 404 });
+      if (url.endsWith("/repos/acme/tool")) {
+        return Response.json({ full_name: "acme/tool", owner: { login: "acme" }, name: "tool", private: false, visibility: "public" });
+      }
+      if (url.endsWith(`/repos/acme/tool/commits/${unknownSha}`)) {
+        return Response.json({ message: "Not Found" }, { status: 404 });
+      }
+      return new Response("unexpected", { status: 500 });
+    });
+    await expect(new GitHubEvidenceProvider({ token: "token", fetchImpl: shaFetch }).getFile({
+      repo: "acme/tool", path: "missing.ts", ref: unknownSha,
+    })).rejects.toMatchObject({ code: "access_denied", recoverable: false });
+
+    const branchFetch = vi.fn(async () => Response.json({ message: "Not Found" }, { status: 404 }));
+    await expect(new GitHubEvidenceProvider({ token: "token", fetchImpl: branchFetch }).getFile({
+      repo: "acme/tool", path: "missing.ts", ref: "missing-branch",
+    })).rejects.toMatchObject({ code: "access_denied", recoverable: false });
+
+    const renameFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/contents/missing.ts")) return Response.json({ message: "Not Found" }, { status: 404 });
+      if (url.endsWith("/repos/acme/tool")) {
+        return Response.json({ full_name: "acme/renamed-tool", owner: { login: "acme" }, name: "renamed-tool", private: false, visibility: "public" });
+      }
+      return new Response("unexpected", { status: 500 });
+    });
+    const tracked = trackRepoVisibility(new GitHubEvidenceProvider({ token: "token", fetchImpl: renameFetch }));
+    await expect(tracked.provider.getFile({
+      repo: "acme/tool", path: "missing.ts", ref: LOWER_SHA,
+    })).rejects.toMatchObject({ code: "access_denied", recoverable: false });
+    expect(tracked.visibility.get("acme/tool")).toBe("unknown");
   });
 
   it.each([401, 403])("rethrows access_denied for HTTP %s in REST getFile without falling back to metadata lookup", async (status) => {
@@ -746,13 +811,15 @@ describe("GitHubEvidenceProvider REST parity", () => {
     });
   });
 
-  it("performs a live uncached visibility check on 404 even when CachedEvidenceProvider holds public metadata", async () => {
+  it("performs a live uncached visibility check on 404 and blocks subsequent cache persistence after flip", async () => {
     const dir = mkdtempSync(join(tmpdir(), "gh-rest-flip-"));
     scratchDirs.push(dir);
     const db = openResearchDb({ rootDir: dir });
     try {
       const cache = new SqliteCacheStore(db);
       const quota = new SqliteQuotaCoordinator(db);
+      const secretBody = "private rest content";
+      const secretSha = blobDigest(secretBody);
       let repoMetaCalls = 0;
       const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
@@ -767,20 +834,37 @@ describe("GitHubEvidenceProvider REST parity", () => {
         if (url.includes("/contents/missing.ts")) {
           return Response.json({ message: "Not Found" }, { status: 404 });
         }
+        if (url.includes(`/contents/secret.ts?ref=${LOWER_SHA}`)) {
+          return Response.json({
+            path: "secret.ts",
+            type: "file",
+            sha: secretSha,
+            encoding: "base64",
+            size: Buffer.byteLength(secretBody),
+            content: Buffer.from(secretBody).toString("base64"),
+          });
+        }
         return new Response("unexpected", { status: 500 });
       });
       const raw = new GitHubEvidenceProvider({ token: "token", fetchImpl, quota });
       const wrapped = new CachedEvidenceProvider(raw, cache, quota, { metadataTtlMs: 60_000 });
+      const tracked = trackRepoVisibility(wrapped);
 
-      expect((await wrapped.getRepoMetadata({ repo: "acme/tool" })).visibility).toBe("public");
-      expect((await wrapped.getRepoMetadata({ repo: "acme/tool" })).visibility).toBe("public");
+      expect((await tracked.provider.getRepoMetadata({ repo: "acme/tool" })).visibility).toBe("public");
+      expect((await tracked.provider.getRepoMetadata({ repo: "acme/tool" })).visibility).toBe("public");
+      expect(tracked.visibility.get("acme/tool")).toBe("public");
       expect(repoMetaCalls).toBe(1);
 
-      await expect(wrapped.getFile({ repo: "acme/tool", path: "missing.ts", ref: LOWER_SHA })).rejects.toMatchObject({
+      await expect(tracked.provider.getFile({ repo: "acme/tool", path: "missing.ts", ref: LOWER_SHA })).rejects.toMatchObject({
         code: "access_denied",
         recoverable: false,
       });
       expect(repoMetaCalls).toBe(2);
+      expect(tracked.visibility.get("acme/tool")).toBe("private");
+
+      const secretRead = await tracked.provider.getFile({ repo: "acme/tool", path: "secret.ts", ref: LOWER_SHA });
+      expect(secretRead.content).toBe(secretBody);
+      expect(await Effect.runPromise(cache.getPublicBlob("acme/tool", secretSha))).toBeUndefined();
     } finally {
       db.close();
     }

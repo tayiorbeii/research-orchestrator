@@ -2,11 +2,12 @@ import { createHash } from "node:crypto";
 import { repoVisibility } from "../githubVisibility.js";
 import { Layer } from "effect";
 import { ResearchError } from "../../core/errors.js";
-import { isCachedVisibilityResult, markCachedVisibilityResult } from "../../core/ports/ResearchRuntime.js";
+import { inferRepoVisibility, isCachedVisibilityResult, markCachedVisibilityResult, markObservedRepoVisibility, type RepoVisibilityState } from "../../core/ports/ResearchRuntime.js";
 import {
   EvidenceProviderPort,
   type EvidenceProvider,
   type FileEvidence,
+  type FileEvidenceBase,
   type FileReadRequest,
   type IssueProposal,
   type IssueReadRequest,
@@ -241,8 +242,8 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
   }
 
   async getFile(input: FileReadRequest): Promise<FileEvidence> {
-    const base: FileEvidence = { provider: this.name, repo: input.repo, path: input.path, ref: input.ref };
-    const unavailable = (unavailableReason: string, byteLength?: number, extra?: Partial<FileEvidence>): FileEvidence => ({
+    const base: FileEvidenceBase = { provider: this.name, repo: input.repo, path: input.path, ref: input.ref };
+    const unavailable = (unavailableReason: string, byteLength?: number, extra?: Partial<FileEvidenceBase>): FileEvidence => ({
       ...base, ...extra, readStatus: "unavailable", unavailableReason, byteLength,
     });
     const pathParts = input.path.split("/");
@@ -260,13 +261,28 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
     if (reportsOversizedFile(frame)) {
       return unavailable("The file exceeds GitHub's 100 MiB file read limit.");
     }
-    if (frame.status === 404 && await this.isConfirmedPublicRepo(root)) {
-      return {
-        ...base,
-        readStatus: "unavailable",
-        errorKind: "not_found",
-        unavailableReason: `File not found in public repository (HTTP 404): ${input.path}.`,
-      };
+    if (frame.status === 404) {
+      const check = await this.verifyPublicMissingFile(root, input.repo, revision.sha);
+      if (check.confirmed) {
+        return {
+          ...base,
+          readStatus: "unavailable",
+          errorKind: "not_found",
+          unavailableReason: `File not found in public repository (HTTP 404): ${input.path}.`,
+        };
+      }
+      try {
+        requireSuccess(frame);
+      } catch (error) {
+        if (error instanceof ResearchError) {
+          throw markObservedRepoVisibility(error, {
+            repo: input.repo,
+            canonicalRepo: check.canonicalRepo,
+            visibility: check.visibility,
+          });
+        }
+        throw error;
+      }
     }
     const data = jsonResponse<GitHubContent>(frame);
     if (data.size !== undefined && data.size > MAX_FILE_BYTES) {
@@ -295,23 +311,62 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
     return { ...base, resolvedRevision: revision.sha, url, ...sliceFile(bytes, input) };
   }
 
-  private async isConfirmedPublicRepo(rootEndpoint: string): Promise<boolean> {
+  private async verifyPublicMissingFile(
+    rootEndpoint: string,
+    requestedRepo: string,
+    sha: string,
+  ): Promise<{ confirmed: true } | { confirmed: false; canonicalRepo?: string; visibility: RepoVisibilityState }> {
     const cacheKey = rootEndpoint.slice("/repos/".length).toLowerCase();
+    const clearCachedMetadata = (canonical?: string) => {
+      this.metadata.delete(cacheKey);
+      if (canonical) this.metadata.delete(canonical.toLowerCase());
+    };
+    let canonicalRepo: string | undefined;
+    let visibility: RepoVisibilityState = "unknown";
     try {
       const frame = await this.api.request(rootEndpoint);
       if (frame.status !== 200) {
-        this.metadata.delete(cacheKey);
-        return false;
+        clearCachedMetadata();
+        return { confirmed: false, visibility: "unknown" };
       }
       const meta = jsonResponse<GitHubRepo>(frame);
-      if (repoVisibility(meta) === "public") return true;
+      canonicalRepo = typeof meta.full_name === "string" ? meta.full_name : undefined;
+      visibility = repoVisibility(meta) ?? inferRepoVisibility(meta);
+      if (visibility !== "public") {
+        clearCachedMetadata(canonicalRepo);
+        return { confirmed: false, canonicalRepo, visibility };
+      }
+      if (!canonicalRepo || canonicalRepo.toLowerCase() !== requestedRepo.toLowerCase()) {
+        clearCachedMetadata(canonicalRepo);
+        return { confirmed: false, canonicalRepo, visibility: "unknown" };
+      }
     } catch (error) {
       if (error instanceof ResearchError && (error.code === "rate_limited" || error.code === "provider_not_configured")) {
         throw error;
       }
+      clearCachedMetadata(canonicalRepo);
+      return { confirmed: false, canonicalRepo, visibility: "unknown" };
     }
-    this.metadata.delete(cacheKey);
-    return false;
+
+    try {
+      const commitFrame = await this.api.request(
+        `${rootEndpoint}/commits/${encodeURIComponent(sha)}`,
+        ["-H", "Accept: application/vnd.github.sha"],
+      );
+      if (commitFrame.status !== 200) {
+        return { confirmed: false, canonicalRepo, visibility: "public" };
+      }
+      const resolvedSha = commitFrame.body.toString("utf8").trim().toLowerCase();
+      if (!COMMIT_SHA.test(resolvedSha) || resolvedSha !== sha.toLowerCase()) {
+        return { confirmed: false, canonicalRepo, visibility: "public" };
+      }
+      return { confirmed: true };
+    } catch (error) {
+      if (error instanceof ResearchError && (error.code === "rate_limited" || error.code === "provider_not_configured")) {
+        throw error;
+      }
+      return { confirmed: false, canonicalRepo, visibility: "public" };
+    }
   }
 
   private async readRawFile(endpoint: string, root: string, metadata: GitHubContent): Promise<Buffer | undefined> {
@@ -324,7 +379,9 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
       if (metadata.size === undefined || metadata.size === frame.body.length) return frame.body;
     } catch (error) {
       if (!(error instanceof ResearchError) || !hasBlobFallback || error.code === "rate_limited"
-          || error.code === "provider_not_configured" || frame?.status === 401) throw error;
+          || error.code === "provider_not_configured" || error.code === "access_denied" || frame?.status === 401) {
+        throw error;
+      }
     }
 
     if (!hasBlobFallback) return undefined;
