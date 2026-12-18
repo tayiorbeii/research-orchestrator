@@ -78,7 +78,7 @@ export function evidenceProviderEffect(input: EvidenceOptions & LiveLayerOptions
     );
     const provider = hasGh ? new GhGitHubEvidenceProvider({ runner, cache, quota }) : getRestProvider(input, quota);
     const { CachedEvidenceProvider } = yield* asEffect(() => import("../adapters/sqlite-store/index.js"));
-    return new CachedEvidenceProvider(provider, cache, quota);
+    return new CachedEvidenceProvider(provider, cache, quota, { metadataTtlMs: 0 });
   });
 }
 

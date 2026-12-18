@@ -4,6 +4,7 @@ import { Effect } from "effect";
 import { ResearchError } from "../../core/errors.js";
 import type { EvidenceProvider, FileEvidence, FileReadRequest, RepoRef, RepoSearchQuery } from "../../core/ports/EvidenceProvider.js";
 import type { QuotaResource } from "../../core/ports/QuotaCoordinator.js";
+import { CACHED_VISIBILITY_RESULT } from "../../core/ports/ResearchRuntime.js";
 import type { SearchProbe } from "../../schemas/index.js";
 import { isImmutableSha, redactCacheText, searchQueryRedactor } from "./privacy.js";
 import { hashSearchCacheKey, type SqliteCacheStore } from "./SqliteCacheStore.js";
@@ -49,7 +50,7 @@ export class CachedEvidenceProvider implements EvidenceProvider {
   private readonly ttlMs: number;
   private readonly metadataTtlMs: number;
   private readonly maxWaitMs: number;
-  private readonly repoVisibilities = new Map<string, "public" | "private">();
+  private readonly repoVisibilities = new Map<string, RepoVisibility>();
 
   constructor(
     private readonly provider: EvidenceProvider,
@@ -144,10 +145,18 @@ export class CachedEvidenceProvider implements EvidenceProvider {
     return hashSearchCacheKey([this.name, this.quota.authScopeHash, operation, input]);
   }
 
+  private downgradeToUnknown(repo: string | undefined): void {
+    if (!repo) return;
+    const label = repo.toLowerCase();
+    if (this.repoVisibilities.get(label) !== "private") {
+      this.repoVisibilities.set(label, "unknown");
+    }
+  }
+
   private classifyVisibility(
     repo: string,
     value?: unknown,
-    options: { storedVisibility?: RepoVisibility; recordPublic?: boolean } = {},
+    options: { storedVisibility?: RepoVisibility; recordPublic?: boolean; authoritative?: boolean } = {},
   ): RepoVisibility {
     const label = repo.toLowerCase();
     const known = this.repoVisibilities.get(label);
@@ -161,6 +170,15 @@ export class CachedEvidenceProvider implements EvidenceProvider {
       return "private";
     }
     if (known === "private") return "private";
+    if (options.authoritative === true) {
+      if (hasPublicFlag(value) || configured === false) {
+        if (options.recordPublic !== false) this.repoVisibilities.set(label, "public");
+        return "public";
+      }
+      this.repoVisibilities.set(label, "unknown");
+      return "unknown";
+    }
+    if (known === "unknown") return "unknown";
     if (hasPublicFlag(value) || configured === false || (options.recordPublic === false && options.storedVisibility === "public")) {
       if (options.recordPublic !== false) this.repoVisibilities.set(label, "public");
       return "public";
@@ -195,7 +213,7 @@ export class CachedEvidenceProvider implements EvidenceProvider {
     if (cached) {
       const rows = cached.value as T[];
       const visibilities = await Promise.all(rows.map((row) => this.resolveCachedVisibility(row.repo, row)));
-      if (visibilities.every((vis) => this.canPersistVisibility(vis))) return rows;
+      if (visibilities.every((vis) => this.canPersistVisibility(vis))) return rows.map((row) => tagCachedResult(row));
     }
     const rows = await this.call(resource, run, units);
     const visibilities = rows.map((row) => this.classifyVisibility(row.repo, row));
@@ -219,19 +237,33 @@ export class CachedEvidenceProvider implements EvidenceProvider {
     ttl?: number,
   ): Promise<T> {
     const key = this.key(operation, input);
-    if (this.cache.privacyPolicy !== "disabled" && this.classifyVisibility(input.repo, input, { recordPublic: false }) !== "private") {
+    const allowCachedMetadata = operation !== "getRepoMetadata" || this.metadataTtlMs > 0;
+    if (this.cache.privacyPolicy !== "disabled" && allowCachedMetadata && this.classifyVisibility(input.repo, input, { recordPublic: false }) !== "private") {
       const cached = await Effect.runPromise(this.cache.getValidator<T | CachedRepoEntry<T>>(key));
       if (cached) {
         const unwrapped = unwrapRepoEntry(cached.value);
         const vis = operation === "getRepoMetadata"
           ? this.classifyVisibility(input.repo, unwrapped.value, { storedVisibility: unwrapped.visibility, recordPublic: false })
           : await this.resolveCachedVisibility(input.repo, unwrapped.value, unwrapped.visibility);
-        if (this.canPersistVisibility(vis)) return unwrapped.value;
+        if (this.canPersistVisibility(vis)) return tagCachedResult(unwrapped.value);
       }
     }
-    const value = await this.call("core", run);
-    const vis = this.classifyVisibility(input.repo, value);
-    if (this.canPersistVisibility(vis) && cacheable(value)) {
+    let value: T;
+    try {
+      value = await this.call("core", run);
+    } catch (error) {
+      if (operation === "getRepoMetadata") this.downgradeToUnknown(input.repo);
+      throw error;
+    }
+    const authoritative = operation === "getRepoMetadata";
+    const vis = this.classifyVisibility(input.repo, value, { authoritative });
+    if (authoritative && value && typeof value === "object" && "repo" in value && typeof value.repo === "string") {
+      if (value.repo.toLowerCase() !== input.repo.toLowerCase()) {
+        this.classifyVisibility(value.repo, value, { authoritative: true });
+      }
+    }
+    const allowWrite = !authoritative || this.metadataTtlMs > 0;
+    if (allowWrite && this.canPersistVisibility(vis) && cacheable(value)) {
       const stored: CachedRepoEntry<T> = { value, visibility: vis };
       await Effect.runPromise(this.cache.putValidator(key, {
         value: stored, repo: input.repo, repoIsPrivate: vis !== "public", expiresAt: ttl === undefined ? undefined : this.cache.now() + ttl,
@@ -264,6 +296,17 @@ export class CachedEvidenceProvider implements EvidenceProvider {
       throw error;
     }
   }
+}
+
+function tagCachedResult<T>(value: T): T {
+  if (!value || typeof value !== "object") return value;
+  const clone = Array.isArray(value) ? [...value] : { ...value };
+  Object.defineProperty(clone, CACHED_VISIBILITY_RESULT, {
+    value: true,
+    enumerable: false,
+    configurable: true,
+  });
+  return clone as T;
 }
 
 function gitBlobSha(bytes: Uint8Array): string {

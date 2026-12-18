@@ -19,6 +19,7 @@ import {
 import { ResearchError } from "../src/core/errors.js";
 import { CacheStorePort } from "../src/core/ports/CacheStore.js";
 import { QuotaCoordinatorPort } from "../src/core/ports/QuotaCoordinator.js";
+import { trackRepoVisibility } from "../src/core/ports/ResearchRuntime.js";
 import type { SearchProbe } from "../src/schemas/index.js";
 
 const repo = "example/source";
@@ -471,5 +472,50 @@ describe("cached evidence provider", () => {
     expect((await cached.searchCode([p2]))[0]?.snippet).toBe("b");
     expect((await cached.searchCode([p1]))[0]?.snippet).toBe("a2");
     expect(search).toHaveBeenCalledTimes(3);
+  });
+
+  it("downgrades internal public visibility on metadata failure/unknown and never authorizes trackRepoVisibility from cached hits", async () => {
+    const provider = mockProvider();
+    const targetA = "example/became-private";
+    const targetB = "example/became-unknown";
+    vi.spyOn(provider, "searchCode").mockResolvedValue([
+      { repo: targetA, path: "a.ts", probeId: "p1", visibility: "public" },
+      { repo: targetB, path: "b.ts", probeId: "p1", visibility: "public" },
+    ]);
+    vi.spyOn(provider, "getRepoMetadata")
+      .mockRejectedValueOnce(new ResearchError("access_denied", "not found"))
+      .mockResolvedValueOnce({ repo: targetB, owner: "example", name: "became-unknown" });
+    vi.spyOn(provider, "getFile").mockImplementation(async (input) => ({
+      provider: "mock", ...input, resolvedRevision: sha, readStatus: "complete", content: "restricted source",
+    }));
+
+    const cached = new CachedEvidenceProvider(provider, cache, quota);
+    await cached.searchCode([probe]);
+    await expect(cached.getRepoMetadata({ repo: targetA })).rejects.toMatchObject({ code: "access_denied" });
+    expect((await cached.getRepoMetadata({ repo: targetB })).visibility).toBeUndefined();
+
+    // Neither targetA nor targetB may persist a subsequent getFile read into public_blobs.
+    await cached.getFile({ repo: targetA, ref: sha, path: "a.ts" });
+    await cached.getFile({ repo: targetB, ref: sha, path: "b.ts" });
+    expect(handle.db.prepare("SELECT * FROM public_blobs WHERE LOWER(repo) IN (?, ?)").all(targetA, targetB)).toHaveLength(0);
+
+    // Cached search or cached metadata (with metadataTtlMs > 0) must NOT mark visibility public in trackRepoVisibility.
+    const cacheableProvider = mockProvider();
+    vi.spyOn(cacheableProvider, "searchCode").mockResolvedValue([
+      { repo: "example/cached-public", path: "c.ts", probeId: "p2", visibility: "public" },
+    ]);
+    vi.spyOn(cacheableProvider, "getRepoMetadata").mockResolvedValue({
+      repo: "example/cached-public", owner: "example", name: "cached-public", visibility: "public",
+    });
+    const session1 = new CachedEvidenceProvider(cacheableProvider, cache, quota);
+    const p2 = { ...probe, id: "p2", query: "cached-public-query" };
+    await session1.searchCode([p2]);
+    await session1.getRepoMetadata({ repo: "example/cached-public" });
+
+    const session2 = new CachedEvidenceProvider(cacheableProvider, cache, quota);
+    const tracked = trackRepoVisibility(session2);
+    await tracked.provider.searchCode([p2]);
+    await tracked.provider.getRepoMetadata({ repo: "example/cached-public" });
+    expect(tracked.visibility.get("example/cached-public")).toBeUndefined();
   });
 });

@@ -409,8 +409,7 @@ describe("unified surfaces", () => {
       expect(text, artifact).not.toContain('"dependencies"');
       expect(text, artifact).not.toContain("node ./scripts/internal-helper.mjs");
     }
-    expect(privEvidenceRaw).toContain("source reference: example/restricted:package.json");
-    expect(privEvidenceRaw).toContain("references scripts/internal-helper.mjs;");
+    expect(privEvidenceRaw).toContain("source reference: example/restricted: details omitted for private or unconfirmed-visibility repository.");
     expect(await readFile(join(work.cwd, "private-out", "research.md"), "utf8")).not.toContain("node ./scripts/internal-helper.mjs");
 
     // Mode-omitted default `find` also protects private repository content from all written artifacts.

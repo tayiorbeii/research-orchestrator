@@ -132,11 +132,8 @@ const PRIVATE_EXPLANATION_NOTE =
   "Private or unconfirmed-visibility repository explanation omitted from written artifacts.";
 const PRIVATE_WARNING =
   "Private or unconfirmed-visibility repository source excerpts were omitted from written artifacts.";
-const SOURCE_REF_PREFIX_RE = /^source reference:\s*([^:\s]+):/;
-const SOURCE_REF_WARNING_RE =
-  /^(source reference: ([^:\s]+):.+? \(.+?\) references .+?) \([\s\S]*\)(; (?:scheduled within the file-read budget|not read because the repository file-read budget was exhausted)\.)$/;
-const SOURCE_REF_STRIPPED_RE =
-  /^source reference: ([^:\s]+):.+? \(.+?\) references .+?; (?:scheduled within the file-read budget|not read because the repository file-read budget was exhausted)\.$/;
+const SOURCE_REF_PREFIX_RE = /^source reference:\s*([^:\s]+):/i;
+const SOURCE_REF_ANY_RE = /^source reference:/i;
 
 function hasExternalOrigin(run: ResearchRun): boolean {
   return (
@@ -274,16 +271,15 @@ function omitPrivateRepoContent(
   );
   const filteredEvidence = evidence?.map((anchor) => scrubAnchor(anchor));
   const scrubWarning = (warning: string): string => {
-    const match = SOURCE_REF_WARNING_RE.exec(warning);
-    if (match) {
-      if (!isNonPublic(match[2])) return warning;
-      omittedAny = true;
-      return `${match[1]}${match[3]}`;
-    }
     const prefix = SOURCE_REF_PREFIX_RE.exec(warning);
-    if (prefix && isNonPublic(prefix[1]) && !SOURCE_REF_STRIPPED_RE.test(warning)) {
+    if (prefix) {
+      if (!isNonPublic(prefix[1])) return warning;
       omittedAny = true;
       return `source reference: ${prefix[1]}: details omitted for private or unconfirmed-visibility repository.`;
+    }
+    if (SOURCE_REF_ANY_RE.test(warning) && isNonPublic(undefined)) {
+      omittedAny = true;
+      return "source reference: details omitted for private or unconfirmed-visibility repository.";
     }
     return warning;
   };

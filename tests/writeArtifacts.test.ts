@@ -356,7 +356,7 @@ describe("writePlanArtifact unconfirmed visibility guard", () => {
       for (const redacted of ["RESTRICTED_MATCH_987", "RESTRICTED_RAW_987", "RESTRICTED_EXCERPT_987", "RESTRICTED_RATIONALE_987", "RESTRICTED_LIMITATION_987", "restricted-internal-dep", "restrictedHelper987", "RESTRICTED_ARG"]) {
         expect(mixedJson).not.toContain(redacted);
       }
-      expect(mixedJson).toContain("source reference: acme/private-repo:package.json (obs-priv-1) references scripts/helper.sh; scheduled within the file-read budget.");
+      expect(mixedJson).toContain("source reference: acme/private-repo: details omitted for private or unconfirmed-visibility repository.");
       expect(mixedJson).toContain("source reference: public/repo:package.json (obs-pub-1) references scripts/ok.sh (node ./scripts/ok.sh); not read because the repository file-read budget was exhausted.");
 
       const spoofedInlineDir = join(root, "spoofed-inline");
@@ -373,7 +373,7 @@ describe("writePlanArtifact unconfirmed visibility guard", () => {
       for (const redacted of ["RESTRICTED_MATCH_987", "RESTRICTED_RAW_987", "RESTRICTED_EXCERPT_987", "RESTRICTED_RATIONALE_987", "restricted-internal-dep", "restrictedHelper987", "RESTRICTED_ARG"]) {
         expect(spoofedJson).not.toContain(redacted);
       }
-      expect(spoofedJson).toContain("source reference: public/repo:package.json (obs-pub-1) references scripts/ok.sh; not read because the repository file-read budget was exhausted.");
+      expect(spoofedJson).toContain("source reference: public/repo: details omitted for private or unconfirmed-visibility repository.");
 
       // Even when EVERY label is spoofed to "mock" / "synthetic_mock", inline writePlanArtifact
       // and explicit repoVisibility still enforce private/unconfirmed scrubbing, including spaced paths.
@@ -402,7 +402,7 @@ describe("writePlanArtifact unconfirmed visibility guard", () => {
       for (const redacted of ["RESTRICTED_MATCH_987", "RESTRICTED_RAW_987", "RESTRICTED_EXCERPT_987", "RESTRICTED_RATIONALE_987", "restricted-internal-dep", "restrictedHelper987", "RESTRICTED_ARG"]) {
         expect(allMockInlineJson).not.toContain(redacted);
       }
-      expect(allMockInlineJson).toContain("source reference: acme/private-repo:my app/package.json (obs-priv-1) references my app/scripts/helper.sh; scheduled within the file-read budget.");
+      expect(allMockInlineJson).toContain("source reference: acme/private-repo: details omitted for private or unconfirmed-visibility repository.");
 
       const allMockVisibilityDir = join(root, "all-mock-vis");
       await writeArtifacts(allMockSpoofRun, allMockVisibilityDir, {
@@ -550,6 +550,20 @@ describe("writePlanArtifact unconfirmed visibility guard", () => {
     await tracked.provider.searchCode([]);
     expect(tracked.visibility.get("acme/flipped")).toBe("unknown");
 
+    // Canonical rename with unknown metadata must downgrade BOTH requested and canonical names.
+    const renameProvider = {
+      name: "github" as const,
+      searchCode: async () => [{ repo: "old/alias", path: "package.json", probeId: "p1", visibility: "public" as const }],
+      searchRepos: async () => [],
+      getRepoMetadata: async () => ({ repo: "new/canonical", owner: "new", name: "canonical" }),
+    };
+    const trackedRename = trackRepoVisibility(renameProvider as never);
+    await trackedRename.provider.searchCode([]);
+    expect(trackedRename.visibility.get("old/alias")).toBe("public");
+    await trackedRename.provider.getRepoMetadata({ repo: "old/alias" });
+    expect(trackedRename.visibility.get("old/alias")).toBe("unknown");
+    expect(trackedRename.visibility.get("new/canonical")).toBe("unknown");
+
     const flippedBrief: ResearchBrief = {
       id: "flipped-visibility-test",
       revision: 1,
@@ -599,7 +613,7 @@ describe("writePlanArtifact unconfirmed visibility guard", () => {
           "source reference: acme/private-warn-repo:package.json (external obs 1) references scripts/h1.sh (node ./scripts/h1.sh); scheduled within the file-read budget.",
           "source reference: acme/private-warn-repo:package.json (external obs (1)) references scripts/h2.sh (node ./scripts/h2.sh (arg)); not read because the repository file-read budget was exhausted.",
           "source reference: acme/private-warn-repo: non-standard warning with RESTRICTED_RAW_WARN",
-          "source reference: acme/private-warn-repo:package.json (external obs 2) references scripts/h3.sh; scheduled within the file-read budget.",
+          "source reference: acme/private-warn-repo:package.json (obs-unparen) references scripts/h4.sh RESTRICTED_UNPAREN_DETAIL; scheduled within the file-read budget.",
         ],
       };
       const runStore = { loadRun: async () => spacedWarnRun };
@@ -614,10 +628,8 @@ describe("writePlanArtifact unconfirmed visibility guard", () => {
       expect(redactedJson).not.toContain("node ./scripts/h1.sh");
       expect(redactedJson).not.toContain("node ./scripts/h2.sh");
       expect(redactedJson).not.toContain("RESTRICTED_RAW_WARN");
-      expect(redactedJson).toContain("source reference: acme/private-warn-repo:package.json (external obs 1) references scripts/h1.sh; scheduled within the file-read budget.");
-      expect(redactedJson).toContain("source reference: acme/private-warn-repo:package.json (external obs (1)) references scripts/h2.sh; not read because the repository file-read budget was exhausted.");
+      expect(redactedJson).not.toContain("RESTRICTED_UNPAREN_DETAIL");
       expect(redactedJson).toContain("source reference: acme/private-warn-repo: details omitted for private or unconfirmed-visibility repository.");
-      expect(redactedJson).toContain("source reference: acme/private-warn-repo:package.json (external obs 2) references scripts/h3.sh; scheduled within the file-read budget.");
 
       const optedInDir = join(root, "opted-in");
       await writePlanArtifact(

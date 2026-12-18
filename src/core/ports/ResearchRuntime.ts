@@ -19,8 +19,14 @@ export interface RunStore {
 
 /** Internal marker tracking the original pre-migration providerName on read-only legacy runs. */
 export const LEGACY_MIGRATED_PROVIDER = Symbol("research-orchestrator/legacyMigratedProvider");
+/** Non-enumerable marker set on SQLite-cached responses so visibility tracking never treats stale cache hits as live public confirmation. */
+export const CACHED_VISIBILITY_RESULT = Symbol("research-orchestrator/cachedVisibilityResult");
 export interface LegacyProviderTagged {
   readonly [LEGACY_MIGRATED_PROVIDER]?: string;
+}
+
+function isCachedResult(value: unknown): boolean {
+  return Boolean(value && typeof value === "object" && (value as { [CACHED_VISIBILITY_RESULT]?: unknown })[CACHED_VISIBILITY_RESULT] === true);
 }
 
 export interface EvidenceOptions {
@@ -75,14 +81,26 @@ export function trackRepoVisibility(provider: EvidenceProvider): {
       if (prop === "searchCode") {
         return async (...args: Parameters<EvidenceProvider["searchCode"]>) => {
           const rows = await target.searchCode(...args);
-          for (const row of rows) record(row.repo, row.visibility);
+          for (const row of rows) {
+            if (isCachedResult(row)) {
+              if (row.visibility === "private" || row.visibility === "internal") record(row.repo, row.visibility);
+            } else {
+              record(row.repo, row.visibility);
+            }
+          }
           return rows;
         };
       }
       if (prop === "searchRepos") {
         return async (...args: Parameters<EvidenceProvider["searchRepos"]>) => {
           const rows = await target.searchRepos(...args);
-          for (const row of rows) record(row.repo, row.visibility);
+          for (const row of rows) {
+            if (isCachedResult(row)) {
+              if (row.visibility === "private" || row.visibility === "internal") record(row.repo, row.visibility);
+            } else {
+              record(row.repo, row.visibility);
+            }
+          }
           return rows;
         };
       }
@@ -90,7 +108,16 @@ export function trackRepoVisibility(provider: EvidenceProvider): {
         return async (...args: Parameters<EvidenceProvider["getRepoMetadata"]>) => {
           try {
             const meta = await target.getRepoMetadata(...args);
-            record(meta.repo ?? args[0]?.repo, inferRepoVisibility(meta), true);
+            const state = inferRepoVisibility(meta);
+            if (isCachedResult(meta)) {
+              if (state === "private" || state === "internal") {
+                record(args[0]?.repo, state);
+                record(meta.repo, state);
+              }
+            } else {
+              record(args[0]?.repo, state, true);
+              record(meta.repo, state, true);
+            }
             return meta;
           } catch (error) {
             record(args[0]?.repo, "unknown", true);
