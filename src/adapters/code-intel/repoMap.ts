@@ -1,14 +1,9 @@
 import { posix } from "node:path";
-import type { MaterializedRepo, RepoMapResult } from "../../core/ports/CodeIndex.js";
+import type { MaterializedRepo, RepoMapOptions, RepoMapResult } from "../../core/ports/CodeIndex.js";
 import { indexAstSources, type IndexedAstFile } from "./astIndex.js";
 import { isSourcePath, readRepoSources } from "./sourceFiles.js";
 
-export interface RepoMapOptions {
-  focusPaths?: readonly string[];
-  queryTerms?: readonly string[];
-  maxLines?: number;
-  maxTokens?: number;
-}
+export type { RepoMapOptions } from "../../core/ports/CodeIndex.js";
 
 export interface RankedRepoMapResult extends RepoMapResult {
   repo: string;

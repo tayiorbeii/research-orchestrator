@@ -21,6 +21,16 @@ const ref = optional(Schema.NonEmptyString);
 const path = Schema.NonEmptyString;
 const sha = Schema.String.check(Schema.isPattern(/^[a-f0-9]{40}$/i));
 const openObject = Schema.Record(Schema.String, Schema.Unknown);
+const issueProposalOutput = Schema.Struct({
+  repo: Schema.String,
+  number: Schema.Number,
+  title: Schema.String,
+  body: Schema.String,
+  state: Schema.Literals(["open", "closed"]),
+  url: Schema.String,
+  createdAt: Schema.String,
+  updatedAt: Schema.String,
+});
 
 export const searchCodeContract = defineContract("gh.searchCode", {
   description: "Search GitHub code using a GitHub search query.",
@@ -61,9 +71,37 @@ export const getPrContract = defineContract("gh.getPr", {
   description: "Read a GitHub pull request and its changed files.",
   input: Schema.Struct({ repo, number: positive }), output: openObject, failure, annotations: readOnly,
 });
+export const searchIssuesContract = defineContract("gh.searchIssues", {
+  description: "Search GitHub issues using a GitHub search query.",
+  input: Schema.Struct({ query, repo: optional(repo), maxResults: optional(positive) }),
+  output: Schema.Struct({ results: Schema.Array(issueProposalOutput) }),
+  failure, annotations: readOnly,
+});
+export const getIssueContract = defineContract("gh.getIssue", {
+  description: "Read a GitHub issue by repository and issue number.",
+  input: Schema.Struct({ repo, number: positive }),
+  output: issueProposalOutput,
+  failure, annotations: readOnly,
+});
 export const explainContract = defineContract("repo.explain", {
   description: "Get DeepWiki orientation for a repository question. Answers include their evidence status.",
   input: Schema.Struct({ repo, question: Schema.NonEmptyString, ref, allowPrivate: optional(Schema.Boolean) }),
+  output: openObject, failure, annotations: readOnly,
+});
+export const repoMapContract = defineContract("repo.map", {
+  description: "Build a PageRank-ranked AST repository map for a local directory or a GitHub repository at a pinned commit.",
+  input: Schema.Struct({
+    path: optional(path),
+    repo: optional(repo),
+    ref: optional(sha),
+    focusPaths: optional(Schema.Array(Schema.NonEmptyString)),
+    queryTerms: optional(Schema.Array(Schema.NonEmptyString)),
+    maxLines: optional(positive),
+    maxTokens: optional(positive),
+  }).check(
+    Schema.makeFilter((input) => (input.path ? !input.repo && !input.ref : !!input.repo && !!input.ref) ||
+      "Provide path alone or repo with a full 40-character commit SHA."),
+  ),
   output: openObject, failure, annotations: readOnly,
 });
 export const callGraphContract = defineContract("repo.callGraph", {
@@ -123,6 +161,25 @@ export const getPrCapability = implement(getPrContract, (input) =>
     return jsonOutput({ ...yield* attempt(() => getPr(input)) });
   }).pipe(Effect.scoped),
 );
+export const searchIssuesCapability = implement(searchIssuesContract, ({ query, repo: targetRepo, maxResults = 30 }) =>
+  Effect.gen(function* () {
+    const provider = yield* github;
+    const searchIssues = provider.searchIssues?.bind(provider);
+    if (!searchIssues) return yield* Effect.fail(unsupported("Issue search"));
+    const results = yield* attempt(() => searchIssues({
+      query, ...(targetRepo ? { repo: targetRepo } : {}), maxResults,
+    }));
+    return jsonOutput({ results });
+  }).pipe(Effect.scoped),
+);
+export const getIssueCapability = implement(getIssueContract, (input) =>
+  Effect.gen(function* () {
+    const provider = yield* github;
+    const getIssue = provider.getIssue?.bind(provider);
+    if (!getIssue) return yield* Effect.fail(unsupported("Issue details"));
+    return jsonOutput(yield* attempt(() => getIssue(input)));
+  }).pipe(Effect.scoped),
+);
 export const explainCapability = implement(explainContract, (input) =>
   Effect.gen(function* () {
     const explainer = yield* RepoExplainerPort;
@@ -135,6 +192,27 @@ export const explainCapability = implement(explainContract, (input) =>
       ...(input.ref ? { freshnessPolicy: { requireCommitCheck: true } } : {}),
     })) });
   }),
+);
+export const repoMapCapability = implement(repoMapContract, (input) =>
+  Effect.gen(function* () {
+    const codeIndex = yield* CodeIndexPort;
+    const materializer = yield* RepoMaterializerPort;
+    if (!codeIndex || !materializer) return yield* Effect.fail(unsupported("Repository maps"));
+    const checkout = yield* materializer.materialize(input.path
+      ? { repo: input.path, localPath: input.path }
+      : { repo: `https://github.com/${input.repo}.git`, ref: input.ref }).pipe(
+      Effect.mapError((error) => capabilityFailure(error, "The repository could not be opened at the requested revision.")),
+    );
+    const mapped = yield* codeIndex.mapRepo(checkout, {
+      ...(input.focusPaths ? { focusPaths: input.focusPaths } : {}),
+      ...(input.queryTerms ? { queryTerms: input.queryTerms } : {}),
+      ...(input.maxLines !== undefined ? { maxLines: input.maxLines } : {}),
+      ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
+    }).pipe(
+      Effect.mapError((error) => capabilityFailure(error, "The repository could not be mapped.")),
+    );
+    return jsonOutput({ ...mapped, revision: checkout.revision });
+  }).pipe(Effect.scoped),
 );
 export const callGraphCapability = implement(callGraphContract, (input) =>
   Effect.gen(function* () {

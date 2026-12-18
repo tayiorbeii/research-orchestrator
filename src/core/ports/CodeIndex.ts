@@ -18,6 +18,13 @@ export interface AstFileIndex {
   readonly symbols: readonly AstSymbolInfo[];
 }
 
+export interface RepoMapOptions {
+  readonly focusPaths?: readonly string[];
+  readonly queryTerms?: readonly string[];
+  readonly maxLines?: number;
+  readonly maxTokens?: number;
+}
+
 export interface RepoMapResult {
   readonly files: readonly AstFileIndex[];
   readonly truncated?: boolean;
@@ -44,7 +51,7 @@ export type CitationCheckResult =
 
 export interface CodeIndex {
   indexFile(repo: MaterializedRepo, path: string): Effect.Effect<AstFileIndex, Error>;
-  mapRepo(repo: MaterializedRepo): Effect.Effect<RepoMapResult, Error>;
+  mapRepo(repo: MaterializedRepo, options?: RepoMapOptions): Effect.Effect<RepoMapResult, Error>;
   callGraph(repo: MaterializedRepo): Effect.Effect<CallGraphResult, Error>;
   checkCitation(repo: MaterializedRepo, input: CitationCheckInput): Effect.Effect<CitationCheckResult, Error>;
 }

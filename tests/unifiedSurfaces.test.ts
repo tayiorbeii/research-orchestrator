@@ -46,12 +46,24 @@ const sha = ${JSON.stringify(sha)};
 const repo = ${JSON.stringify(repo)};
 const source = ${JSON.stringify(manifest)};
 const metadata = { full_name: repo, name: "repository", owner: { login: "example" }, default_branch: "main", private: false };
+const issueItem = {
+  repository_url: "https://api.github.com/repos/" + repo,
+  number: 12,
+  title: "Track example issue",
+  body: "Issue details",
+  state: "open",
+  html_url: "https://github.com/" + repo + "/issues/12",
+  created_at: "2026-01-01T00:00:00Z",
+  updated_at: "2026-01-02T00:00:00Z",
+};
 let payload;
 let type = "application/json";
 let status = 200;
 
 if (endpoint.startsWith("search/code")) payload = { total_count: 1, items: [{ repository: metadata, path: "package.json" }] };
 else if (endpoint.startsWith("search/repositories")) payload = { total_count: 1, items: [metadata] };
+else if (endpoint.startsWith("search/issues")) payload = { total_count: 1, items: [{ ...issueItem, repository: { private: false } }] };
+else if (endpoint === "repos/" + repo + "/issues/12") payload = issueItem;
 else if (endpoint === "repos/" + repo) payload = metadata;
 else if (endpoint === "repos/example/restricted") payload = { ...metadata, full_name: "example/restricted", name: "restricted", private: true };
 else if (endpoint === "repos/" + repo + "/commits/main" || endpoint === "repos/example/restricted/commits/main") { payload = sha; type = "text/plain"; }
@@ -135,10 +147,10 @@ describe("unified surfaces", () => {
       expect(tools.map(({ name }) => name)).toEqual(expect.arrayContaining([
         "research.planResearch", "research.findImplementations", "research.scoreRepos", "research.explainRepoPattern",
         "research.writePlanArtifact", "research.plan", "research.find", "research.artifacts",
-        "gh.searchCode", "gh.searchRepos", "gh.getFile", "gh.getTree", "gh.getPr",
-        "repo.explain", "repo.callGraph", "cache.clear", "system.doctor", "system.eval", "system.schema",
+        "gh.searchCode", "gh.searchRepos", "gh.getFile", "gh.getTree", "gh.getPr", "gh.searchIssues", "gh.getIssue",
+        "repo.explain", "repo.map", "repo.callGraph", "cache.clear", "system.doctor", "system.eval", "system.schema",
       ]));
-      expect(tools).toHaveLength(19);
+      expect(tools).toHaveLength(22);
       for (const tool of tools) expect(tool.inputSchema).toMatchObject({ type: "object", additionalProperties: false });
 
       send("tools/call", { name: "research.plan", arguments: { goal: "Find examples of a package declaration." } }, 3);
@@ -157,6 +169,10 @@ describe("unified surfaces", () => {
 
       send("tools/call", { name: "gh.getFile", arguments: { repo, path: "package.json", ref: sha } }, 7);
       expect(JSON.parse((await receive(7)).result?.content?.[0]?.text ?? "{}")).toMatchObject({ resolvedRevision: sha, content: manifest });
+      send("tools/call", { name: "gh.getIssue", arguments: { repo, number: 12 } }, 8);
+      expect(JSON.parse((await receive(8)).result?.content?.[0]?.text ?? "{}")).toMatchObject({ repo, number: 12, title: "Track example issue" });
+      send("tools/call", { name: "gh.searchIssues", arguments: { query: "Track", unexpected: true } }, 9);
+      expect((await receive(9)).error).toMatchObject({ code: -32602, message: expect.stringContaining("unexpected") });
       child.stdin.end();
       for (;;) {
         const { done, value } = await responses.next();
@@ -165,7 +181,7 @@ describe("unified surfaces", () => {
       }
       expect(await closed).toEqual([0, null]);
       expect(stderr).toContain("MCP server listening on stdio");
-      expect(frames.filter(({ id }) => id !== undefined)).toHaveLength(7);
+      expect(frames.filter(({ id }) => id !== undefined)).toHaveLength(9);
     } finally {
       child.kill();
     }
@@ -241,6 +257,21 @@ describe("unified surfaces", () => {
       .toMatchObject({ startLine: 2, content: '  "dependencies": { "example-library": "1.2.3" }' });
     expect(await read(["gh", "tree", "--repo", repo, "--ref", sha])).toMatchObject({ paths: ["package.json"], sha });
     expect(await read(["gh", "pr", "--repo", repo, "--number", "7"])).toMatchObject({ number: 7, files: [{ path: "package.json" }] });
+    expect(await read(["gh", "search-issues", "--query", "Track", "--repo", repo, "--max-results", "5"]))
+      .toMatchObject({ results: [{ repo, number: 12, title: "Track example issue" }] });
+    expect(await read(["gh", "issue", "--repo", repo, "--number", "12"]))
+      .toMatchObject({ repo, number: 12, title: "Track example issue" });
+    expect(await read(["gh", "issue", "--input", "-"], { repo, number: 12 }))
+      .toMatchObject({ repo, number: 12, state: "open" });
+    expect(await read(["repo", "map", "--path", source, "--focus-paths", '["index.ts"]', "--query-terms", '["callee"]', "--max-lines", "5"]))
+      .toMatchObject({
+        files: expect.arrayContaining([expect.objectContaining({ path: "index.ts" })]),
+        lines: expect.any(Array),
+      });
+    expect(await read(["repo", "map", "--input", "-"], { path: source, maxTokens: 500 }))
+      .toMatchObject({ files: expect.arrayContaining([expect.objectContaining({ path: "index.ts" })]) });
+    const badMap = await invoke(work, ["repo", "map", "--repo", repo, "--ref", "main"]);
+    expect(badMap.code).toBe(1);
     expect(await read(["repo", "call-graph", "--path", source])).toMatchObject({
       edges: expect.arrayContaining([expect.objectContaining({ caller: expect.objectContaining({ path: "index.ts", name: "caller" }), callee: expect.objectContaining({ path: "index.ts", name: "callee" }) })]),
     });
