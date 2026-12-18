@@ -815,6 +815,32 @@ describe("writePlanArtifact unconfirmed visibility guard", () => {
       } finally {
         db.close();
       }
+
+      // Case C: Multiline source-reference detail emitted before a mid-collection downgrade is also scrubbed.
+      const multiLineProvider = new MockEvidenceProvider();
+      const multilineRun = await runPipeline({ goal: GOAL, provider: multiLineProvider, deterministic: true });
+      const multilineFound = await findImplementations(
+        { brief, mode: "github", noCache: true },
+        {
+          provider: new GitHubEvidenceProvider({ token: "test-token", fetchImpl: makeFlipFetch() }),
+          runs: { loadRun: async () => { throw new Error("unused"); }, saveRun: async () => "" },
+          noCache: true,
+          executeBrief: async (_b, opts) => {
+            // Repository starts unknown/private during collection after emitting a multiline quoted warning.
+            await opts.provider.getFile({ repo, path: "missing.ts", ref: sha }).catch(() => undefined);
+            return {
+              ...multilineRun,
+              providerName: "github",
+              evidenceOrigin: "repository_observation",
+              warnings: [
+                `source reference: ${repo}:package.json (obs_multiline_1) references scripts/flipped-secret.sh (line1\nMULTILINE_SECRET_DETAIL); scheduled within the file-read budget.`,
+              ],
+            } as unknown as ResearchRunV2;
+          },
+        },
+      );
+      expect(multilineFound.warnings.join("\n")).not.toContain("MULTILINE_SECRET_DETAIL");
+      expect(multilineFound.warnings).toContain(`source reference: ${repo}: details omitted for private or unconfirmed-visibility repository.`);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

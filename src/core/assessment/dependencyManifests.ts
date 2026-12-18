@@ -1557,25 +1557,30 @@ const PY_CONTROL_HEADERS = new Set([
   "with",
 ]);
 
-function findMatchHeaderColon(tokens: readonly PyToken[], start: number, end: number): number {
+function classifyMatchHeader(
+  tokens: readonly PyToken[],
+  start: number,
+  end: number,
+): { kind: "header" | "ambiguous"; colonIdx: number } | { kind: "none" } {
   const first = tokens[start];
-  if (!first || first.kind !== "ident" || first.value !== "match" || end - start < 3) {
-    return -1;
+  if (!first || first.sameLineContinuation || first.kind !== "ident" || first.value !== "match" || end - start < 3) {
+    return { kind: "none" };
   }
   const second = tokens[start + 1];
   const last = tokens[end - 1];
   if (!last || last.kind !== "punct" || last.value !== ":" || last.depth !== 0) {
-    return -1;
+    return { kind: "none" };
   }
   if (second?.kind === "punct" && (second.value === "=" || second.value === "+=" || second.value === ":" || second.value === ";" || second.value === ",")) {
-    return -1;
+    return { kind: "none" };
   }
   let pendingLambdaColons = 0;
   for (let cursor = start + 1; cursor < end - 1; cursor += 1) {
     const t = tokens[cursor]!;
     if (t.depth !== 0) continue;
-    if (t.kind === "punct" && (t.value === ";" || t.value === "=" || t.value === "+=")) {
-      return -1;
+    if (t.kind === "punct" && t.value === ":" && tokens[cursor + 1]?.kind === "punct" && tokens[cursor + 1]?.value === "=") {
+      cursor += 1;
+      continue;
     }
     if (t.kind === "ident" && t.value === "lambda") {
       pendingLambdaColons += 1;
@@ -1585,11 +1590,18 @@ function findMatchHeaderColon(tokens: readonly PyToken[], start: number, end: nu
       if (pendingLambdaColons > 0) {
         pendingLambdaColons -= 1;
       } else {
-        return -1;
+        return { kind: "ambiguous", colonIdx: end - 1 };
       }
+      continue;
+    }
+    if (t.kind === "punct" && (t.value === ";" || t.value === "+=" || (t.value === "=" && pendingLambdaColons === 0))) {
+      return { kind: "ambiguous", colonIdx: end - 1 };
     }
   }
-  return end - 1;
+  if (pendingLambdaColons > 0) {
+    return { kind: "ambiguous", colonIdx: end - 1 };
+  }
+  return { kind: "header", colonIdx: end - 1 };
 }
 
 function findCaseHeaderColon(
@@ -1612,22 +1624,23 @@ function findCaseHeaderColon(
   for (let cursor = start + 1; cursor < end; cursor += 1) {
     const t = tokens[cursor]!;
     if (t.depth !== 0) continue;
-    if (t.kind === "punct" && (t.value === ";" || t.value === "=" || t.value === "+=")) {
-      return -1;
+    if (t.kind === "punct" && t.value === ":" && tokens[cursor + 1]?.kind === "punct" && tokens[cursor + 1]?.value === "=") {
+      cursor += 1;
+      continue;
     }
     if (t.kind === "ident" && t.value === "lambda") {
       pendingLambdaColons += 1;
       continue;
     }
     if (t.kind === "punct" && t.value === ":") {
-      if (tokens[cursor + 1]?.kind === "punct" && tokens[cursor + 1]?.value === "=") {
-        continue;
-      }
       if (pendingLambdaColons > 0) {
         pendingLambdaColons -= 1;
         continue;
       }
       return cursor > start + 1 ? cursor : -1;
+    }
+    if (t.kind === "punct" && (t.value === ";" || t.value === "+=" || (t.value === "=" && pendingLambdaColons === 0))) {
+      return -1;
     }
   }
   return -1;
@@ -1663,14 +1676,15 @@ function findHeaderColonIndex(tokens: readonly PyToken[], start: number, end: nu
   for (let cursor = start + 1; cursor < end; cursor += 1) {
     const t = tokens[cursor]!;
     if (t.depth !== 0) continue;
+    if (t.kind === "punct" && t.value === ":" && tokens[cursor + 1]?.kind === "punct" && tokens[cursor + 1]?.value === "=") {
+      cursor += 1;
+      continue;
+    }
     if (t.kind === "ident" && t.value === "lambda") {
       pendingLambdaColons += 1;
       continue;
     }
     if (t.kind === "punct" && t.value === ":") {
-      if (tokens[cursor + 1]?.kind === "punct" && tokens[cursor + 1]?.value === "=") {
-        continue;
-      }
       if (pendingLambdaColons > 0) {
         pendingLambdaColons -= 1;
         continue;
@@ -1679,6 +1693,39 @@ function findHeaderColonIndex(tokens: readonly PyToken[], start: number, end: nu
     }
   }
   return -1;
+}
+
+function collectFromPackagingAliases(
+  tokens: readonly PyToken[],
+  fromIdx: number,
+  end: number,
+  everBoundPackagingAliases: Set<string>,
+): void {
+  if (tokens[fromIdx]?.kind !== "ident" || tokens[fromIdx]?.value !== "from") return;
+  const mod = readPyDottedName(tokens, fromIdx + 1, end);
+  if (!mod || !PACKAGING_SETUP_MODULES.has(mod.name) || tokens[mod.next]?.kind !== "ident" || tokens[mod.next]?.value !== "import") {
+    return;
+  }
+  let cursor = mod.next + 1;
+  const limit = tokens[cursor]?.value === "(" ? findMatchingClose(tokens, cursor) : end;
+  if (tokens[cursor]?.value === "(" && limit !== -1) cursor += 1;
+  while (cursor < limit) {
+    const item = tokens[cursor];
+    if (!item || item.kind !== "ident") {
+      cursor += 1;
+      continue;
+    }
+    const importedName = item.value;
+    cursor += 1;
+    let bound = importedName;
+    if (cursor < limit && tokens[cursor]?.kind === "ident" && tokens[cursor]?.value === "as" && tokens[cursor + 1]?.kind === "ident") {
+      bound = tokens[cursor + 1]!.value;
+      cursor += 2;
+    }
+    if (importedName === "setup") {
+      everBoundPackagingAliases.add(bound);
+    }
+  }
 }
 
 function extractHeaderBoundNames(tokens: readonly PyToken[], start: number, end: number): string[] {
@@ -1833,32 +1880,18 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
         }
       }
     }
-    if (first.kind === "ident" && first.value === "from" && first.indent === 0) {
-      const mod = readPyDottedName(tokens, stmt.start + 1, stmt.end);
-      if (mod && PACKAGING_SETUP_MODULES.has(mod.name) && tokens[mod.next]?.kind === "ident" && tokens[mod.next]?.value === "import") {
-        let cursor = mod.next + 1;
-        const limit = tokens[cursor]?.value === "(" ? findMatchingClose(tokens, cursor) : stmt.end;
-        if (tokens[cursor]?.value === "(" && limit !== -1) cursor += 1;
-        while (cursor < limit) {
-          const item = tokens[cursor];
-          if (!item || item.value === "," || item.value === "*") {
-            cursor += 1;
-            continue;
-          }
-          if (item.kind !== "ident") {
-            cursor += 1;
-            continue;
-          }
-          const importedName = item.value;
+    if (first.kind === "ident" && first.value === "from") {
+      collectFromPackagingAliases(tokens, stmt.start, stmt.end, everBoundPackagingAliases);
+    }
+    for (let cursor = stmt.start + 1; cursor < stmt.end - 1; cursor += 1) {
+      const t = tokens[cursor]!;
+      if (t.depth === 0 && t.kind === "punct" && t.value === ":") {
+        if (tokens[cursor + 1]?.kind === "punct" && tokens[cursor + 1]?.value === "=") {
           cursor += 1;
-          let bound = importedName;
-          if (cursor < limit && tokens[cursor]?.kind === "ident" && tokens[cursor]?.value === "as" && tokens[cursor + 1]?.kind === "ident") {
-            bound = tokens[cursor + 1]!.value;
-            cursor += 2;
-          }
-          if (importedName === "setup") {
-            everBoundPackagingAliases.add(bound);
-          }
+          continue;
+        }
+        if (tokens[cursor + 1]?.kind === "ident" && tokens[cursor + 1]?.value === "from") {
+          collectFromPackagingAliases(tokens, cursor + 1, stmt.end, everBoundPackagingAliases);
         }
       }
     }
@@ -1982,7 +2015,12 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
       tokens[stmt.start + 1]?.kind === "ident" &&
       (tokens[stmt.start + 1]?.value === "for" || tokens[stmt.start + 1]?.value === "with");
     const isMainGuard = isMainGuardHeader(tokens, stmt.start, stmt.end);
-    const matchHeaderColon = findMatchHeaderColon(tokens, stmt.start, stmt.end);
+    const matchHeader = classifyMatchHeader(tokens, stmt.start, stmt.end);
+    const matchHeaderColon = matchHeader.kind === "none" ? -1 : matchHeader.colonIdx;
+    if (matchHeader.kind === "ambiguous") {
+      incompleteCoverage = true;
+      addUnique(limitations, "setup.py contains an ambiguous match header; static inspection cannot determine full dependency coverage.");
+    }
     const caseHeaderColon = findCaseHeaderColon(tokens, stmt.start, stmt.end, matchFrames.at(-1));
     const isOtherControlHeader =
       isAsyncControlHeader ||

@@ -136,6 +136,7 @@ export async function explainRepoPattern(input: unknown, options: ExplainRepoPat
     const rawExplainer = useDeepWiki
       ? (options.deepwikiExplainer ??
         new DeepWikiOrientationExplainer({
+          ...(options.deepwikiEndpoint ? { endpoint: options.deepwikiEndpoint } : {}),
           getVisibility: (ref) => resolveRepoVisibility(ref, options.signal),
         }))
       : undefined;

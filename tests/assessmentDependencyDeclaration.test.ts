@@ -696,12 +696,58 @@ match object():
         pass
 setup(name="x", install_requires=["ghost>=1.0"])
 `,
+      `
+from setuptools import setup
+match chosen := dict:
+    case setup:
+        pass
+setup(name="x", install_requires=["review-probe==1.0"])
+`,
+      `
+from setuptools import setup
+match lambda x=1: x:
+    case setup:
+        pass
+setup(name="x", install_requires=["review-probe==1.0"])
+`,
+      `
+from setuptools import setup
+match a, b := dict:
+    case setup:
+        pass
+setup(name="x", install_requires=["review-probe==1.0"])
+`,
+      `
+from setuptools import setup
+match dict:
+    case setup if y := 1:
+        pass
+setup(name="x", install_requires=["review-probe==1.0"])
+`,
+      `
+from setuptools import setup
+match dict:
+    case setup if lambda a=1: a:
+        pass
+setup(name="x", install_requires=["review-probe==1.0"])
+`,
     ]) {
       const parsedCapture = parseDependencyManifest("setup_py", capturedSetup);
       expect(parsedCapture.entries).toEqual([]);
       expect(parsedCapture.incompleteCoverage).toBe(true);
       expect(dependencyDeclarationAssessor(unfiledClaim("ghost", ">=1.0"), [observation({ path: "setup.py", excerpt: capturedSetup })]).status).toBe("partial");
+      expect(dependencyDeclarationAssessor(unfiledClaim("review-probe", "==1.0"), [observation({ path: "setup.py", excerpt: capturedSetup })]).status).toBe("partial");
     }
+
+    const conditionalSetupAlias = `
+match 1:
+    case 1: from setuptools import setup as configure
+configure(name="x", install_requires=["review-probe==1.0"])
+`;
+    const parsedConditionalAlias = parseDependencyManifest("setup_py", conditionalSetupAlias);
+    expect(parsedConditionalAlias.entries).toEqual([]);
+    expect(parsedConditionalAlias.incompleteCoverage).toBe(true);
+    expect(dependencyDeclarationAssessor(unfiledClaim("review-probe", "==1.0"), [observation({ path: "setup.py", excerpt: conditionalSetupAlias })]).status).toBe("partial");
 
     const capturedVarRebound = `
 from setuptools import setup

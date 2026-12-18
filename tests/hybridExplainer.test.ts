@@ -851,4 +851,115 @@ describe("research.explainRepoPattern (hybrid MCP tool)", () => {
       rmSync(cacheDir, { recursive: true, force: true });
     }
   });
+
+  it("forwards options.deepwikiEndpoint to the default DeepWikiOrientationExplainer instead of mcp.deepwiki.com", async () => {
+    const mcpCalls: Array<{ name: string; arguments: Record<string, unknown> }> = [];
+    const server = createServer(async (incoming, response: ServerResponse) => {
+      let body = "";
+      for await (const chunk of incoming) body += chunk.toString();
+      const parsed = body ? (JSON.parse(body) as { id?: number; method: string; params?: { name: string; arguments: Record<string, unknown> } }) : undefined;
+      if (parsed?.method === "initialize") {
+        response.writeHead(200, { "Content-Type": "application/json" }).end(
+          JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: { protocolVersion: "2025-03-26" } }),
+        );
+        return;
+      }
+      if (parsed?.method === "notifications/initialized") {
+        response.writeHead(202).end();
+        return;
+      }
+      if (incoming.method === "DELETE") {
+        response.writeHead(200).end();
+        return;
+      }
+      if (parsed?.params) {
+        mcpCalls.push(parsed.params);
+        const text =
+          parsed.params.name === "ask_question"
+            ? "Endpoint test answer."
+            : "# Overview\n\nAuth lives in src/auth.ts.";
+        response.writeHead(200, { "Content-Type": "application/json" }).end(
+          JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: { content: [{ type: "text", text }] } }),
+        );
+      }
+    });
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    closeServers.push(
+      () =>
+        new Promise((done, reject) => {
+          server.close((error) => (error ? reject(error) : done()));
+          server.closeAllConnections();
+        }),
+    );
+    const endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`;
+
+    const realFetch = globalThis.fetch;
+    const requestedUrls: string[] = [];
+    vi.stubGlobal("fetch", (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.startsWith("https://mcp.deepwiki.com")) {
+        throw new Error(`Unexpected DeepWiki call to hosted service: ${url}`);
+      }
+      return realFetch(input, init);
+    }) as typeof fetch);
+
+    const sha = "d".repeat(40);
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/repos/example/public-repo")) {
+        return Response.json({
+          full_name: "example/public-repo",
+          owner: { login: "example" },
+          name: "public-repo",
+          default_branch: "main",
+          private: false,
+          visibility: "public",
+        });
+      }
+      if (url.endsWith("/repos/example/public-repo/commits/main")) {
+        return new Response(sha, { status: 200 });
+      }
+      if (url.includes("/repos/example/public-repo/git/trees/")) {
+        return Response.json({ tree: [], truncated: false });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const output = await explainRepoPattern(
+      {
+        featureSpec: spec,
+        repos: ["example/public-repo"],
+        questions: ["How is auth wired?"],
+        mode: "github",
+        preferDeepWiki: true,
+      },
+      {
+        noCache: true,
+        fetchImpl,
+        deepwikiEndpoint: endpoint,
+      },
+    );
+
+    expect(requestedUrls.length).toBeGreaterThan(0);
+    expect(requestedUrls.every((url) => url === endpoint)).toBe(true);
+    expect(mcpCalls).toEqual(
+      expect.arrayContaining([
+        { name: "read_wiki_structure", arguments: { repoName: "example/public-repo" } },
+        { name: "read_wiki_contents", arguments: { repoName: "example/public-repo" } },
+        { name: "ask_question", arguments: { repoName: "example/public-repo", question: "How is auth wired?" } },
+      ]),
+    );
+    expect(output.explanations[0]).toMatchObject({
+      source: "hybrid",
+      answers: [
+        expect.objectContaining({
+          question: "How is auth wired?",
+          answer: "Endpoint test answer.",
+          verified: false,
+        }),
+      ],
+    });
+    expect("confidence" in output.explanations[0]!.answers[0]!).toBe(false);
+  });
 });
