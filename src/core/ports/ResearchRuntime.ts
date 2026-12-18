@@ -103,8 +103,10 @@ export function trackRepoVisibility(provider: EvidenceProvider): {
   const recordWithAliases = (repo: string | undefined, state: RepoVisibilityState | undefined, authoritative = false): void => {
     if (!repo || !state) return;
     record(repo, state, authoritative);
-    for (const alias of aliases.get(repo.toLowerCase()) ?? []) {
-      record(alias, state, authoritative);
+    if (state !== "public") {
+      for (const alias of aliases.get(repo.toLowerCase()) ?? []) {
+        record(alias, state, authoritative);
+      }
     }
   };
   const wrapped = new Proxy(provider, {

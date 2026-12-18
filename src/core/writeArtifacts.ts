@@ -132,8 +132,8 @@ const PRIVATE_EXPLANATION_NOTE =
   "Private or unconfirmed-visibility repository explanation omitted from written artifacts.";
 const PRIVATE_WARNING =
   "Private or unconfirmed-visibility repository source excerpts were omitted from written artifacts.";
-const SOURCE_REF_PREFIX_RE = /^\s*source reference:\s*([^:\s]+)\s*:/i;
-const SOURCE_REF_ANY_RE = /^\s*source reference:/i;
+const SOURCE_REF_PREFIX_RE = /^\s*source reference\s*:\s*([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)\s*:/i;
+const SOURCE_REF_ANY_RE = /^\s*source reference\s*:/i;
 
 function hasExternalOrigin(run: ResearchRun): boolean {
   return (

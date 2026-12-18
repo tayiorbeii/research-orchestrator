@@ -19,7 +19,7 @@ import {
 import { ResearchError } from "../src/core/errors.js";
 import { CacheStorePort } from "../src/core/ports/CacheStore.js";
 import { QuotaCoordinatorPort } from "../src/core/ports/QuotaCoordinator.js";
-import { trackRepoVisibility } from "../src/core/ports/ResearchRuntime.js";
+import { markCachedVisibilityResult, trackRepoVisibility } from "../src/core/ports/ResearchRuntime.js";
 import type { SearchProbe } from "../src/schemas/index.js";
 
 const repo = "example/source";
@@ -541,5 +541,65 @@ describe("cached evidence provider", () => {
 
     await tracked.provider.getFile({ repo: "new/canonical", path: "secret.ts", ref: sha });
     expect(handle.db.prepare("SELECT * FROM public_blobs WHERE LOWER(repo) IN ('old/alias', 'new/canonical')").all()).toHaveLength(0);
+  });
+
+  it("blocks memoized metadata writes, links SQLite metadata aliases, and keeps public confirmation non-transitive", async () => {
+    // 1. Memoized (cached-marked) metadata from inner provider must NOT mark requested or canonical repo public.
+    const inner = mockProvider();
+    vi.spyOn(inner, "getRepoMetadata").mockResolvedValue(
+      markCachedVisibilityResult({ repo: "memo/canonical", owner: "memo", name: "canonical", visibility: "public" }),
+    );
+    vi.spyOn(inner, "getFile").mockResolvedValue({
+      provider: "mock", repo: "memo/canonical", path: "a.ts", ref: sha, resolvedRevision: sha,
+      readStatus: "complete", content: "memoized check content",
+    });
+    const cachedMemo = new CachedEvidenceProvider(inner, cache, quota, { metadataTtlMs: 60_000 });
+    await cachedMemo.getRepoMetadata({ repo: "memo/alias" });
+    await cachedMemo.getFile({ repo: "memo/alias", path: "a.ts", ref: sha });
+    await cachedMemo.getFile({ repo: "memo/canonical", path: "a.ts", ref: sha });
+    expect(handle.db.prepare("SELECT * FROM public_blobs WHERE LOWER(repo) IN ('memo/alias', 'memo/canonical')").all()).toHaveLength(0);
+
+    // 2. SQLite metadata hit registers alias so later failed recheck downgrades live-search-public canonical name.
+    const recheckProvider = mockProvider();
+    const metaSpy = vi.spyOn(recheckProvider, "getRepoMetadata")
+      .mockResolvedValueOnce({ repo: "canon/target", owner: "canon", name: "target", visibility: "public" })
+      .mockRejectedValueOnce(new ResearchError("access_denied", "recheck failed"));
+    vi.spyOn(recheckProvider, "searchCode").mockResolvedValue([
+      { repo: "canon/target", path: "b.ts", probeId: "p1", visibility: "public" },
+    ]);
+    vi.spyOn(recheckProvider, "getFile").mockResolvedValue({
+      provider: "mock", repo: "canon/target", path: "b.ts", ref: sha, resolvedRevision: sha,
+      readStatus: "complete", content: "post-failure content",
+    });
+    const seedSession = new CachedEvidenceProvider(recheckProvider, cache, quota, { metadataTtlMs: 60_000 });
+    await seedSession.getRepoMetadata({ repo: "alias/source" });
+
+    const activeSession = new CachedEvidenceProvider(recheckProvider, cache, quota, { metadataTtlMs: 60_000 });
+    await activeSession.getRepoMetadata({ repo: "alias/source" });
+    await activeSession.searchCode([{ ...probe, id: "p-canon", query: "canon-search" }]);
+    now += 61_000;
+    await expect(activeSession.getRepoMetadata({ repo: "alias/source" })).rejects.toMatchObject({ code: "access_denied" });
+    expect(metaSpy).toHaveBeenCalledTimes(2);
+    await activeSession.getFile({ repo: "canon/target", path: "b.ts", ref: sha });
+    expect(handle.db.prepare("SELECT * FROM public_blobs WHERE LOWER(repo) = 'canon/target'").all()).toHaveLength(0);
+
+    // 3. Historical alias link must NOT propagate new "public" back to previous canonical target.
+    const redirectProvider = mockProvider();
+    vi.spyOn(redirectProvider, "getRepoMetadata")
+      .mockResolvedValueOnce({ repo: "old/canonical", owner: "old", name: "canonical" }) // unknown visibility
+      .mockResolvedValueOnce({ repo: "other/public", owner: "other", name: "public", visibility: "public" });
+    vi.spyOn(redirectProvider, "getFile").mockResolvedValue({
+      provider: "mock", repo: "old/canonical", path: "c.ts", ref: sha, resolvedRevision: sha,
+      readStatus: "complete", content: "old canonical stays unknown",
+    });
+    const redirectCached = new CachedEvidenceProvider(redirectProvider, cache, quota, { metadataTtlMs: 0 });
+    const trackedRedirect = trackRepoVisibility(redirectCached);
+    await trackedRedirect.provider.getRepoMetadata({ repo: "shared/alias" });
+    await trackedRedirect.provider.getRepoMetadata({ repo: "shared/alias" });
+    expect(trackedRedirect.visibility.get("shared/alias")).toBe("public");
+    expect(trackedRedirect.visibility.get("other/public")).toBe("public");
+    expect(trackedRedirect.visibility.get("old/canonical")).toBe("unknown");
+    await trackedRedirect.provider.getFile({ repo: "old/canonical", path: "c.ts", ref: sha });
+    expect(handle.db.prepare("SELECT * FROM public_blobs WHERE LOWER(repo) = 'old/canonical'").all()).toHaveLength(0);
   });
 });

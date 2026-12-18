@@ -171,8 +171,10 @@ export class CachedEvidenceProvider implements EvidenceProvider {
     };
     const key = repo.toLowerCase();
     apply(key);
-    for (const alias of this.repoAliases.get(key) ?? []) {
-      apply(alias);
+    if (state !== "public") {
+      for (const alias of this.repoAliases.get(key) ?? []) {
+        apply(alias);
+      }
     }
   }
 
@@ -272,6 +274,9 @@ export class CachedEvidenceProvider implements EvidenceProvider {
       const cached = await Effect.runPromise(this.cache.getValidator<T | CachedRepoEntry<T>>(key));
       if (cached) {
         const unwrapped = unwrapRepoEntry(cached.value);
+        if (operation === "getRepoMetadata" && unwrapped.value && typeof unwrapped.value === "object" && "repo" in unwrapped.value && typeof unwrapped.value.repo === "string") {
+          this.linkAlias(input.repo, unwrapped.value.repo);
+        }
         const vis = operation === "getRepoMetadata"
           ? this.classifyVisibility(input.repo, unwrapped.value, { storedVisibility: unwrapped.visibility, recordPublic: false })
           : await this.resolveCachedVisibility(input.repo, unwrapped.value, unwrapped.visibility);
@@ -286,15 +291,16 @@ export class CachedEvidenceProvider implements EvidenceProvider {
       throw error;
     }
     const authoritative = operation === "getRepoMetadata";
+    const liveResult = !isCachedVisibilityResult(value);
     const canonicalRepo = authoritative && value && typeof value === "object" && "repo" in value && typeof value.repo === "string"
       ? value.repo
       : undefined;
     if (authoritative) this.linkAlias(input.repo, canonicalRepo);
-    const vis = this.classifyVisibility(input.repo, value, { authoritative: authoritative && !isCachedVisibilityResult(value) });
+    const vis = this.classifyVisibility(input.repo, value, { authoritative: authoritative && liveResult, recordPublic: liveResult });
     if (canonicalRepo && canonicalRepo.toLowerCase() !== input.repo.toLowerCase()) {
-      this.classifyVisibility(canonicalRepo, value, { authoritative: !isCachedVisibilityResult(value) });
+      this.classifyVisibility(canonicalRepo, value, { authoritative: liveResult, recordPublic: liveResult });
     }
-    const allowWrite = (!authoritative || this.metadataTtlMs > 0) && !isCachedVisibilityResult(value);
+    const allowWrite = (!authoritative || this.metadataTtlMs > 0) && liveResult;
     if (allowWrite && this.canPersistVisibility(vis) && cacheable(value)) {
       const stored: CachedRepoEntry<T> = { value, visibility: vis };
       await Effect.runPromise(this.cache.putValidator(key, {

@@ -612,6 +612,8 @@ describe("writePlanArtifact unconfirmed visibility guard", () => {
         warnings: [
           "source reference: acme/private-warn-repo:package.json (external obs 1) references scripts/h1.sh (node ./scripts/h1.sh); scheduled within the file-read budget.",
           "  source reference: acme/private-warn-repo:package.json (external obs (1)) references scripts/h2.sh (node ./scripts/h2.sh (arg)); not read because the repository file-read budget was exhausted.",
+          "  source reference : acme/private-warn-repo : RESTRICTED_WS_COLON",
+          "source reference : malformed-repo : RESTRICTED_MALFORMED_REPO",
           "source reference: acme/private-warn-repo : non-standard warning with RESTRICTED_RAW_WARN",
           "source reference: acme/private-warn-repo:package.json (obs-unparen) references scripts/h4.sh RESTRICTED_UNPAREN_DETAIL; scheduled within the file-read budget.",
           "  source reference: missing-colon RESTRICTED_UNPREFIXED_DETAIL",
@@ -631,6 +633,8 @@ describe("writePlanArtifact unconfirmed visibility guard", () => {
       expect(redactedJson).not.toContain("RESTRICTED_RAW_WARN");
       expect(redactedJson).not.toContain("RESTRICTED_UNPAREN_DETAIL");
       expect(redactedJson).not.toContain("RESTRICTED_UNPREFIXED_DETAIL");
+      expect(redactedJson).not.toContain("RESTRICTED_WS_COLON");
+      expect(redactedJson).not.toContain("RESTRICTED_MALFORMED_REPO");
       expect(redactedJson).toContain("source reference: acme/private-warn-repo: details omitted for private or unconfirmed-visibility repository.");
 
       // Even without repoVisibility (only flaggedPrivate), whitespace-prefixed/spaced warnings still redact.
@@ -640,6 +644,8 @@ describe("writePlanArtifact unconfirmed visibility guard", () => {
       expect(flaggedOnlyJson).not.toContain("node ./scripts/h2.sh");
       expect(flaggedOnlyJson).not.toContain("RESTRICTED_RAW_WARN");
       expect(flaggedOnlyJson).not.toContain("RESTRICTED_UNPREFIXED_DETAIL");
+      expect(flaggedOnlyJson).not.toContain("RESTRICTED_WS_COLON");
+      expect(flaggedOnlyJson).not.toContain("RESTRICTED_MALFORMED_REPO");
 
       const optedInDir = join(root, "opted-in");
       await writePlanArtifact(
