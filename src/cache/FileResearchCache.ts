@@ -1,3 +1,4 @@
+import { decodeSync } from "../schemas/schemaHelpers.js";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ResearchRun } from "../schemas/index.js";
@@ -29,7 +30,7 @@ export class FileResearchCache {
   }
 
   async saveRun(run: ResearchRun): Promise<string> {
-    const completeRun = run.schemaVersion === 2 ? ResearchRunV2Schema.parse(run) : run;
+    const completeRun = run.schemaVersion === 2 ? decodeSync(ResearchRunV2Schema, run) : run;
     const versionedRun = {
       ...completeRun,
       ...("parentRunId" in run && typeof run.parentRunId === "string" ? { parentRunId: run.parentRunId } : {}),
@@ -71,7 +72,7 @@ export class FileResearchCache {
     const version = detectRunVersion(decoded);
     if (version === "unknown") return { status: "unknown_schema_version", message: `Cached run ${runId} has an unknown schema version or envelope.` };
     try {
-      const parsed = version === "v2" ? ResearchRunV2Schema.parse(decoded) : ResearchRunSchema.parse(decoded);
+      const parsed = version === "v2" ? decodeSync(ResearchRunV2Schema, decoded) : decodeSync(ResearchRunSchema, decoded);
       const currentRun = version === "v2" || (version === "v1" && parsed.evidencePolicyVersion === EVIDENCE_POLICY_VERSION);
       // Trust boundary: cache records are engine-written; caller inputs are downgraded at MCP boundaries (§5.5).
       // Legacy normalization is a read-only view; never rewrite original bytes.

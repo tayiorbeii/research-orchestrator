@@ -1,3 +1,4 @@
+import { safeDecodeStrict } from "../src/schemas/schemaHelpers.js";
 import { describe, expect, it } from "vitest";
 import { claimAssessorRegistry, type ClaimSpec } from "../src/core/assessment/types.js";
 import type { SourceObservation } from "../src/schemas/researchContracts.js";
@@ -35,9 +36,9 @@ describe("same-subject quotation targets", () => {
       expect(assess({ ...claim, target: { ...target, path: undefined } }, [source]).status).not.toBe("supported");
       expect(assess({ ...claim, target: { ...target, path: "tests/*.ts" } }, [source]).status).not.toBe("supported");
     }
-    expect(BriefFactSchema.safeParse({ kind: "quotation", signals: ["expect"], claimScope: "tested" }).success).toBe(false);
-    expect(BriefFactSchema.safeParse({ kind: "quotation", path: "tests/*.ts", signals: ["expect"], claimScope: "tested" }).success).toBe(false);
-    expect(BriefFactSchema.safeParse({ kind: "quotation", path: "tests/clock.test.ts", signals: ["expect"], claimScope: "tested" }).success).toBe(true);
+    expect(safeDecodeStrict(BriefFactSchema, { kind: "quotation", signals: ["expect"], claimScope: "tested" })._tag).toBe("Failure");
+    expect(safeDecodeStrict(BriefFactSchema, { kind: "quotation", path: "tests/*.ts", signals: ["expect"], claimScope: "tested" })._tag).toBe("Failure");
+    expect(safeDecodeStrict(BriefFactSchema, { kind: "quotation", path: "tests/clock.test.ts", signals: ["expect"], claimScope: "tested" })._tag).toBe("Success");
     expect(assess({ ...claim, target: { kind: "quotation", path: "src/auth.ts", signals: ["auth"], claimScope: "tested" } }, [observation("runtime", "auth()")]).status).not.toBe("supported");
   });
 

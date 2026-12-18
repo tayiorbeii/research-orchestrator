@@ -1,3 +1,5 @@
+import { Schema } from "effect";
+import { decodeStrictSync, decodeSync } from "../../schemas/schemaHelpers.js";
 import { DEFAULT_BRIEF_BUDGETS, ResearchBriefSchema, type ResearchBrief, type VocabularyTerm } from "../../schemas/researchBrief.js";
 import { extractKeyTerms } from "../knowledge.js";
 import { anchoredProbeTerms, hasStructuralSignal, isDistinctiveAnchor, isDistinctiveVocabularyTerm } from "./probeTerms.js";
@@ -13,7 +15,7 @@ const TASK_WORDS = new Set([
 
 /** Conservative adapter for the legacy `find --goal` input. */
 export function draftBriefFromGoal(goal: string, hints?: Partial<ResearchBrief>): ResearchBrief {
-  const cleanGoal = goal.trim();
+  const cleanGoal = decodeSync(Schema.Trim, goal);
   const clauses = splitSubtopics(cleanGoal);
   const extracted = extractKeyTerms(cleanGoal, 128).filter((term) => !TASK_WORDS.has(term.toLowerCase()));
   const uniqueTerms = dedupe(extracted);
@@ -74,7 +76,7 @@ export function draftBriefFromGoal(goal: string, hints?: Partial<ResearchBrief>)
       remainingAllowance: Math.max(0, (hints?.budgets?.reconnaissanceReads ?? DEFAULT_BRIEF_BUDGETS.reconnaissanceReads) - (hints?.lookupOutcomes?.length ?? 0)),
     }))
     : [];
-  return ResearchBriefSchema.parse({
+  return decodeStrictSync(ResearchBriefSchema, {
     id: hints?.id ?? `goal-${slug(cleanGoal).slice(0, 48) || "request"}`,
     revision: hints?.revision ?? 1,
     goal: cleanGoal,

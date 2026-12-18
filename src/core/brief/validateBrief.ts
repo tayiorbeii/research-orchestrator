@@ -1,3 +1,4 @@
+import { extractSchemaIssues, safeDecodeStrict } from "../../schemas/schemaHelpers.js";
 import {
   DEFAULT_BRIEF_BUDGETS,
   ResearchBriefSchema,
@@ -16,15 +17,15 @@ const untrustedKeys = new Set([
 export function validateBrief(input: unknown): { brief: ResearchBrief; issues: BriefIssue[] } {
   const issues: BriefIssue[] = [];
   const sanitized = stripCallerEvidenceLabels(input, issues);
-  const parsed = ResearchBriefSchema.safeParse(sanitized);
-  if (!parsed.success) {
-    for (const issue of parsed.error.issues) {
-      issues.push({ code: `invalid_${issue.code}`, path: issue.path as (string | number)[], message: issue.message });
+  const parsed = safeDecodeStrict(ResearchBriefSchema, sanitized);
+  if (parsed._tag === "Failure") {
+    for (const issue of extractSchemaIssues(parsed.failure)) {
+      issues.push({ code: `invalid_${issue.code}`, path: issue.path, message: issue.message });
     }
     return { brief: invalidBrief(input), issues };
   }
 
-  const brief = parsed.data;
+  const brief = parsed.success;
   brief.vocabulary = brief.vocabulary.map((term, index) => {
     if (term.status === "observed" && !term.sourceRefs?.length) {
       issues.push({ code: "observed_term_missing_source", path: ["vocabulary", index, "status"], message: `Term ${term.id} was downgraded because observed terms require sourceRefs.` });

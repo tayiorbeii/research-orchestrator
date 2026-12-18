@@ -1,34 +1,29 @@
-import { z } from "zod";
-import { EvidenceAnchorSchema, ResearchRunSchema, type ResearchRun } from "../../schemas/index.js";
+import { Schema } from "effect";
+import { decodeStrictSync, mutableArray, mutableStruct, optional } from "../../schemas/schemaHelpers.js";
+import { EvidenceAnchorSchema, ResearchRunSchema, ResearchRunV2Schema, type ResearchRun } from "../../schemas/index.js";
 import { writeArtifacts } from "../../core/writeArtifacts.js";
 import { FileResearchCache } from "../../cache/FileResearchCache.js";
 import { ResearchError } from "../../core/errors.js";
 import { LEGACY_EVIDENCE_POLICY_VERSION, downgradeImportedAnchor, downgradeImportedScore } from "../../core/evidencePolicy.js";
 import { deriveCoverage } from "../../core/assessment/coverage.js";
 
-export const writePlanArtifactInputShape = {
-  runId: z.string().optional().describe("Id of a cached research run."),
-  researchRun: ResearchRunSchema.optional().describe("Inline research run (overrides runId)."),
-  evidence: z.array(EvidenceAnchorSchema).optional(),
-  outDir: z.string().min(1),
-  formats: z
-    .array(z.enum(["research_md", "plan_md", "evidence_json", "checklist_md"]))
-    .optional(),
-  targetProject: z
-    .object({
-      stack: z.array(z.string()).optional(),
-      constraints: z.array(z.string()).optional(),
-      existingFiles: z.array(z.string()).optional(),
-    })
-    .optional(),
-};
-
-const InputSchema = z.object(writePlanArtifactInputShape);
-export type WritePlanArtifactInput = z.infer<typeof InputSchema>;
+export const writePlanArtifactInputSchema = mutableStruct({
+  runId: optional(Schema.String).annotate({ description: "Id of a cached research run." }),
+  researchRun: optional(Schema.Union([ResearchRunV2Schema, ResearchRunSchema])).annotate({ description: "Inline research run (overrides runId)." }),
+  evidence: optional(mutableArray(EvidenceAnchorSchema)),
+  outDir: Schema.NonEmptyString,
+  formats: optional(mutableArray(Schema.Literals(["research_md", "plan_md", "evidence_json", "checklist_md"]))),
+  targetProject: optional(mutableStruct({
+    stack: optional(mutableArray(Schema.String)),
+    constraints: optional(mutableArray(Schema.String)),
+    existingFiles: optional(mutableArray(Schema.String)),
+  })),
+});
+export type WritePlanArtifactInput = Schema.Schema.Type<typeof writePlanArtifactInputSchema>;
 
 /** research.writePlanArtifact — write markdown/JSON artifacts from a run. */
-export async function writePlanArtifact(input: WritePlanArtifactInput) {
-  const parsed = InputSchema.parse(input);
+export async function writePlanArtifact(input: unknown) {
+  const parsed = decodeStrictSync(writePlanArtifactInputSchema, input);
 
   let run = parsed.researchRun
     ? downgradeInlineRun(parsed.researchRun)

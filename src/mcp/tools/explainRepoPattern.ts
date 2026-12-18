@@ -1,4 +1,5 @@
-import { z } from "zod";
+import { Schema } from "effect";
+import { Integer, JsNumber, decodeStrictSync, mutableArray, mutableStruct, optional } from "../../schemas/schemaHelpers.js";
 import { FeatureSpecSchema, type RepoPatternExplanation, type CandidateRepo, type ScoredCandidate, type RepoExplanationResult, type ResearchRunV2 } from "../../schemas/index.js";
 import { extractPattern } from "../../core/extractPattern.js";
 import { scoreCandidate } from "../../core/scoreCandidate.js";
@@ -11,24 +12,20 @@ import { FileResearchCache } from "../../cache/FileResearchCache.js";
 import { deriveCoverage } from "../../core/assessment/coverage.js";
 import type { SourceObservation } from "../../schemas/researchContracts.js";
 
-export const explainRepoPatternInputShape = {
+export const explainRepoPatternInputSchema = mutableStruct({
   featureSpec: FeatureSpecSchema,
-  repos: z.array(z.string().min(1)).min(1),
-  questions: z.array(z.string()).optional(),
-  preferDeepWiki: z.boolean().optional(),
-  fallbackToOctocode: z.boolean().optional(),
-  freshnessPolicy: z
-    .object({
-      maxAgeDays: z.number().positive().optional(),
-      requireCommitCheck: z.boolean().optional(),
-    })
-    .optional(),
-  maxFiles: z.number().int().positive().optional(),
-  mode: z.enum(["mock", "octocode", "hybrid"]).optional(),
-};
-
-const InputSchema = z.object(explainRepoPatternInputShape);
-export type ExplainRepoPatternInput = z.infer<typeof InputSchema>;
+  repos: mutableArray(Schema.NonEmptyString).check(Schema.isMinLength(1)),
+  questions: optional(mutableArray(Schema.String)),
+  preferDeepWiki: optional(Schema.Boolean),
+  fallbackToOctocode: optional(Schema.Boolean),
+  freshnessPolicy: optional(mutableStruct({
+    maxAgeDays: optional(JsNumber.check(Schema.isGreaterThan(0))),
+    requireCommitCheck: optional(Schema.Boolean),
+  })),
+  maxFiles: optional(Integer.check(Schema.isGreaterThan(0))),
+  mode: optional(Schema.Literals(["mock", "octocode", "hybrid"])),
+});
+export type ExplainRepoPatternInput = Schema.Schema.Type<typeof explainRepoPatternInputSchema>;
 
 /**
  * research.explainRepoPattern — answer implementation questions for selected
@@ -36,8 +33,8 @@ export type ExplainRepoPatternInput = z.infer<typeof InputSchema>;
  * is configured), while every free-form answer remains unverified. Read
  * excerpts support only narrow statements about what a source says.
  */
-export async function explainRepoPattern(input: ExplainRepoPatternInput) {
-  const parsed = InputSchema.parse(input);
+export async function explainRepoPattern(input: unknown) {
+  const parsed = decodeStrictSync(explainRepoPatternInputSchema, input);
   const warnings: string[] = [];
   const explanations: RepoPatternExplanation[] = [];
   const explanationResults: RepoExplanationResult[] = [];

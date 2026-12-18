@@ -1,3 +1,4 @@
+import { decodeStrictSync, decodeSync, safeDecode, safeDecodeStrict } from "../src/schemas/schemaHelpers.js";
 import { readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
 import {
@@ -21,29 +22,29 @@ const ledger = { limits: { maxQuestions: 6, queryUnits: 16, reconnaissanceReads:
 
 describe("Phase 3 contracts", () => {
   it("keeps the legacy probe shape and accepts the needs_input brief", () => {
-    expect(SearchProbeSchema.parse({ id: "old", kind: "high_precision", query: "auth", rationale: "legacy" }).id).toBe("old");
-    expect(ResearchBriefSchema.parse(brief).readiness.status).toBe("needs_input");
-    expect(BriefReadinessSchema.parse(brief.readiness).status).toBe("needs_input");
+    expect(decodeSync(SearchProbeSchema, { id: "old", kind: "high_precision", query: "auth", rationale: "legacy" }).id).toBe("old");
+    expect(decodeStrictSync(ResearchBriefSchema, brief).readiness.status).toBe("needs_input");
+    expect(decodeStrictSync(BriefReadinessSchema, brief.readiness).status).toBe("needs_input");
   });
 
-  it("keeps each new Zod contract aligned with its JSON Schema sample", async () => {
+  it("keeps each new Effect contract aligned with its JSON Schema sample", async () => {
     const files = ["research_brief.schema.json", "vocabulary_term.schema.json", "search_probe_v2.schema.json", "probe_outcome.schema.json", "budget_ledger.schema.json"];
     const docs = new Map<string, Record<string, unknown>>();
     for (const file of files) docs.set(file, JSON.parse(await readFile(new URL(`../schemas/${file}`, import.meta.url), "utf8")) as Record<string, unknown>);
     const vocabulary = brief.vocabulary[0];
     const samples: Array<[string, unknown, (value: unknown) => boolean]> = [
-      ["research_brief.schema.json", brief, (v) => ResearchBriefSchema.safeParse(v).success],
-      ["vocabulary_term.schema.json", vocabulary, (v) => VocabularyTermSchema.safeParse(v).success],
-      ["search_probe_v2.schema.json", probe, (v) => SearchProbeV2Schema.safeParse(v).success],
-      ["probe_outcome.schema.json", outcome, (v) => ProbeOutcomeSchema.safeParse(v).success],
-      ["budget_ledger.schema.json", ledger, (v) => BudgetLedgerSchema.safeParse(v).success],
+      ["research_brief.schema.json", brief, (v) => safeDecodeStrict(ResearchBriefSchema, v)._tag === "Success"],
+      ["vocabulary_term.schema.json", vocabulary, (v) => safeDecodeStrict(VocabularyTermSchema, v)._tag === "Success"],
+      ["search_probe_v2.schema.json", probe, (v) => safeDecode(SearchProbeV2Schema, v)._tag === "Success"],
+      ["probe_outcome.schema.json", outcome, (v) => safeDecode(ProbeOutcomeSchema, v)._tag === "Success"],
+      ["budget_ledger.schema.json", ledger, (v) => safeDecode(BudgetLedgerSchema, v)._tag === "Success"],
     ];
-    for (const [file, value, zod] of samples) {
-      expect(zod(value), `${file} Zod`).toBe(true);
+    for (const [file, value, decode] of samples) {
+      expect(decode(value), `${file} Effect`).toBe(true);
       expect(matches(docs.get(file)!, value, docs), `${file} JSON Schema`).toBe(true);
     }
     expect(matches(docs.get("research_brief.schema.json")!, { ...brief, readiness: { status: "ready" } }, docs)).toBe(true);
-    expect(ResearchBriefSchema.safeParse({ ...brief, readiness: { status: "ready" } }).success).toBe(true);
+    expect(safeDecodeStrict(ResearchBriefSchema, { ...brief, readiness: { status: "ready" } })._tag).toBe("Success");
   });
 });
 

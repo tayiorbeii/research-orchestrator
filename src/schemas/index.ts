@@ -8,3 +8,4 @@ export * from "./researchContracts.js";
 export * from "./researchBrief.js";
 export * from "./searchProbeV2.js";
 export * from "./planArtifact.js";
+export { decodeStrictSync, decodeSync, extractSchemaIssues, safeDecodeStrict, safeDecode, toStrictJsonSchema } from "./schemaHelpers.js";

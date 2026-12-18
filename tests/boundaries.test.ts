@@ -39,12 +39,12 @@ it("reports source locations for forbidden imports, re-exports, and type queries
       'import { run } from "./other.js";',
       'import { core } from "./../core/ports.js";',
       'const external = import("acorn");',
-      'import type { z } from "zod";',
+      'import type { Schema } from "external-schema";',
     ].join("\n"));
     expect(checkBoundaries(root)).toEqual([
       'src/capability/tool.ts:5: capability cannot import "./../core/ports.js"',
       'src/capability/tool.ts:6: capability cannot import "acorn"',
-      'src/capability/tool.ts:7: capability cannot import "zod"',
+      'src/capability/tool.ts:7: capability cannot import "external-schema"',
       'src/core/wrong.ts:1: core cannot import "../adapters/provider.js"',
       'src/core/wrong.ts:2: core cannot import "../surfaces/cli.js"',
       'src/core/wrong.ts:3: core cannot import "node:sqlite"',

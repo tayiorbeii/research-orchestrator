@@ -1,4 +1,5 @@
-import { z } from "zod";
+import { Schema } from "effect";
+import { Integer, JsNumber, decodeStrictSync, mutableArray, mutableStruct, optional } from "../../schemas/schemaHelpers.js";
 import { executeBrief } from "../../core/brief/executeBrief.js";
 import { draftBriefFromGoal } from "../../core/brief/draftBriefFromGoal.js";
 import { validateBrief } from "../../core/brief/validateBrief.js";
@@ -12,31 +13,38 @@ import { FileResearchCache } from "../../cache/FileResearchCache.js";
 import type { ResearchRunV2 } from "../../schemas/researchRun.js";
 import { LIVE_DEFAULT_MAX_CANDIDATES, resolveRunBudgets } from "../../core/brief/runBudgets.js";
 
-export const findImplementationsInputShape = {
-  goal: z.string().min(1).optional().describe("High-level research goal; adapted to the same brief engine."),
-  brief: ResearchBriefSchema.optional(),
-  resumeRunId: z.string().min(1).optional(),
-  budgetOverrides: z.object({ maxQuestions: z.number().int().nonnegative().optional(), queryUnits: z.number().int().nonnegative().optional(), reconnaissanceReads: z.number().int().nonnegative().optional(), fileReads: z.number().int().nonnegative().optional(), fileReadsPerRepo: z.number().int().nonnegative().optional(), refinementRounds: z.number().int().nonnegative().optional(), refinementProbes: z.number().int().nonnegative().optional(), deadlineMs: z.number().int().positive().optional() }).optional().describe("Explicitly requested budget changes applied to the supplied or drafted brief. Live modes default deadlineMs to 30 minutes."),
-  stack: z.array(z.string()).optional(),
-  mustHave: z.array(z.string()).optional(),
-  shouldHave: z.array(z.string()).optional(),
-  exclude: z.array(z.string()).optional(),
-  language: z.string().optional(),
-  maxCandidates: z.number().int().positive().optional(),
-  maxReposToProve: z.number().int().positive().optional(),
-  mode: z.enum(["mock", "octocode", "github", "hybrid"]).optional().describe("Evidence provider mode; defaults to mock."),
-  pinRevisions: z.boolean().optional().describe("In octocode/hybrid mode, pin each repository to a commit SHA through the GitHub token so observations bind to immutable revisions."),
-  deepwiki: z
-    .object({
-      enabled: z.boolean().optional(),
-      maxAgeDays: z.number().optional(),
-      fallbackToOctocode: z.boolean().optional(),
-    })
-    .optional(),
-};
-
-const InputSchema = z.object(findImplementationsInputShape).refine((input) => Boolean(input.brief) !== Boolean(input.goal), "Provide exactly one of brief or goal.");
-export type FindImplementationsInput = z.infer<typeof InputSchema>;
+export const findImplementationsInputSchema = mutableStruct({
+  goal: optional(Schema.NonEmptyString).annotate({ description: "High-level research goal; adapted to the same brief engine." }),
+  brief: optional(ResearchBriefSchema),
+  resumeRunId: optional(Schema.NonEmptyString),
+  budgetOverrides: optional(mutableStruct({
+    maxQuestions: optional(Integer.check(Schema.isGreaterThanOrEqualTo(0))),
+    queryUnits: optional(Integer.check(Schema.isGreaterThanOrEqualTo(0))),
+    reconnaissanceReads: optional(Integer.check(Schema.isGreaterThanOrEqualTo(0))),
+    fileReads: optional(Integer.check(Schema.isGreaterThanOrEqualTo(0))),
+    fileReadsPerRepo: optional(Integer.check(Schema.isGreaterThanOrEqualTo(0))),
+    refinementRounds: optional(Integer.check(Schema.isGreaterThanOrEqualTo(0))),
+    refinementProbes: optional(Integer.check(Schema.isGreaterThanOrEqualTo(0))),
+    deadlineMs: optional(Integer.check(Schema.isGreaterThan(0))),
+  })).annotate({ description: "Explicitly requested budget changes applied to the supplied or drafted brief. Live modes default deadlineMs to 30 minutes." }),
+  stack: optional(mutableArray(Schema.String)),
+  mustHave: optional(mutableArray(Schema.String)),
+  shouldHave: optional(mutableArray(Schema.String)),
+  exclude: optional(mutableArray(Schema.String)),
+  language: optional(Schema.String),
+  maxCandidates: optional(Integer.check(Schema.isGreaterThan(0))),
+  maxReposToProve: optional(Integer.check(Schema.isGreaterThan(0))),
+  mode: optional(Schema.Literals(["mock", "octocode", "github", "hybrid"])).annotate({ description: "Evidence provider mode; defaults to mock." }),
+  pinRevisions: optional(Schema.Boolean).annotate({ description: "In octocode/hybrid mode, pin each repository to a commit SHA through the GitHub token so observations bind to immutable revisions." }),
+  deepwiki: optional(mutableStruct({
+    enabled: optional(Schema.Boolean),
+    maxAgeDays: optional(JsNumber),
+    fallbackToOctocode: optional(Schema.Boolean),
+  })),
+}).check(Schema.makeFilter((input) =>
+  Boolean(input.brief) !== Boolean(input.goal) || "Provide exactly one of brief or goal.",
+));
+export type FindImplementationsInput = Schema.Schema.Type<typeof findImplementationsInputSchema>;
 
 export async function resolveProvider(mode: string | undefined, options: { pinRevisions?: boolean } = {}): Promise<EvidenceProvider> {
   switch (mode ?? "mock") {
@@ -63,12 +71,12 @@ export async function resolveProvider(mode: string | undefined, options: { pinRe
 }
 
 /** research.findImplementations — find, score, and prove candidate repos. */
-export async function findImplementations(input: FindImplementationsInput, deps: {
+export async function findImplementations(input: unknown, deps: {
   executeBrief?: typeof executeBrief;
   draftBriefFromGoal?: typeof draftBriefFromGoal;
   validateBrief?: typeof validateBrief;
 } = {}) {
-  const parsed = InputSchema.parse(input);
+  const parsed = decodeStrictSync(findImplementationsInputSchema, input);
   const provider = await resolveProvider(parsed.mode, { pinRevisions: parsed.pinRevisions });
   let resumeLedger;
   let resumeRun: ResearchRunV2 | undefined;

@@ -1,3 +1,4 @@
+import { decodeSync, safeDecode } from "../src/schemas/schemaHelpers.js";
 import { readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
 import {
@@ -65,8 +66,8 @@ describe("Phase 2 contract schemas", () => {
     ["run_outcome", RunOutcomeSchema, { status: "complete", reasons: [] }],
     ["candidate_state", CandidateStateSchema, { repo: "acme/app", state: "eligible" }],
     ["repo_explanation_result", RepoExplanationResultSchema, { repo: "acme/app", status: "failed", error: "Unavailable" }],
-  ])("keeps %s Zod and JSON Schema contracts aligned", async (name, zodSchema, value) => {
-    const parsed = zodSchema.parse(value);
+  ])("keeps %s Effect and JSON Schema contracts aligned", async (name, runtimeSchema, value) => {
+    const parsed = decodeSync(runtimeSchema, value);
     expect(parsed).toEqual(value);
     expect(conforms(await jsonSchema(name), value)).toBe(true);
     expect(conforms(await jsonSchema(name), {})).toBe(false);
@@ -86,13 +87,13 @@ describe("Phase 2 contract schemas", () => {
       candidateStates: [], explanationResults: [],
     };
     expect(detectRunVersion(run)).toBe("v2");
-    expect(ResearchRunSchema.parse(run)).toMatchObject({ schemaVersion: 2, selectedRepos: legacy.selectedRepos });
-    expect(ResearchRunV2Schema.parse(run)).toMatchObject({ schemaVersion: 2 });
-    expect(ResearchRunV2Schema.parse({ ...run, parentRunId: "parent-run" })).toMatchObject({ parentRunId: "parent-run" });
-    expect(ResearchRunV2Schema.safeParse({ ...run, parentRunId: 42 }).success).toBe(false);
+    expect(decodeSync(ResearchRunSchema, run)).toMatchObject({ schemaVersion: 2, selectedRepos: legacy.selectedRepos });
+    expect(decodeSync(ResearchRunV2Schema, run)).toMatchObject({ schemaVersion: 2 });
+    expect(decodeSync(ResearchRunV2Schema, { ...run, parentRunId: "parent-run" })).toMatchObject({ parentRunId: "parent-run" });
+    expect(safeDecode(ResearchRunV2Schema, { ...run, parentRunId: 42 })._tag).toBe("Failure");
     expect(conforms(await jsonSchema("research_run"), run)).toBe(true);
     expect(conforms(await jsonSchema("research_run"), { ...run, parentRunId: "parent-run" })).toBe(true);
-    expect(() => ResearchRunSchema.parse({ ...run, coverage: undefined })).toThrow();
+    expect(() => decodeSync(ResearchRunSchema, { ...run, coverage: undefined })).toThrow();
   });
 
   it("assesses only exact quotations from the same repository and revision", () => {

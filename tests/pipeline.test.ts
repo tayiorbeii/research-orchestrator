@@ -1,3 +1,4 @@
+import { decodeSync, safeDecode } from "../src/schemas/schemaHelpers.js";
 import { describe, expect, it } from "vitest";
 import { runAnchors, runPipeline } from "../src/core/pipeline.js";
 import { MockEvidenceProvider } from "../src/adapters/MockEvidenceProvider.js";
@@ -22,8 +23,8 @@ describe("runPipeline (mock goal adapter)", () => {
       deterministic: true,
     });
 
-    expect(() => ResearchRunSchema.parse(run)).not.toThrow();
-    expect(() => ResearchRunV2Schema.parse(run)).not.toThrow();
+    expect(() => decodeSync(ResearchRunSchema, run)).not.toThrow();
+    expect(() => decodeSync(ResearchRunV2Schema, run)).not.toThrow();
     expect(run.featureSpec.featureKey).toBe("next-convex-magic-link-auth");
     // Goal words are alternative leads: one fact each under an "any" obligation.
     expect(run.brief?.questions[0]?.obligations[0]?.combine).toBe("any");
@@ -78,8 +79,8 @@ describe("runPipeline (mock goal adapter)", () => {
       limits: { maxQuestions: 6, queryUnits: 16, reconnaissanceReads: 4, fileReads: 48, fileReadsPerRepo: 12, refinementRounds: 1, refinementProbes: 4, deadlineMs: 60000 },
       consumed: { queryUnits: 0, rpcCount: 0, reconnaissanceReads: 0, fileReads: 0, fileReadsByRepo: {}, refinementRounds: 0, refinementProbes: 0 }, cancelled: false,
     };
-    expect(ResearchRunV2Schema.safeParse({ ...run, brief, probeOutcomes: [], budgetLedger }).success).toBe(true);
-    expect(ResearchRunV2Schema.safeParse({ ...run, brief, probeOutcomes: [], budgetLedger: undefined }).success).toBe(false);
+    expect(safeDecode(ResearchRunV2Schema, { ...run, brief, probeOutcomes: [], budgetLedger })._tag).toBe("Success");
+    expect(safeDecode(ResearchRunV2Schema, { ...run, brief, probeOutcomes: [], budgetLedger: undefined })._tag).toBe("Failure");
   });
 
   it("declares adapter search capabilities from the queries each adapter sends", () => {

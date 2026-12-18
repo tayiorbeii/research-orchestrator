@@ -1,4 +1,5 @@
-import { z } from "zod";
+import { Schema } from "effect";
+import { decodeStrictSync, mutableArray, mutableStruct, optional } from "../../schemas/schemaHelpers.js";
 import { draftBriefFromGoal } from "../../core/brief/draftBriefFromGoal.js";
 import { validateBrief } from "../../core/brief/validateBrief.js";
 import { ResearchBriefSchema } from "../../schemas/researchBrief.js";
@@ -7,25 +8,27 @@ import type { BriefIssue } from "../../core/brief/validateBrief.js";
 import { reviseBrief } from "../../core/brief/reviseBrief.js";
 import { addLocalArtifactFingerprints } from "../../core/brief/localArtifacts.js";
 
-export const planResearchInputShape = {
-  goal: z.string().min(1).optional(),
-  brief: ResearchBriefSchema.optional(),
-  request: z.record(z.unknown()).optional().describe("Optional question, vocabulary, seed, and source-policy hints."),
-  submission: z.object({
-    terms: z.array(z.unknown()),
-    lookupOutcomes: z.array(z.unknown()),
-    questions: z.array(z.object({ id: z.string(), statement: z.string() }).strict()).optional(),
-  }).strict().optional().describe("Host lookup results to apply as a new brief revision."),
-};
-const InputSchema = z.object(planResearchInputShape).refine((input) => Boolean(input.brief) !== Boolean(input.goal), "Provide exactly one of goal or brief.").refine((input) => !input.submission || Boolean(input.brief), "submission requires brief.");
-export type PlanResearchInput = z.infer<typeof InputSchema>;
+export const planResearchInputSchema = mutableStruct({
+  goal: optional(Schema.NonEmptyString),
+  brief: optional(ResearchBriefSchema),
+  request: optional(Schema.Record(Schema.String, Schema.Unknown)).annotate({ description: "Optional question, vocabulary, seed, and source-policy hints." }),
+  submission: optional(mutableStruct({
+    terms: mutableArray(Schema.Unknown),
+    lookupOutcomes: mutableArray(Schema.Unknown),
+    questions: optional(mutableArray(mutableStruct({ id: Schema.String, statement: Schema.String }))),
+  })).annotate({ description: "Host lookup results to apply as a new brief revision." }),
+}).check(
+  Schema.makeFilter((input) => Boolean(input.brief) !== Boolean(input.goal) || "Provide exactly one of goal or brief."),
+  Schema.makeFilter((input) => !input.submission || Boolean(input.brief) || "submission requires brief."),
+);
+export type PlanResearchInput = Schema.Schema.Type<typeof planResearchInputSchema>;
 
 /** research.planResearch — return a draft or validated brief without executing provider research. */
-export async function planResearch(input: PlanResearchInput, deps: {
+export async function planResearch(input: unknown, deps: {
   draftBriefFromGoal?: typeof draftBriefFromGoal;
   validateBrief?: typeof validateBrief;
 } = {}) {
-  const parsed = InputSchema.parse(input);
+  const parsed = decodeStrictSync(planResearchInputSchema, input);
   if (parsed.brief && parsed.submission) {
     const result = reviseBrief(parsed.brief, parsed.submission);
     return { brief: result.brief, readiness: result.brief.readiness, needs: result.brief.lookupNeeds ?? [], issues: result.issues, researchPerformed: false };

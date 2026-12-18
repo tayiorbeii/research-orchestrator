@@ -1,21 +1,22 @@
-import { z } from "zod";
+import { Schema } from "effect";
+import { mutableArray, mutableStruct, optional, withDefault } from "./schemaHelpers.js";
 import { EvidenceAnchorSchema } from "./evidenceAnchor.js";
 
 /** Mirrors schemas/plan_artifact.schema.json. */
-export const PlanArtifactSchema = z.object({
-  feature: z.string().min(1),
-  summary: z.string().optional(),
-  files: z.array(
-    z.object({
-      path: z.string().min(1),
-      role: z.string().min(1),
-      action: z.enum(["create", "modify", "inspect", "delete"]).optional(),
+export const PlanArtifactSchema = mutableStruct({
+  feature: Schema.NonEmptyString,
+  summary: optional(Schema.String),
+  files: mutableArray(
+    mutableStruct({
+      path: Schema.NonEmptyString,
+      role: Schema.NonEmptyString,
+      action: optional(Schema.Literals(["create", "modify", "inspect", "delete"])),
     }),
   ),
-  implementationSteps: z.array(z.string()),
-  environmentVariables: z.array(z.string()).default([]),
-  tests: z.array(z.string()).default([]),
-  risks: z.array(z.string()).default([]),
-  evidence: z.array(EvidenceAnchorSchema),
+  implementationSteps: mutableArray(Schema.String),
+  environmentVariables: withDefault(mutableArray(Schema.String), []),
+  tests: withDefault(mutableArray(Schema.String), []),
+  risks: withDefault(mutableArray(Schema.String), []),
+  evidence: mutableArray(EvidenceAnchorSchema),
 });
-export type PlanArtifact = z.infer<typeof PlanArtifactSchema>;
+export type PlanArtifact = Schema.Schema.Type<typeof PlanArtifactSchema>;

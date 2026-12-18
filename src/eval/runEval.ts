@@ -1,3 +1,4 @@
+import { safeDecode } from "../schemas/schemaHelpers.js";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { MockEvidenceProvider } from "../adapters/MockEvidenceProvider.js";
@@ -144,8 +145,8 @@ function legacyLosses(run: ResearchRunV2): { count: number; fields: string[] } {
     candidates: run.candidates, scoredCandidates: run.scoredCandidates, selectedRepos: run.selectedRepos,
     explanations: run.explanations, artifacts: run.artifacts, warnings: run.warnings,
   };
-  const parsed = ResearchRunSchema.safeParse(projection);
-  if (!parsed.success || detectRunVersion(projection) !== "v1") return { count: 1, fields: ["legacy_projection_invalid"] };
+  const parsed = safeDecode(ResearchRunSchema, projection);
+  if (parsed._tag === "Failure" || detectRunVersion(projection) !== "v1") return { count: 1, fields: ["legacy_projection_invalid"] };
   const v2Values: Record<string, unknown> = {
     evidencePolicyVersion: run.evidencePolicyVersion, evidenceOrigin: run.evidenceOrigin, observations: run.observations,
     assessments: run.assessments, coverage: run.coverage, outcome: run.outcome, candidateStates: run.candidateStates,

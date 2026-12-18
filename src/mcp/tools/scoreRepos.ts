@@ -1,4 +1,5 @@
-import { z } from "zod";
+import { Schema } from "effect";
+import { decodeStrictSync, mutableArray, mutableStruct, optional } from "../../schemas/schemaHelpers.js";
 import {
   CandidateRepoSchema,
   EvidenceAnchorSchema,
@@ -7,22 +8,18 @@ import {
 import { scoreCandidate } from "../../core/scoreCandidate.js";
 import { downgradeImportedAnchor } from "../../core/evidencePolicy.js";
 
-export const scoreReposInputShape = {
-  featureSpec: FeatureSpecSchema.describe("Feature spec produced by research.findImplementations."),
-  candidates: z.array(CandidateRepoSchema),
-  evidence: z
-    .array(EvidenceAnchorSchema)
-    .optional()
-    .describe("Exact evidence anchors already collected for these candidates."),
-  evidencePolicy: z.enum(["metadata", "file_slices", "deep_proof"]).optional(),
-};
-
-const InputSchema = z.object(scoreReposInputShape);
-export type ScoreReposInput = z.infer<typeof InputSchema>;
+export const scoreReposInputSchema = mutableStruct({
+  featureSpec: FeatureSpecSchema.annotate({ description: "Feature spec produced by research.findImplementations." }),
+  candidates: mutableArray(CandidateRepoSchema),
+  evidence: optional(mutableArray(EvidenceAnchorSchema))
+    .annotate({ description: "Exact evidence anchors already collected for these candidates." }),
+  evidencePolicy: optional(Schema.Literals(["metadata", "file_slices", "deep_proof"])),
+});
+export type ScoreReposInput = Schema.Schema.Type<typeof scoreReposInputSchema>;
 
 /** research.scoreRepos — score existing candidates against a feature spec. */
-export async function scoreRepos(input: ScoreReposInput) {
-  const parsed = InputSchema.parse(input);
+export async function scoreRepos(input: unknown) {
+  const parsed = decodeStrictSync(scoreReposInputSchema, input);
   const evidence = (parsed.evidence ?? []).map(downgradeImportedAnchor);
 
   const scoredCandidates = parsed.candidates.map((candidate) =>
