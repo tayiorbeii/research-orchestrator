@@ -220,12 +220,14 @@ export async function collectEvidence(
         scheduled.add(read.path);
         pathsToRead.push(read);
         if (read.referencedBy) {
-          warnings.push(`source reference: ${candidate.repo}:${read.referencedBy.path} (${read.referencedBy.observationId ?? "observation unavailable"}) references ${read.path} (${read.referencedBy.detail}); scheduled within the file-read budget.`);
+          const detail = isCandidateNonPublic(candidate) ? "" : ` (${read.referencedBy.detail})`;
+          warnings.push(`source reference: ${candidate.repo}:${read.referencedBy.path} (${read.referencedBy.observationId ?? "observation unavailable"}) references ${read.path}${detail}; scheduled within the file-read budget.`);
         }
       }
       for (const skipped of followed.untouched) {
         const source = references.find((reference) => reference.path === skipped.path);
-        warnings.push(`source reference: ${candidate.repo}:${path} (${sourceObservation.id}) references ${skipped.path}${source ? ` (${source.detail})` : ""}; not read because the repository file-read budget was exhausted.`);
+        const detail = !isCandidateNonPublic(candidate) && source ? ` (${source.detail})` : "";
+        warnings.push(`source reference: ${candidate.repo}:${path} (${sourceObservation.id}) references ${skipped.path}${detail}; not read because the repository file-read budget was exhausted.`);
       }
     }
 
@@ -506,6 +508,18 @@ export function lineHasSignal(line: string, signal: string): boolean {
       !WORD_CHAR.test(last) || afterIdx >= haystack.length || !WORD_CHAR.test(haystack[afterIdx]!);
     if (beforeOk && afterOk) return true;
     from = idx + 1;
+  }
+  return false;
+}
+
+function isCandidateNonPublic(candidate: CandidateRepo): boolean {
+  const top = candidate as unknown as { private?: unknown; visibility?: unknown };
+  if (top.private === true || top.visibility === "private" || top.visibility === "internal") {
+    return true;
+  }
+  if (candidate.raw && typeof candidate.raw === "object") {
+    const raw = candidate.raw as { private?: unknown; visibility?: unknown };
+    return raw.private === true || raw.visibility === "private" || raw.visibility === "internal";
   }
   return false;
 }

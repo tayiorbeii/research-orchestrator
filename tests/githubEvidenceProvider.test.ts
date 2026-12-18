@@ -63,6 +63,27 @@ describe("GitHubEvidenceProvider authentication", () => {
     expect(String(fetchImpl.mock.calls[1]?.[0])).toBe("https://api.github.com/repos/acme/tool/issues/7");
   });
 
+  it("rejects pull requests returned by the REST issues endpoint", async () => {
+    const fetchImpl = vi.fn(async () =>
+      new Response(JSON.stringify({
+        repository_url: "https://api.github.com/repos/acme/tool",
+        number: 8,
+        title: "Open PR",
+        body: "PR body",
+        state: "open",
+        html_url: "https://github.com/acme/tool/pull/8",
+        created_at: "2025-01-01T00:00:00Z",
+        updated_at: "2025-01-02T00:00:00Z",
+        pull_request: { url: "https://api.github.com/repos/acme/tool/pulls/8" },
+      }), { status: 200 }),
+    );
+    const provider = new GitHubEvidenceProvider({ token: "token", fetchImpl });
+    await expect(provider.getIssue({ repo: "acme/tool", number: 8 })).rejects.toMatchObject({
+      code: "access_denied",
+      message: expect.stringMatching(/pull request/i),
+    });
+  });
+
   it("uses gh auth when no token environment variable is configured", async () => {
     vi.stubEnv("GITHUB_TOKEN", "");
     vi.stubEnv("GH_TOKEN", "");

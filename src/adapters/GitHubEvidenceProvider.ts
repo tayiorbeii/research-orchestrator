@@ -302,7 +302,7 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
       `/search/issues?q=${encodeURIComponent(query)}+is%3Aissue&per_page=${input.maxResults}`,
       { resource: "search" },
     );
-    return (data.items ?? []).filter((item) => !item.pull_request).map(normalizeIssue);
+    return (data.items ?? []).filter((item) => !item.pull_request).map((item) => normalizeIssue(item, input.repo));
   }
 
   async getIssue(input: IssueReadRequest): Promise<IssueProposal> {
@@ -310,8 +310,11 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
     if (!Number.isSafeInteger(input.number) || input.number <= 0) {
       throw new ResearchError("access_denied", "Invalid GitHub issue or pull request number.", { recoverable: false });
     }
-    const data = await this.request<GitHubIssue>(`${endpoint}/issues/${input.number}`, { resource: "core" });
-    return normalizeIssue(data);
+    const data = await this.request<GitHubIssue & { pull_request?: unknown }>(`${endpoint}/issues/${input.number}`, { resource: "core" });
+    if (data.pull_request) {
+      throw new ResearchError("access_denied", "The requested entry is a pull request.", { recoverable: false });
+    }
+    return normalizeIssue(data, input.repo);
   }
 
   async getRepoMetadata(repo: RepoRef): Promise<RepoMetadata> {
@@ -742,8 +745,8 @@ function quoteQualifier(value: string): string {
   return /[\s"\\]/.test(trimmed) ? JSON.stringify(trimmed) : trimmed;
 }
 
-function normalizeIssue(issue: GitHubIssue): IssueProposal {
-  const repo = issue.repository_url?.replace(/^https:\/\/api\.github\.com\/repos\//, "") ?? "";
+function normalizeIssue(issue: GitHubIssue, fallbackRepo?: string): IssueProposal {
+  const repo = issue.repository_url?.replace(/^https:\/\/api\.github\.com\/repos\//, "") ?? fallbackRepo ?? "";
   return { repo, number: issue.number, title: issue.title, body: issue.body ?? "", state: issue.state, url: issue.html_url, createdAt: issue.created_at, updatedAt: issue.updated_at };
 }
 

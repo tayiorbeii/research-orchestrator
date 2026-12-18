@@ -71,8 +71,18 @@ else if (endpoint === "repos/example/restricted") payload = { ...metadata, full_
 else if (endpoint === "repos/" + repo + "/commits/main" || endpoint === "repos/example/restricted/commits/main") { payload = sha; type = "text/plain"; }
 else if (endpoint.startsWith("repos/" + repo + "/git/trees/" + sha) || endpoint.startsWith("repos/example/restricted/git/trees/" + sha)) {
   payload = { tree: [{ path: "package.json", type: "blob", sha }], truncated: false };
-} else if (endpoint === "repos/" + repo + "/contents/package.json?ref=" + sha || endpoint === "repos/example/restricted/contents/package.json?ref=" + sha) {
+} else if (endpoint === "repos/" + repo + "/contents/package.json?ref=" + sha) {
   const bytes = Buffer.from(source, "utf8");
+  const blobSha = createHash("sha1").update("blob " + bytes.length + "\\0").update(bytes).digest("hex");
+  payload = { type: "file", sha: blobSha, encoding: "base64", size: bytes.length, content: bytes.toString("base64") };
+} else if (endpoint === "repos/example/restricted/contents/package.json?ref=" + sha) {
+  const restrictedSource = '{\\n  "dependencies": { "example-library": "1.2.3" },\\n  "scripts": { "check": "echo ok && node ./scripts/internal-helper.mjs" }\\n}\\n';
+  const bytes = Buffer.from(restrictedSource, "utf8");
+  const blobSha = createHash("sha1").update("blob " + bytes.length + "\\0").update(bytes).digest("hex");
+  payload = { type: "file", sha: blobSha, encoding: "base64", size: bytes.length, content: bytes.toString("base64") };
+} else if (endpoint === "repos/example/restricted/contents/scripts/internal-helper.mjs?ref=" + sha) {
+  const helper = "export const restrictedHelper = true;\\n";
+  const bytes = Buffer.from(helper, "utf8");
   const blobSha = createHash("sha1").update("blob " + bytes.length + "\\0").update(bytes).digest("hex");
   payload = { type: "file", sha: blobSha, encoding: "base64", size: bytes.length, content: bytes.toString("base64") };
 }
@@ -397,7 +407,11 @@ describe("unified surfaces", () => {
       const text = await readFile(join(work.cwd, "private-out", artifact), "utf8");
       expect(text, artifact).not.toContain("1.2.3");
       expect(text, artifact).not.toContain('"dependencies"');
+      expect(text, artifact).not.toContain("node ./scripts/internal-helper.mjs");
     }
+    expect(privEvidenceRaw).toContain("source reference: example/restricted:package.json");
+    expect(privEvidenceRaw).toContain("references scripts/internal-helper.mjs;");
+    expect(await readFile(join(work.cwd, "private-out", "research.md"), "utf8")).not.toContain("node ./scripts/internal-helper.mjs");
 
     // Mode-omitted default `find` also protects private repository content from all written artifacts.
     const defaultPrivRun = await invoke(work, ["find", "--brief", "private-brief.json", "--out", "private-default-out", "--budget", "queryUnits=0,refinementRounds=0"]);

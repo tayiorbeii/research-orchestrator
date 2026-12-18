@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { runAnchors, runPipeline } from "../src/core/pipeline.js";
+import { collectEvidence } from "../src/core/collectEvidence.js";
 import { writeArtifacts } from "../src/core/writeArtifacts.js";
 import { writePlanArtifact } from "../src/core/contracts/writePlanArtifact.js";
 import { redactSecrets } from "../src/core/redact.js";
@@ -254,5 +255,168 @@ describe("writePlanArtifact unconfirmed visibility guard", () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+
+  it("does not let mixed mock markers or inline synthetic_mock claims bypass private scrubbing", async () => {
+    const root = await mkdtemp(join(tmpdir(), "ro-mixed-mock-"));
+    try {
+      const sha = "b".repeat(40);
+      const mockRun = await runPipeline({ goal: GOAL, provider: new MockEvidenceProvider(), deterministic: true });
+      const baseAnchor = runAnchors(mockRun)[0]!;
+      const privateAnchor = {
+        ...baseAnchor,
+        id: "private-anchor-1",
+        provider: "github" as const,
+        repo: "acme/private-repo",
+        ref: sha,
+        path: "package.json",
+        matchText: "RESTRICTED_MATCH_987",
+      };
+      const mockAnchor = { ...baseAnchor, id: "mock-anchor-1", provider: "mock" as const };
+      const privateExplanation = {
+        repo: "acme/private-repo",
+        source: "github_fallback" as const,
+        answers: [{ question: "How?", answer: "Private answer RESTRICTED_MATCH_987", confidence: 0.9, verified: true, evidence: [privateAnchor] }],
+        implementationMap: {
+          dependencies: ["restricted-internal-dep"],
+          files: [{ path: "src/private.ts", role: "entry", keyExports: ["restrictedHelper987"], evidence: [privateAnchor] }],
+          serverFlow: [],
+          clientFlow: [],
+          environmentVariables: [],
+          pitfalls: [],
+        },
+        warnings: [],
+      };
+      const basePrivateRun = {
+        ...mockRun,
+        candidates: [
+          {
+            ...mockRun.candidates[0]!,
+            repo: "acme/private-repo",
+            owner: "acme",
+            name: "private-repo",
+            raw: { private: true, note: "RESTRICTED_RAW_987" },
+            candidateSignals: [{ key: "s1", label: "s1", source: "mock" as const, confidence: 0.5, evidence: [mockAnchor] }],
+          },
+        ],
+        observations: [
+          {
+            id: "obs-priv-1",
+            kind: "repository_file" as const,
+            repo: "acme/private-repo",
+            path: "package.json",
+            requestedRevision: sha,
+            resolvedRevision: sha,
+            revisionStatus: "immutable" as const,
+            excerpt: "RESTRICTED_EXCERPT_987",
+            startLine: 1,
+            endLine: 1,
+            retrievedAt: mockRun.createdAt,
+            provider: "github" as const,
+            retrievalMethod: "getFile",
+            readStatus: "complete" as const,
+            origin: "engine" as const,
+            anchor: privateAnchor,
+          },
+        ],
+        assessments: [
+          {
+            claimId: "claim-priv-1",
+            questionId: mockRun.assessments[0]!.questionId,
+            subject: { repo: "acme/private-repo", revision: sha },
+            assertion: "declares package",
+            requiredObservationIds: ["obs-priv-1"],
+            status: "supported" as const,
+            method: "dependency_declaration" as const,
+            assessorOrigin: "engine" as const,
+            evidencePolicyVersion: "phase2_claim_evidence_v2" as const,
+            rationale: "RESTRICTED_RATIONALE_987",
+            remainingObligations: [],
+            limitations: ["RESTRICTED_LIMITATION_987"],
+          },
+        ],
+        explanations: [privateExplanation],
+        explanationResults: [{ repo: "acme/private-repo", status: "succeeded" as const, explanation: privateExplanation }],
+        warnings: [
+          "source reference: acme/private-repo:package.json (obs-priv-1) references scripts/helper.sh (node ./scripts/helper.sh (RESTRICTED_ARG)); scheduled within the file-read budget.",
+          "source reference: public/repo:package.json (obs-pub-1) references scripts/ok.sh (node ./scripts/ok.sh); not read because the repository file-read budget was exhausted.",
+        ],
+      };
+
+      const mixedLegacyDir = join(root, "mixed-legacy");
+      const { evidenceOrigin: _omittedOrigin, providerName: _omittedProvider, ...legacyMixedRun } = basePrivateRun;
+      await writeArtifacts(legacyMixedRun, mixedLegacyDir, {
+        evidence: [privateAnchor, mockAnchor],
+        repoVisibility: new Map([["acme/private-repo", "private"], ["public/repo", "public"]]),
+      });
+      const mixedJson = await readFile(join(mixedLegacyDir, "evidence.json"), "utf8");
+      for (const redacted of ["RESTRICTED_MATCH_987", "RESTRICTED_RAW_987", "RESTRICTED_EXCERPT_987", "RESTRICTED_RATIONALE_987", "RESTRICTED_LIMITATION_987", "restricted-internal-dep", "restrictedHelper987", "RESTRICTED_ARG"]) {
+        expect(mixedJson).not.toContain(redacted);
+      }
+      expect(mixedJson).toContain("source reference: acme/private-repo:package.json (obs-priv-1) references scripts/helper.sh; scheduled within the file-read budget.");
+      expect(mixedJson).toContain("source reference: public/repo:package.json (obs-pub-1) references scripts/ok.sh (node ./scripts/ok.sh); not read because the repository file-read budget was exhausted.");
+
+      const spoofedInlineDir = join(root, "spoofed-inline");
+      const emptyRuns = { loadRun: async () => { throw new Error("unused"); } };
+      await writePlanArtifact(
+        {
+          researchRun: { ...basePrivateRun, evidenceOrigin: "synthetic_mock", providerName: "mock" },
+          evidence: [privateAnchor],
+          outDir: spoofedInlineDir,
+        },
+        emptyRuns,
+      );
+      const spoofedJson = await readFile(join(spoofedInlineDir, "evidence.json"), "utf8");
+      for (const redacted of ["RESTRICTED_MATCH_987", "RESTRICTED_RAW_987", "RESTRICTED_EXCERPT_987", "RESTRICTED_RATIONALE_987", "restricted-internal-dep", "restrictedHelper987", "RESTRICTED_ARG"]) {
+        expect(spoofedJson).not.toContain(redacted);
+      }
+      expect(spoofedJson).toContain("source reference: public/repo:package.json (obs-pub-1) references scripts/ok.sh; not read because the repository file-read budget was exhausted.");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("omits source-reference match details for flagged private candidates during evidence collection", async () => {
+    const mockProvider = {
+      name: "github" as const,
+      getRepoMetadata: async ({ repo }: { repo: string }) => ({ repo, owner: "acme", name: "restricted", defaultBranch: "main" }),
+      resolveRevision: async () => ({ sha: "c".repeat(40), status: "immutable" as const }),
+      getFile: async ({ repo, path }: { repo: string; path: string }) => ({
+        provider: "github" as const,
+        repo,
+        path,
+        readStatus: "complete" as const,
+        resolvedRevision: "c".repeat(40),
+        content: path === "package.json"
+          ? '{"scripts":{"a":"echo 1 && node ./scripts/secret-a.sh","b":"echo 2 && node ./scripts/secret-b.sh"}}'
+          : "console.log('ok');",
+      }),
+    };
+    const collected = await collectEvidence(
+      mockProvider as never,
+      {
+        goal: "Check script ref",
+        goalKind: "research",
+        requirements: [{ key: "q1", description: "Check", required: true, signals: ["scripts"] }],
+        likelyFiles: [],
+        ecosystem: [],
+        requiredConcepts: [],
+      },
+      {
+        repo: "acme/restricted",
+        owner: "acme",
+        name: "restricted",
+        discoveredBy: ["test"],
+        matchedPaths: ["package.json", "f1.ts", "f2.ts", "f3.ts", "f4.ts", "f5.ts", "f6.ts", "f7.ts", "f8.ts", "f9.ts", "f10.ts"],
+        candidateSignals: [],
+        raw: { private: true },
+      },
+    );
+    const refWarnings = collected.warnings.filter((w) => w.startsWith("source reference:"));
+    expect(refWarnings.length).toBeGreaterThanOrEqual(2);
+    expect(refWarnings.join("\n")).toContain("references scripts/secret-a.sh; scheduled within the file-read budget.");
+    expect(refWarnings.join("\n")).toContain("references scripts/secret-b.sh; not read because the repository file-read budget was exhausted.");
+    expect(refWarnings.join("\n")).not.toContain("node ./scripts/secret-a.sh");
+    expect(refWarnings.join("\n")).not.toContain("node ./scripts/secret-b.sh");
   });
 });
