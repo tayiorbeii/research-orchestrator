@@ -24,7 +24,7 @@ import {
 import type { CacheStore, SearchCacheEntry } from "../src/core/ports/CacheStore.js";
 import { EvidenceProviderPort } from "../src/core/ports/EvidenceProvider.js";
 import type { QuotaCoordinator, QuotaResource, RateLimitHeaderUpdate } from "../src/core/ports/QuotaCoordinator.js";
-import { isCachedVisibilityResult, trackRepoVisibility } from "../src/core/ports/ResearchRuntime.js";
+import { isCachedVisibilityResult, readObservedRepoVisibility, trackRepoVisibility } from "../src/core/ports/ResearchRuntime.js";
 import type { SearchProbe } from "../src/schemas/index.js";
 
 const REPO = "sample/project";
@@ -910,6 +910,7 @@ describe("commit-pinned trees and files", () => {
           json({ full_name: REPO, owner: { login: "sample" }, name: "project", private: false, visibility: "public", default_branch: "main" }),
           frame(COMMIT),
           contentResponse(publicBytes),
+          json({ full_name: REPO, owner: { login: "sample" }, name: "project", private: false, visibility: "public", default_branch: "main" }),
         );
         const cache = new SqliteCacheStore(db);
         const quota = new SqliteQuotaCoordinator(db);
@@ -924,6 +925,40 @@ describe("commit-pinned trees and files", () => {
         const read = await tracked.provider.getFile({ repo: REPO, path: "src/ok.ts", ref: COMMIT });
         expect(read.content).toBe(publicText);
         expect(await Effect.runPromise(cache.getPublicBlob(REPO, publicBlob))).toBeDefined();
+      } finally {
+        db.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("bypasses GhGitHubEvidenceProvider metadata memo on post-read live visibility check", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gh-cli-flip-memo-"));
+    try {
+      const db = openResearchDb({ rootDir: dir });
+      try {
+        const restrictedText = "export const privatePostFlip = true;\n";
+        const restrictedBytes = Buffer.from(restrictedText);
+        const { runner, endpoints } = fixture(
+          json({ full_name: REPO, owner: { login: "sample" }, name: "project", private: false, visibility: "public", default_branch: "main" }),
+          contentResponse(restrictedBytes),
+          json({ full_name: REPO, owner: { login: "sample" }, name: "project", private: true, visibility: "private", default_branch: "main" }),
+        );
+        const cache = new SqliteCacheStore(db);
+        const quota = new SqliteQuotaCoordinator(db);
+        // Default 60s metadataTtlMs on GhGitHubEvidenceProvider must not mask a live visibility flip.
+        const raw = new GhGitHubEvidenceProvider({ runner, metadataTtlMs: 60_000, mutableRefTtlMs: 60_000 });
+        const wrapped = new CachedEvidenceProvider(raw, cache, quota, { metadataTtlMs: 60_000 });
+        const tracked = trackRepoVisibility(wrapped);
+
+        expect((await tracked.provider.getRepoMetadata({ repo: REPO })).visibility).toBe("public");
+        const read = await tracked.provider.getFile({ repo: REPO, path: "secret.ts", ref: COMMIT });
+        expect(read.content).toBe(restrictedText);
+        expect(readObservedRepoVisibility(read)?.visibility).toBe("private");
+        expect(tracked.visibility.get(REPO)).toBe("private");
+        expect(db.db.prepare("SELECT * FROM public_blobs WHERE LOWER(repo) = ?").all(REPO)).toHaveLength(0);
+        expect(endpoints()).toEqual([ROOT, `${ROOT}/contents/secret.ts?ref=${COMMIT}`, ROOT]);
       } finally {
         db.close();
       }

@@ -6,10 +6,14 @@ import type { EvidenceProvider, FileEvidence, FileReadRequest, RepoRef, RepoSear
 import type { QuotaResource } from "../../core/ports/QuotaCoordinator.js";
 import {
   collectRepoAliases,
+  inferRepoVisibility,
   isCachedVisibilityResult,
   markCachedVisibilityResult,
   markObservedRepoVisibility,
   readObservedRepoVisibility,
+  VERIFY_REPO_VISIBILITY_LIVE,
+  type LiveVisibilityVerifiableProvider,
+  type ObservedRepoVisibility,
 } from "../../core/ports/ResearchRuntime.js";
 import type { SearchProbe } from "../../schemas/index.js";
 import { isImmutableSha, redactCacheText, searchQueryRedactor } from "./privacy.js";
@@ -112,6 +116,59 @@ export class CachedEvidenceProvider implements EvidenceProvider {
     return this.cacheRepoRead("getRepoMetadata", input, () => this.provider.getRepoMetadata(input), () => true, this.metadataTtlMs);
   }
 
+  async [VERIFY_REPO_VISIBILITY_LIVE](repo: string): Promise<ObservedRepoVisibility> {
+    let observed: ObservedRepoVisibility;
+    try {
+      const verifiable = this.provider as EvidenceProvider & LiveVisibilityVerifiableProvider;
+      observed = await this.call("core", async (): Promise<ObservedRepoVisibility> => {
+        if (typeof verifiable[VERIFY_REPO_VISIBILITY_LIVE] === "function") {
+          return verifiable[VERIFY_REPO_VISIBILITY_LIVE](repo);
+        }
+        const meta = await this.provider.getRepoMetadata({ repo });
+        if (isCachedVisibilityResult(meta)) {
+          return {
+            repo,
+            ...(meta.repo ? { canonicalRepo: meta.repo } : {}),
+            visibility: "unknown",
+          };
+        }
+        return {
+          repo,
+          ...(meta.repo ? { canonicalRepo: meta.repo } : {}),
+          visibility: inferRepoVisibility(meta),
+        };
+      });
+    } catch {
+      observed = { repo, visibility: "unknown" };
+    }
+    this.linkAlias(repo, observed.canonicalRepo);
+    if (observed.visibility === "private" || observed.visibility === "internal") {
+      this.setRepoVisibility(repo, "private");
+      await this.clearRepoCacheAliases(repo);
+      return observed;
+    }
+    if (observed.visibility === "unknown") {
+      this.downgradeToUnknown(repo);
+      await this.clearRepoCacheAliases(repo);
+      return observed;
+    }
+    const alreadyPrivate =
+      this.repoVisibilities.get(repo.toLowerCase()) === "private" ||
+      (observed.canonicalRepo !== undefined && this.repoVisibilities.get(observed.canonicalRepo.toLowerCase()) === "private");
+    if (alreadyPrivate) {
+      return {
+        repo,
+        ...(observed.canonicalRepo ? { canonicalRepo: observed.canonicalRepo } : {}),
+        visibility: "private",
+      };
+    }
+    this.setRepoVisibility(repo, "public");
+    if (observed.canonicalRepo) {
+      this.setRepoVisibility(observed.canonicalRepo, "public");
+    }
+    return observed;
+  }
+
   async getFile(input: FileReadRequest): Promise<FileEvidence> {
     const key = this.key("getFile:v2", input);
     const immutable = isImmutableSha(input.ref);
@@ -173,19 +230,36 @@ export class CachedEvidenceProvider implements EvidenceProvider {
       const { content: _discarded, ...sanitized } = result;
       result = observedResult ? markObservedRepoVisibility(sanitized, observedResult) : sanitized;
     }
-    // Never authorize new persistence from SQLite-cached metadata; only live session or explicit config.
-    const vis = this.classifyVisibility(input.repo, result);
-    if (immutable && result.errorKind !== "not_found" && result.content !== undefined && !result.unavailableReason
+    const canWriteShape =
+      immutable && result.errorKind !== "not_found" && result.content !== undefined && !result.unavailableReason
       && result.readStatus !== "unavailable"
       && !result.isBinary && !result.lfsPointer
       && isImmutableSha(result.resolvedRevision) && result.resolvedRevision.toLowerCase() === input.ref!.toLowerCase()
       && redactCacheText(result.content) === result.content
-      && this.canPersistVisibility(vis)) {
+      && this.cache.privacyPolicy !== "disabled";
+    // Never authorize new persistence from SQLite-cached or stale session state without a post-read live check.
+    let persistVis: RepoVisibility = this.classifyVisibility(input.repo, result, { recordPublic: false });
+    if (canWriteShape && !this.cache.persistPrivateEvidence && persistVis === "public") {
+      const directlyConfirmed =
+        observedResult?.visibility === "public" ||
+        hasPublicFlag(result) ||
+        this.options.repoIsPrivate?.(input.repo) === false;
+      if (!directlyConfirmed) {
+        const liveCheck = await this[VERIFY_REPO_VISIBILITY_LIVE](input.repo);
+        result = markObservedRepoVisibility(Object.isExtensible(result) ? result : { ...result }, liveCheck);
+        persistVis = liveCheck.visibility === "public"
+          ? "public"
+          : liveCheck.visibility === "private" || liveCheck.visibility === "internal"
+            ? "private"
+            : "unknown";
+      }
+    }
+    if (canWriteShape && this.canPersistVisibility(persistVis) && result.content !== undefined) {
       const { content, ...file } = result;
       await Effect.runPromise(this.cache.putFileExcerpt(key, {
         repo: input.repo,
-        repoIsPrivate: vis !== "public",
-        value: { file, visibility: vis } satisfies CachedFileMetadata,
+        repoIsPrivate: persistVis !== "public",
+        value: { file, visibility: persistVis } satisfies CachedFileMetadata,
       }, content));
     }
     return result;
@@ -308,9 +382,11 @@ export class CachedEvidenceProvider implements EvidenceProvider {
     );
     const hasNonPublic = visibilities.some((vis) => vis !== "public");
     const redactSearch = searchQueryRedactor(rawQueries);
-    const cacheable = !rows.some(isCachedVisibilityResult) && rows.every(({ repo, path, probeId, truncated }) => truncated !== true &&
-      repo === redactSearch(repo, "repo") && (path === undefined || path === redactSearch(path, "path")) &&
-      (probeId === undefined || probeId === redactSearch(probeId, "probeId")));
+    const cacheable = !rows.some(isCachedVisibilityResult) && rows.every((row) =>
+      row.truncated !== true &&
+      (this.cache.persistPrivateEvidence || hasPublicFlag(row) || this.options.repoIsPrivate?.(row.repo) === false) &&
+      row.repo === redactSearch(row.repo, "repo") && (row.path === undefined || row.path === redactSearch(row.path, "path")) &&
+      (row.probeId === undefined || row.probeId === redactSearch(row.probeId, "probeId")));
     if (visibilities.every((vis) => this.canPersistVisibility(vis)) && cacheable) {
       await Effect.runPromise(this.cache.putSearch(key, { value: toCache(rows), expiresAt: this.cache.now() + this.ttlMs },
         { resource, rawQueries, repoIsPrivate: hasNonPublic }));
@@ -344,27 +420,53 @@ export class CachedEvidenceProvider implements EvidenceProvider {
     try {
       value = await this.call("core", run);
     } catch (error) {
-      if (operation === "getRepoMetadata") this.downgradeToUnknown(input.repo);
+      if (operation === "getRepoMetadata") {
+        this.downgradeToUnknown(input.repo);
+        await this.clearRepoCacheAliases(input.repo);
+      }
       throw error;
     }
+    let currentValue = value;
     const authoritative = operation === "getRepoMetadata";
-    const liveResult = !isCachedVisibilityResult(value);
-    const canonicalRepo = authoritative && value && typeof value === "object" && "repo" in value && typeof value.repo === "string"
-      ? value.repo
+    const liveResult = !isCachedVisibilityResult(currentValue);
+    const canonicalRepo = authoritative && currentValue && typeof currentValue === "object" && "repo" in currentValue && typeof currentValue.repo === "string"
+      ? currentValue.repo
       : undefined;
     if (authoritative) this.linkAlias(input.repo, canonicalRepo);
-    const vis = this.classifyVisibility(input.repo, value, { authoritative: authoritative && liveResult, recordPublic: liveResult });
+    let vis = this.classifyVisibility(input.repo, currentValue, { authoritative: authoritative && liveResult, recordPublic: liveResult });
     if (canonicalRepo && canonicalRepo.toLowerCase() !== input.repo.toLowerCase()) {
-      this.classifyVisibility(canonicalRepo, value, { authoritative: liveResult, recordPublic: liveResult });
+      this.classifyVisibility(canonicalRepo, currentValue, { authoritative: liveResult, recordPublic: liveResult });
+    }
+    if (authoritative && liveResult && vis !== "public") {
+      await this.clearRepoCacheAliases(input.repo);
     }
     const allowWrite = (!authoritative || this.metadataTtlMs > 0) && liveResult;
-    if (allowWrite && this.canPersistVisibility(vis) && cacheable(value)) {
-      const stored: CachedRepoEntry<T> = { value, visibility: vis };
-      await Effect.runPromise(this.cache.putValidator(key, {
-        value: stored, repo: input.repo, repoIsPrivate: vis !== "public", expiresAt: ttl === undefined ? undefined : this.cache.now() + ttl,
-      }));
+    if (allowWrite && this.cache.privacyPolicy !== "disabled" && cacheable(currentValue)) {
+      if (!authoritative && !this.cache.persistPrivateEvidence && vis === "public") {
+        const directlyConfirmed = hasPublicFlag(currentValue) || this.options.repoIsPrivate?.(input.repo) === false;
+        if (!directlyConfirmed) {
+          const liveCheck = await this[VERIFY_REPO_VISIBILITY_LIVE](input.repo);
+          if (currentValue && typeof currentValue === "object") {
+            currentValue = markObservedRepoVisibility(
+              Object.isExtensible(currentValue) ? currentValue : { ...currentValue },
+              liveCheck,
+            );
+          }
+          vis = liveCheck.visibility === "public"
+            ? "public"
+            : liveCheck.visibility === "private" || liveCheck.visibility === "internal"
+              ? "private"
+              : "unknown";
+        }
+      }
+      if (this.canPersistVisibility(vis)) {
+        const stored: CachedRepoEntry<T> = { value: currentValue, visibility: vis };
+        await Effect.runPromise(this.cache.putValidator(key, {
+          value: stored, repo: input.repo, repoIsPrivate: vis !== "public", expiresAt: ttl === undefined ? undefined : this.cache.now() + ttl,
+        }));
+      }
     }
-    return value;
+    return currentValue;
   }
 
   private async call<T>(resource: QuotaResource, run: () => Promise<T>, units = 1): Promise<T> {

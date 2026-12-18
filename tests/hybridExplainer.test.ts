@@ -1,5 +1,10 @@
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { access } from "node:fs/promises";
 import { createServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DeepWikiExplainer,
@@ -753,5 +758,97 @@ describe("research.explainRepoPattern (hybrid MCP tool)", () => {
         { name: "ask_question", arguments: { repoName: "example/public-repo", question: "How is auth wired?" } },
       ]),
     );
+  });
+
+  it("refuses saving explainRepoPattern runs to FileResearchCache when a repo flips private mid-run", async () => {
+    const sha = "c".repeat(40);
+    const cacheDir = mkdtempSync(join(tmpdir(), "ro-explain-flip-"));
+    try {
+      const server = createServer(async (incoming, response: ServerResponse) => {
+        let body = "";
+        for await (const chunk of incoming) body += chunk.toString();
+        const parsed = body ? (JSON.parse(body) as { id?: number; method: string; params?: { name: string } }) : undefined;
+        if (parsed?.method === "initialize") {
+          response.writeHead(200, { "Content-Type": "application/json" }).end(
+            JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: { protocolVersion: "2025-03-26" } }),
+          );
+          return;
+        }
+        if (parsed?.method === "notifications/initialized") {
+          response.writeHead(202).end();
+          return;
+        }
+        if (incoming.method === "DELETE") {
+          response.writeHead(200).end();
+          return;
+        }
+        if (parsed?.params) {
+          response.writeHead(200, { "Content-Type": "application/json" }).end(
+            JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: { content: [{ type: "text", text: "Auth orientation text." }] } }),
+          );
+        }
+      });
+      await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+      closeServers.push(
+        () =>
+          new Promise((done, reject) => {
+            server.close((error) => (error ? reject(error) : done()));
+            server.closeAllConnections();
+          }),
+      );
+      const endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`;
+
+      const srcContent = "export const midRunAuth = true;";
+      const blobSha = createHash("sha1").update(`blob ${Buffer.byteLength(srcContent)}\0`).update(srcContent).digest("hex");
+      let flippedPrivate = false;
+      const fetchImpl: typeof fetch = async (input) => {
+        const url = String(input);
+        if (url.endsWith("/repos/example/flipped-explain")) {
+          return Response.json(flippedPrivate
+            ? { full_name: "example/flipped-explain", owner: { login: "example" }, name: "flipped-explain", default_branch: "main", private: true, visibility: "private" }
+            : { full_name: "example/flipped-explain", owner: { login: "example" }, name: "flipped-explain", default_branch: "main", private: false, visibility: "public" });
+        }
+        if (url.endsWith("/repos/example/flipped-explain/commits/main")) {
+          return new Response(sha, { status: 200 });
+        }
+        if (url.includes("/repos/example/flipped-explain/git/trees/")) {
+          flippedPrivate = true;
+          return Response.json({ tree: [{ path: "src/auth.ts", type: "blob" }], truncated: false });
+        }
+        if (url.includes("/repos/example/flipped-explain/contents/src/auth.ts")) {
+          return Response.json({
+            path: "src/auth.ts",
+            type: "file",
+            sha: blobSha,
+            encoding: "base64",
+            size: Buffer.byteLength(srcContent),
+            content: Buffer.from(srcContent).toString("base64"),
+          });
+        }
+        return new Response("not found", { status: 404 });
+      };
+
+      const output = await explainRepoPattern(
+        {
+          featureSpec: spec,
+          repos: ["example/flipped-explain"],
+          questions: ["How is auth wired?"],
+          mode: "github",
+          preferDeepWiki: true,
+        },
+        {
+          cacheDir,
+          fetchImpl,
+          deepwikiExplainer: new DeepWikiOrientationExplainer({
+            endpoint,
+            getVisibility: () => "public",
+          }),
+        },
+      );
+      expect(output.warnings.join("\n")).toContain("Run was not cached locally because repository visibility could not be confirmed as public.");
+      await expect(access(join(cacheDir, "runs"))).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      rmSync(cacheDir, { recursive: true, force: true });
+    }
   });
 });

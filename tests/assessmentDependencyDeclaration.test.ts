@@ -625,6 +625,111 @@ s(name="x", install_requires=["ghost>=1.0"])
       '"""}"""',
     ].join("\n");
     expect(dependencyDeclarationAssessor(unfiledClaim("ghost", ">=1.0"), [observation({ path: "setup.py", excerpt: tripleQuotedFstringSpoiler })]).status).toBe("partial");
+
+    // Soft-keyword `match` / `case`: ordinary variable names and aliased packaging calls remain supported.
+    const ordinaryCaseVar = `
+from setuptools import setup
+case = ["textstat>=0.7.3"]
+setup(name="x", install_requires=case)
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("textstat", ">=0.7.3"), [observation({ path: "setup.py", excerpt: ordinaryCaseVar })]).status).toBe("supported");
+
+    const ordinaryMatchVar = `
+from setuptools import setup
+match = ["textstat>=0.7.3"]
+setup(name="x", install_requires=match)
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("textstat", ">=0.7.3"), [observation({ path: "setup.py", excerpt: ordinaryMatchVar })]).status).toBe("supported");
+
+    const aliasedMatchCall = `
+from setuptools import setup as match
+match(name="x", install_requires=["textstat>=0.7.3"])
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("textstat", ">=0.7.3"), [observation({ path: "setup.py", excerpt: aliasedMatchCall })]).status).toBe("supported");
+
+    const aliasedCaseCall = `
+from setuptools import setup as case
+case(name="x", install_requires=["textstat>=0.7.3"])
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("textstat", ">=0.7.3"), [observation({ path: "setup.py", excerpt: aliasedCaseCall })]).status).toBe("supported");
+
+    const aliasedMatchCallWithLambda = `
+from setuptools import setup as match
+match(name="x", install_requires=["textstat>=0.7.3"]); f = lambda x: x
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("textstat", ">=0.7.3"), [observation({ path: "setup.py", excerpt: aliasedMatchCallWithLambda })]).status).toBe("supported");
+
+    // PEP 634 case capture patterns rebind module-level names and must withhold support on shadowed setup().
+    for (const capturedSetup of [
+      `
+from setuptools import setup
+match dict:
+    case setup:
+        pass
+setup(name="x", install_requires=["ghost>=1.0"])
+`,
+      `
+from setuptools import setup
+match dict:
+    case _ as setup:
+        pass
+setup(name="x", install_requires=["ghost>=1.0"])
+`,
+      `
+from setuptools import setup
+match [dict]:
+    case [*setup]:
+        pass
+setup(name="x", install_requires=["ghost>=1.0"])
+`,
+      `
+from setuptools import setup
+match {"a": dict}:
+    case {"a": setup}:
+        pass
+setup(name="x", install_requires=["ghost>=1.0"])
+`,
+      `
+from setuptools import setup
+match object():
+    case object(a=setup):
+        pass
+setup(name="x", install_requires=["ghost>=1.0"])
+`,
+    ]) {
+      const parsedCapture = parseDependencyManifest("setup_py", capturedSetup);
+      expect(parsedCapture.entries).toEqual([]);
+      expect(parsedCapture.incompleteCoverage).toBe(true);
+      expect(dependencyDeclarationAssessor(unfiledClaim("ghost", ">=1.0"), [observation({ path: "setup.py", excerpt: capturedSetup })]).status).toBe("partial");
+    }
+
+    const capturedVarRebound = `
+from setuptools import setup
+REQS = ["ghost>=1.0"]
+match [[]]:
+    case [REQS]:
+        pass
+setup(name="x", install_requires=REQS)
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("ghost", ">=1.0"), [observation({ path: "setup.py", excerpt: capturedVarRebound })]).status).toBe("partial");
+
+    const functionScopedMatchCapture = `
+from setuptools import setup
+def helper():
+    match dict:
+        case setup:
+            return setup
+setup(name="x", install_requires=["textstat>=0.7.3"])
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("textstat", ">=0.7.3"), [observation({ path: "setup.py", excerpt: functionScopedMatchCapture })]).status).toBe("supported");
+
+    const forLoopReboundSetup = `
+from setuptools import setup
+for setup in [dict]:
+    pass
+setup(name="x", install_requires=["ghost>=1.0"])
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("ghost", ">=1.0"), [observation({ path: "setup.py", excerpt: forLoopReboundSetup })]).status).toBe("partial");
   });
 
   it("retains limitations from other incomplete manifests alongside partial matches and bounds TOML traversal and validity", () => {

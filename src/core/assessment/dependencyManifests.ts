@@ -1555,9 +1555,184 @@ const PY_CONTROL_HEADERS = new Set([
   "except",
   "finally",
   "with",
-  "match",
-  "case",
 ]);
+
+function findMatchHeaderColon(tokens: readonly PyToken[], start: number, end: number): number {
+  const first = tokens[start];
+  if (!first || first.kind !== "ident" || first.value !== "match" || end - start < 3) {
+    return -1;
+  }
+  const second = tokens[start + 1];
+  const last = tokens[end - 1];
+  if (!last || last.kind !== "punct" || last.value !== ":" || last.depth !== 0) {
+    return -1;
+  }
+  if (second?.kind === "punct" && (second.value === "=" || second.value === "+=" || second.value === ":" || second.value === ";" || second.value === ",")) {
+    return -1;
+  }
+  let pendingLambdaColons = 0;
+  for (let cursor = start + 1; cursor < end - 1; cursor += 1) {
+    const t = tokens[cursor]!;
+    if (t.depth !== 0) continue;
+    if (t.kind === "punct" && (t.value === ";" || t.value === "=" || t.value === "+=")) {
+      return -1;
+    }
+    if (t.kind === "ident" && t.value === "lambda") {
+      pendingLambdaColons += 1;
+      continue;
+    }
+    if (t.kind === "punct" && t.value === ":") {
+      if (pendingLambdaColons > 0) {
+        pendingLambdaColons -= 1;
+      } else {
+        return -1;
+      }
+    }
+  }
+  return end - 1;
+}
+
+function findCaseHeaderColon(
+  tokens: readonly PyToken[],
+  start: number,
+  end: number,
+  frame: { readonly matchIndent: number; readonly caseIndent?: number } | undefined,
+): number {
+  const first = tokens[start];
+  if (!frame || !first || first.sameLineContinuation || first.kind !== "ident" || first.value !== "case") {
+    return -1;
+  }
+  if (first.indent <= frame.matchIndent) {
+    return -1;
+  }
+  if (frame.caseIndent !== undefined && first.indent !== frame.caseIndent) {
+    return -1;
+  }
+  let pendingLambdaColons = 0;
+  for (let cursor = start + 1; cursor < end; cursor += 1) {
+    const t = tokens[cursor]!;
+    if (t.depth !== 0) continue;
+    if (t.kind === "punct" && (t.value === ";" || t.value === "=" || t.value === "+=")) {
+      return -1;
+    }
+    if (t.kind === "ident" && t.value === "lambda") {
+      pendingLambdaColons += 1;
+      continue;
+    }
+    if (t.kind === "punct" && t.value === ":") {
+      if (tokens[cursor + 1]?.kind === "punct" && tokens[cursor + 1]?.value === "=") {
+        continue;
+      }
+      if (pendingLambdaColons > 0) {
+        pendingLambdaColons -= 1;
+        continue;
+      }
+      return cursor > start + 1 ? cursor : -1;
+    }
+  }
+  return -1;
+}
+
+function extractCaseCaptureNames(tokens: readonly PyToken[], start: number, colonIdx: number): string[] {
+  let patternEnd = colonIdx;
+  for (let cursor = start + 1; cursor < colonIdx; cursor += 1) {
+    const t = tokens[cursor]!;
+    if (t.depth === 0 && t.kind === "ident" && t.value === "if") {
+      patternEnd = cursor;
+      break;
+    }
+  }
+  const names: string[] = [];
+  for (let cursor = start + 1; cursor < patternEnd; cursor += 1) {
+    const t = tokens[cursor]!;
+    if (t.kind !== "ident") continue;
+    if (t.value === "None" || t.value === "True" || t.value === "False" || t.value === "_" || t.value === "as") {
+      continue;
+    }
+    const prev = cursor > start + 1 ? tokens[cursor - 1] : undefined;
+    const next = cursor + 1 < patternEnd ? tokens[cursor + 1] : undefined;
+    if (prev?.kind === "punct" && prev.value === ".") continue;
+    if (next?.kind === "punct" && (next.value === "." || next.value === "(" || next.value === "=")) continue;
+    names.push(t.value);
+  }
+  return names;
+}
+
+function findHeaderColonIndex(tokens: readonly PyToken[], start: number, end: number): number {
+  let pendingLambdaColons = 0;
+  for (let cursor = start + 1; cursor < end; cursor += 1) {
+    const t = tokens[cursor]!;
+    if (t.depth !== 0) continue;
+    if (t.kind === "ident" && t.value === "lambda") {
+      pendingLambdaColons += 1;
+      continue;
+    }
+    if (t.kind === "punct" && t.value === ":") {
+      if (tokens[cursor + 1]?.kind === "punct" && tokens[cursor + 1]?.value === "=") {
+        continue;
+      }
+      if (pendingLambdaColons > 0) {
+        pendingLambdaColons -= 1;
+        continue;
+      }
+      return cursor;
+    }
+  }
+  return -1;
+}
+
+function extractHeaderBoundNames(tokens: readonly PyToken[], start: number, end: number): string[] {
+  const first = tokens[start];
+  if (!first || first.kind !== "ident") return [];
+  const headerColon = findHeaderColonIndex(tokens, start, end);
+  if (headerColon === -1) return [];
+  const isAsync = first.value === "async";
+  const kw = isAsync ? tokens[start + 1] : first;
+  if (!kw || kw.kind !== "ident") return [];
+  const kwIdx = isAsync ? start + 1 : start;
+  const names: string[] = [];
+  const pushTargetRange = (rangeStart: number, rangeEnd: number) => {
+    for (let cursor = rangeStart; cursor < rangeEnd; cursor += 1) {
+      const t = tokens[cursor]!;
+      if (t.kind !== "ident") continue;
+      const prev = cursor > rangeStart ? tokens[cursor - 1] : undefined;
+      const next = cursor + 1 < rangeEnd ? tokens[cursor + 1] : undefined;
+      if (prev?.kind === "punct" && prev.value === ".") continue;
+      if (next?.kind === "punct" && next.value === ".") continue;
+      names.push(t.value);
+    }
+  };
+  if (kw.value === "for") {
+    let inIdx = -1;
+    for (let cursor = kwIdx + 1; cursor < headerColon; cursor += 1) {
+      const t = tokens[cursor]!;
+      if (t.depth === 0 && t.kind === "ident" && t.value === "in") {
+        inIdx = cursor;
+        break;
+      }
+    }
+    if (inIdx !== -1) pushTargetRange(kwIdx + 1, inIdx);
+    return names;
+  }
+  if (kw.value === "with" || (!isAsync && kw.value === "except")) {
+    for (let cursor = kwIdx + 1; cursor < headerColon; cursor += 1) {
+      const t = tokens[cursor]!;
+      if (t.kind !== "ident" || t.value !== "as") continue;
+      const asDepth = t.depth;
+      let targetEnd = headerColon;
+      for (let scan = cursor + 1; scan < headerColon; scan += 1) {
+        const inner = tokens[scan]!;
+        if (inner.depth < asDepth || (inner.depth === asDepth && inner.kind === "punct" && (inner.value === "," || inner.value === ":"))) {
+          targetEnd = scan;
+          break;
+        }
+      }
+      pushTargetRange(cursor + 1, targetEnd);
+      cursor = targetEnd;
+    }
+  }
+  return names;
+}
 
 function isMainGuardHeader(tokens: readonly PyToken[], start: number, end: number): boolean {
   if (end - start < 5) return false;
@@ -1777,6 +1952,7 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
 
   const defClassIndents: number[] = [];
   const nonMainControlIndents: number[] = [];
+  const matchFrames: Array<{ matchIndent: number; caseIndent?: number }> = [];
 
   for (const stmt of statements) {
     const first = tokens[stmt.start]!;
@@ -1786,6 +1962,9 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
       }
       while (nonMainControlIndents.length > 0 && first.indent <= nonMainControlIndents.at(-1)!) {
         nonMainControlIndents.pop();
+      }
+      while (matchFrames.length > 0 && first.indent <= matchFrames.at(-1)!.matchIndent) {
+        matchFrames.pop();
       }
     }
 
@@ -1803,8 +1982,12 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
       tokens[stmt.start + 1]?.kind === "ident" &&
       (tokens[stmt.start + 1]?.value === "for" || tokens[stmt.start + 1]?.value === "with");
     const isMainGuard = isMainGuardHeader(tokens, stmt.start, stmt.end);
+    const matchHeaderColon = findMatchHeaderColon(tokens, stmt.start, stmt.end);
+    const caseHeaderColon = findCaseHeaderColon(tokens, stmt.start, stmt.end, matchFrames.at(-1));
     const isOtherControlHeader =
       isAsyncControlHeader ||
+      matchHeaderColon !== -1 ||
+      caseHeaderColon !== -1 ||
       (!isMainGuard && first.kind === "ident" && PY_CONTROL_HEADERS.has(first.value));
 
     if (isDefOrClassHeader) {
@@ -1820,6 +2003,11 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
       }
     } else if (isOtherControlHeader) {
       nonMainControlIndents.push(first.indent);
+      if (matchHeaderColon !== -1) {
+        matchFrames.push({ matchIndent: first.indent });
+      } else if (caseHeaderColon !== -1 && matchFrames.length > 0) {
+        matchFrames.at(-1)!.caseIndent = first.indent;
+      }
     }
 
     // Also catch one-liner nested `def` / `async def` / `class` or control headers on a statement line after `:`.
@@ -1923,9 +2111,29 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
 
     if (insideDef) continue;
 
-    // Detect `del ...` bindings at module level (any indent outside def/class).
-    if (first.kind === "ident" && first.value === "del") {
-      for (let cursor = stmt.start + 1; cursor < stmt.end; cursor += 1) {
+    if (caseHeaderColon !== -1) {
+      for (const captured of extractCaseCaptureNames(tokens, stmt.start, caseHeaderColon)) {
+        shadowBinding(captured);
+        unsafeVars.add(captured);
+      }
+    } else if (isOtherControlHeader) {
+      for (const bound of extractHeaderBoundNames(tokens, stmt.start, stmt.end)) {
+        shadowBinding(bound);
+        unsafeVars.add(bound);
+      }
+    }
+
+    const headerColon = caseHeaderColon !== -1
+      ? caseHeaderColon
+      : isOtherControlHeader
+        ? findHeaderColonIndex(tokens, stmt.start, stmt.end)
+        : -1;
+    const suiteStart = headerColon !== -1 && headerColon + 1 < stmt.end ? headerColon + 1 : stmt.start;
+    const suiteFirst = tokens[suiteStart]!;
+
+    // Detect `del ...` bindings at module level (any indent outside def/class, including one-line suite).
+    if (suiteFirst.kind === "ident" && suiteFirst.value === "del") {
+      for (let cursor = suiteStart + 1; cursor < stmt.end; cursor += 1) {
         const t = tokens[cursor]!;
         if (t.depth === 0 && t.kind === "ident") {
           const prev = tokens[cursor - 1];
@@ -2094,10 +2302,10 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
           }
         }
       }
-    } else if (insideUncertainScope || first.indent > 0) {
-      // Any conditional import or loop/with target invalidates existing static/module bindings.
-      if (first.kind === "ident" && (first.value === "import" || first.value === "from")) {
-        for (let cursor = stmt.start + 1; cursor < stmt.end; cursor += 1) {
+    } else if (insideUncertainScope || first.indent > 0 || suiteStart > stmt.start) {
+      // Any conditional import or loop/with/case-suite import invalidates existing static/module bindings.
+      if (suiteFirst.kind === "ident" && (suiteFirst.value === "import" || suiteFirst.value === "from")) {
+        for (let cursor = suiteStart + 1; cursor < stmt.end; cursor += 1) {
           const t = tokens[cursor]!;
           const prev = tokens[cursor - 1];
           if (t.kind === "ident" && prev?.value !== ".") {

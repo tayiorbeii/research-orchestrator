@@ -25,7 +25,13 @@ import type {
 } from "./EvidenceProvider.js";
 import type { SearchProbe } from "../schemas/index.js";
 import { providerNotConfigured, ResearchError } from "../core/errors.js";
-import { inferRepoVisibility, markObservedRepoVisibility, type RepoVisibilityState } from "../core/ports/ResearchRuntime.js";
+import {
+  inferRepoVisibility,
+  markObservedRepoVisibility,
+  VERIFY_REPO_VISIBILITY_LIVE,
+  type ObservedRepoVisibility,
+  type RepoVisibilityState,
+} from "../core/ports/ResearchRuntime.js";
 
 export interface GitHubEvidenceProviderConfig {
   /** Personal access token; use a low-scope token (docs/09_security_privacy.md). */
@@ -348,6 +354,40 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
       ...(language ? { language } : {}),
       ...(visibility ? { visibility } : {}),
     };
+  }
+
+  async [VERIFY_REPO_VISIBILITY_LIVE](repo: string): Promise<ObservedRepoVisibility> {
+    let canonicalRepo: string | undefined;
+    try {
+      this.assertConfigured();
+      const endpoint = repositoryPath(repo);
+      const raw = await this.sendRaw(endpoint, { resource: "core" });
+      if (raw.status !== 200) {
+        return { repo, visibility: "unknown" };
+      }
+      const parsed = JSON.parse(raw.body.toString("utf8")) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return { repo, visibility: "unknown" };
+      }
+      const meta = parsed as { full_name?: unknown; private?: boolean; visibility?: string };
+      canonicalRepo = typeof meta.full_name === "string" ? meta.full_name : undefined;
+      const visibility: RepoVisibilityState = meta.private === true || meta.visibility === "private"
+        ? "private"
+        : meta.visibility === "internal"
+          ? "internal"
+          : repoVisibility(meta) ?? (meta.visibility === "public" ? "public" : "unknown");
+      return {
+        repo,
+        ...(canonicalRepo ? { canonicalRepo } : {}),
+        visibility,
+      };
+    } catch {
+      return {
+        repo,
+        ...(canonicalRepo ? { canonicalRepo } : {}),
+        visibility: "unknown",
+      };
+    }
   }
 
   async resolveRevision(input: RepoRef): Promise<RevisionResolution> {
