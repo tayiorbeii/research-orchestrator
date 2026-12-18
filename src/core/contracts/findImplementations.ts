@@ -6,7 +6,7 @@ import { validateBrief } from "../brief/validateBrief.js";
 import { ResearchBriefSchema } from "../../schemas/researchBrief.js";
 import { ResearchError } from "../errors.js";
 import type { EvidenceProvider } from "../ports/EvidenceProvider.js";
-import { trackRepoVisibility, type RunStore } from "../ports/ResearchRuntime.js";
+import { LEGACY_MIGRATED_PROVIDER, trackRepoVisibility, type LegacyProviderTagged, type RunStore } from "../ports/ResearchRuntime.js";
 import { writeArtifacts } from "../writeArtifacts.js";
 import { runAnchors } from "../pipeline.js";
 import type { ResearchRunV2 } from "../../schemas/researchRun.js";
@@ -66,7 +66,8 @@ export async function loadFindParent(runs: RunStore, runId: string, providerName
   if (parent.schemaVersion !== 2 || !parent.brief || !parent.compiledProbes || !parent.probeOutcomes || !parent.providerName || parent.evidencePolicyVersion !== "phase2_claim_evidence_v2") {
     throw new ResearchError("invalid_resume", "Resume requires a compatible Phase 5 v2 brief run.");
   }
-  if (parent.providerName !== providerName) {
+  const originalProvider = (parent as LegacyProviderTagged)[LEGACY_MIGRATED_PROVIDER] ?? parent.providerName;
+  if (originalProvider !== providerName) {
     throw new ResearchError("invalid_resume", "Changing provider requires a fresh find. Keep --brief, remove --resume and use a new --out directory.");
   }
   if (parent.brief.id !== briefId) {

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -439,6 +440,161 @@ describe("GitHubEvidenceProvider REST parity", () => {
     });
     await expect(mismatchProvider.getPullRequest({ repo: "acme/tool", number: 8 })).rejects.toMatchObject({
       code: "incomplete_results",
+    });
+  });
+
+  it("rejects dereferenced symlinks whose git blob SHA mismatches metadata before pinning resolvedRevision", async () => {
+    const symlinkTargetBytes = Buffer.from("Release notes body from symlink target\n");
+    const wrongBlobSha = "5".repeat(40);
+    const matchingContent = "Real tracked README content\n";
+    const matchingBytes = Buffer.from(matchingContent);
+    const matchingSha = createHash("sha1").update(`blob ${matchingBytes.length}\0`).update(matchingBytes).digest("hex");
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/contents/RelNotes")) {
+        return Response.json({
+          type: "file",
+          path: "RelNotes",
+          sha: wrongBlobSha,
+          size: symlinkTargetBytes.length,
+          encoding: "base64",
+          target: null,
+          content: symlinkTargetBytes.toString("base64"),
+        });
+      }
+      if (url.includes("/contents/README.md")) {
+        return Response.json({
+          type: "file",
+          path: "README.md",
+          sha: matchingSha,
+          size: matchingBytes.length,
+          encoding: "base64",
+          target: null,
+          content: matchingBytes.toString("base64"),
+        });
+      }
+      return new Response("unexpected", { status: 404 });
+    });
+
+    const provider = new GitHubEvidenceProvider({ token: "token", fetchImpl });
+    const symlinkRead = await provider.getFile({ repo: "acme/tool", path: "RelNotes", ref: LOWER_SHA });
+    expect(symlinkRead.readStatus).toBe("unavailable");
+    expect(symlinkRead.resolvedRevision).toBeUndefined();
+    expect(symlinkRead.content).toBeUndefined();
+    expect(symlinkRead.unavailableReason).toContain("blob SHA");
+
+    const validRead = await provider.getFile({ repo: "acme/tool", path: "README.md", ref: LOWER_SHA });
+    expect(validRead).toMatchObject({
+      readStatus: "complete",
+      resolvedRevision: LOWER_SHA,
+      content: matchingContent,
+    });
+  });
+
+  it("validates owner/name syntax across all repo-scoped methods before issuing requests", async () => {
+    const fetchImpl = vi.fn(async () => new Response("should not be called", { status: 500 }));
+    const provider = new GitHubEvidenceProvider({ token: "token", fetchImpl });
+
+    for (const badRepo of ["../evil/repo", "acme/tool?x=1", "acme/tool#frag", "acme/..", "single"]) {
+      await expect(provider.resolveRevision({ repo: badRepo, ref: LOWER_SHA })).rejects.toMatchObject({ code: "access_denied" });
+      await expect(provider.getFile({ repo: badRepo, path: "README.md", ref: LOWER_SHA })).rejects.toMatchObject({ code: "access_denied" });
+      await expect(provider.getRepoTree({ repo: badRepo, ref: LOWER_SHA })).rejects.toMatchObject({ code: "access_denied" });
+      await expect(provider.getRepoMetadata({ repo: badRepo })).rejects.toMatchObject({ code: "access_denied" });
+      await expect(provider.getIssue({ repo: badRepo, number: 1 })).rejects.toMatchObject({ code: "access_denied" });
+      await expect(provider.searchIssues({ query: "bug", repo: badRepo, maxResults: 5 })).rejects.toMatchObject({ code: "access_denied" });
+      await expect(provider.getPullRequest({ repo: badRepo, number: 1 })).rejects.toMatchObject({ code: "access_denied" });
+    }
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("preserves rate_limited and access_denied errors in getRepoTree when ref is omitted", async () => {
+    const rateLimited = new GitHubEvidenceProvider({
+      token: "token",
+      fetchImpl: async () => new Response("slow down", { status: 429, headers: { "Retry-After": "10" } }),
+    });
+    await expect(rateLimited.getRepoTree({ repo: "acme/tool" })).rejects.toMatchObject({ code: "rate_limited" });
+
+    const denied = new GitHubEvidenceProvider({
+      token: "token",
+      fetchImpl: async () => new Response("not found", { status: 404 }),
+    });
+    await expect(denied.getRepoTree({ repo: "acme/private" })).rejects.toMatchObject({ code: "access_denied" });
+  });
+
+  it("marks searchCode results truncated when total_count exceeds returned items", async () => {
+    const provider = new GitHubEvidenceProvider({
+      token: "token",
+      fetchImpl: async () =>
+        Response.json({
+          total_count: 50,
+          incomplete_results: false,
+          items: [{ repository: { full_name: "acme/tool", private: false }, path: "src/index.ts" }],
+        }),
+    });
+    const hits = await provider.searchCode([
+      { id: "p1", kind: "high_precision", query: "needle", rationale: "r", expectedSignals: [] },
+    ], { limit: 1 });
+    expect(hits).toHaveLength(1);
+    expect(hits[0]?.truncated).toBe(true);
+  });
+
+  it("reads >1 MiB files via raw+json and falls back to git/blobs while enforcing blob SHA and size limits", async () => {
+    const bigBody = "x".repeat(1024 * 1024 + 16);
+    const bigBytes = Buffer.from(bigBody, "utf8");
+    const bigSha = createHash("sha1").update(`blob ${bigBytes.length}\0`).update(bigBytes).digest("hex");
+    const endpoints: string[] = [];
+
+    const provider = new GitHubEvidenceProvider({
+      token: "token",
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        const accept = new Headers(init?.headers).get("Accept") ?? "";
+        endpoints.push(`${url} [${accept}]`);
+        if (url.includes("/contents/raw-ok.txt")) {
+          if (accept === "application/vnd.github.raw+json") {
+            return new Response(bigBytes, { status: 200, headers: { "Content-Type": "application/octet-stream" } });
+          }
+          return Response.json({ type: "file", path: "raw-ok.txt", encoding: "none", size: bigBytes.length, sha: bigSha });
+        }
+        if (url.includes("/contents/blob-fallback.json")) {
+          if (accept === "application/vnd.github.raw+json") {
+            return new Response("unsupported", { status: 415 });
+          }
+          return Response.json({ type: "file", path: "blob-fallback.json", encoding: "none", size: bigBytes.length, sha: bigSha });
+        }
+        if (url.endsWith(`/repos/acme/tool/git/blobs/${bigSha}`)) {
+          return Response.json({ sha: bigSha, encoding: "base64", content: bigBytes.toString("base64") });
+        }
+        if (url.includes("/contents/oversized.bin")) {
+          return Response.json({ message: "too_large", errors: [{ code: "too_large" }] }, { status: 403 });
+        }
+        return new Response("unexpected", { status: 404 });
+      },
+    });
+
+    const rawFile = await provider.getFile({ repo: "acme/tool", path: "raw-ok.txt", ref: LOWER_SHA, maxBytes: 128 });
+    expect(rawFile).toMatchObject({
+      readStatus: "partial",
+      resolvedRevision: LOWER_SHA,
+      byteLength: bigBytes.length,
+      content: "x".repeat(128),
+    });
+
+    const blobFile = await provider.getFile({ repo: "acme/tool", path: "blob-fallback.json", ref: LOWER_SHA, maxBytes: 64 });
+    expect(blobFile).toMatchObject({
+      readStatus: "partial",
+      resolvedRevision: LOWER_SHA,
+      byteLength: bigBytes.length,
+      content: "x".repeat(64),
+    });
+    expect(endpoints.some((entry) => entry.includes(`/git/blobs/${bigSha}`))).toBe(true);
+
+    const oversized = await provider.getFile({ repo: "acme/tool", path: "oversized.bin", ref: LOWER_SHA });
+    expect(oversized).toMatchObject({
+      readStatus: "unavailable",
+      resolvedRevision: LOWER_SHA,
+      unavailableReason: expect.stringContaining("100 MiB"),
     });
   });
 });

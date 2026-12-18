@@ -17,6 +17,12 @@ export interface RunStore {
   saveRun(run: ResearchRun, options?: SaveRunOptions): Promise<string>;
 }
 
+/** Internal marker tracking the original pre-migration providerName on read-only legacy runs. */
+export const LEGACY_MIGRATED_PROVIDER = Symbol("research-orchestrator/legacyMigratedProvider");
+export interface LegacyProviderTagged {
+  readonly [LEGACY_MIGRATED_PROVIDER]?: string;
+}
+
 export interface EvidenceOptions {
   mode?: "mock" | "github" | "gh";
   noCache?: boolean;

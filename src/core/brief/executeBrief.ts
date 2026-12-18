@@ -1,4 +1,5 @@
 import type { EvidenceProvider, FileEvidence, FileReadRequest, NormalizedSearchResult, RepoSearchResult } from "../ports/EvidenceProvider.js";
+import { LEGACY_MIGRATED_PROVIDER, type LegacyProviderTagged } from "../ports/ResearchRuntime.js";
 import { randomUUID } from "node:crypto";
 import { candidateShell } from "../ports/EvidenceProvider.js";
 import type { ResearchBrief, BriefFact } from "../../schemas/researchBrief.js";
@@ -44,8 +45,11 @@ const REINVESTMENT_ROUND_READS = 8;
 export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps): Promise<ResearchRunV2> {
   const validate = deps.validateBrief ?? validateBrief;
   const brief = validate(input).brief;
-  if (deps.resumeRun && (deps.resumeRun.providerName !== deps.provider.name || deps.resumeRun.evidencePolicyVersion !== RESEARCH_RUN_V2_EVIDENCE_POLICY_VERSION || deps.resumeRun.brief?.id !== brief.id)) {
-    throw new Error(`Resume requires the same brief identity, provider, and evidence policy as its parent (${deps.resumeRun.providerName ?? "unknown"} → ${deps.provider.name}).`);
+  const resumeProvider = deps.resumeRun
+    ? ((deps.resumeRun as LegacyProviderTagged)[LEGACY_MIGRATED_PROVIDER] ?? deps.resumeRun.providerName)
+    : undefined;
+  if (deps.resumeRun && (resumeProvider !== deps.provider.name || deps.resumeRun.evidencePolicyVersion !== RESEARCH_RUN_V2_EVIDENCE_POLICY_VERSION || deps.resumeRun.brief?.id !== brief.id)) {
+    throw new Error(`Resume requires the same brief identity, provider, and evidence policy as its parent (${resumeProvider ?? "unknown"} → ${deps.provider.name}).`);
   }
   const now = deps.now ?? (() => new Date());
   const createdAt = deps.deterministic ? DEFAULT_TIME : now().toISOString();

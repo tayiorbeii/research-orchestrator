@@ -9,8 +9,12 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { ErrorCode } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { FileResearchCache, migrateLegacyCachedRun } from "../src/cache/FileResearchCache.js";
+import { executeBrief } from "../src/core/brief/executeBrief.js";
+import { loadFindParent } from "../src/core/contracts/findImplementations.js";
+import type { EvidenceProvider } from "../src/core/ports/EvidenceProvider.js";
 import { createServer } from "../src/mcp/server.js";
 import { findImplementations, resolveProvider } from "../src/mcp/tools/findImplementations.js";
+import type { ResearchBrief } from "../src/schemas/researchBrief.js";
 
 const CLI_ENTRY = resolve("dist/cli.js");
 const tempDirs: string[] = [];
@@ -355,5 +359,155 @@ describe("legacy cache compatibility & default github mode", () => {
     } finally {
       await client.close();
     }
+  });
+
+  it("blocks resuming migrated octocode runs in github mode with zero network requests", async () => {
+    const root = await mkdtemp(join(tmpdir(), "ro-legacy-resume-"));
+    tempDirs.push(root);
+    const cacheDir = join(root, "cache");
+    const runsDir = join(cacheDir, "runs");
+    const binDir = join(root, "bin");
+    const logPath = join(root, "gh-api.log");
+    await mkdir(runsDir, { recursive: true });
+    await mkdir(binDir, { recursive: true });
+
+    await writeFile(join(binDir, "gh"), `#!/usr/bin/env node
+const { appendFileSync } = require("node:fs");
+appendFileSync(${JSON.stringify(logPath)}, process.argv.slice(2).join(" ") + "\\n");
+process.exit(0);
+`, { mode: 0o755 });
+
+    const brief: ResearchBrief = {
+      id: "legacy-resume-brief",
+      revision: 1,
+      goal: "Check provider boundary across legacy octocode resume.",
+      questions: [
+        {
+          id: "q1",
+          statement: "Where is alphaToken implemented?",
+          intentHints: ["implementation_behavior"],
+          required: true,
+          answerScope: "One file",
+          obligations: [{ facts: [{ kind: "quotation", signals: ["alphaToken"] }], combine: "all", scope: "same_repository" }],
+        },
+      ],
+      mechanisms: [],
+      vocabulary: [
+        { id: "v1", text: "alphaToken", questionIds: ["q1"], kind: "symbol", origin: "user_supplied", status: "observed", sourceRefs: ["operator-request"] },
+      ],
+      seeds: [],
+      allowedSourceKinds: ["repository_file"],
+      budgets: {
+        maxQuestions: 4,
+        queryUnits: 8,
+        reconnaissanceReads: 2,
+        fileReads: 12,
+        fileReadsPerRepo: 4,
+        refinementRounds: 0,
+        refinementProbes: 0,
+        deadlineMs: 60_000,
+      },
+      readiness: { status: "ready" },
+      lookupOutcomes: [],
+    };
+
+    const runId = "legacy-octocode-v2-failed-probe";
+    const legacyV2 = {
+      ...makeLegacyV2Run(runId),
+      brief,
+      compiledProbes: [
+        {
+          id: "p1",
+          questionIds: ["q1"],
+          mechanismIds: [],
+          termIds: ["v1"],
+          purpose: "discovery",
+          intent: "Find alphaToken",
+          providerQuery: "alphaToken",
+          providerArgs: { endpoint: "codeSearch" },
+          expectedSourceKinds: ["repository_file"],
+          expectedPaths: [],
+          rationale: "Prior failed octocode bridge probe",
+          alternativesLeftOpen: [],
+          predecessorProbeIds: [],
+        },
+      ],
+      probeOutcomes: [
+        {
+          probeId: "p1",
+          status: "failed",
+          errorClass: "ResearchError",
+          failureKind: "transport_failure",
+          reason: "Legacy bridge failed",
+          resultIds: [],
+          queryUnits: 1,
+          requestCount: 1,
+          durationMs: 5,
+          predecessorProbeIds: [],
+        },
+      ],
+      budgetLedger: {
+        limits: brief.budgets,
+        consumed: {
+          queryUnits: 1,
+          rpcCount: 1,
+          unbudgetedMetadataCalls: 0,
+          metadataCallBreakdown: {},
+          reconnaissanceReads: 0,
+          fileReads: 0,
+          fileReadsByRepo: {},
+          refinementRounds: 0,
+          refinementProbes: 0,
+        },
+        startedAt: "2026-06-01T00:00:00.000Z",
+        deadlineAt: "2026-06-01T00:01:00.000Z",
+        cancelled: false,
+      },
+    };
+    const runPath = join(runsDir, `${runId}.json`);
+    const rawBytes = JSON.stringify(legacyV2, null, 2);
+    await writeFile(runPath, rawBytes, "utf8");
+    const briefPath = join(root, "brief.json");
+    await writeFile(briefPath, JSON.stringify(brief, null, 2), "utf8");
+
+    // 1. Reading artifacts continues to work without modifying the file on disk.
+    const cache = new FileResearchCache(cacheDir);
+    const loaded = await cache.loadRun(runId);
+    expect(loaded.providerName).toBe("github");
+    expect(await readFile(runPath, "utf8")).toBe(rawBytes);
+
+    // 2. Resuming against github fails both at loadFindParent and executeBrief.
+    await expect(loadFindParent(cache, runId, "github", brief.id)).rejects.toMatchObject({
+      code: "invalid_resume",
+      message: expect.stringContaining("Changing provider requires a fresh find"),
+    });
+    const fakeGithub = {
+      name: "github",
+      searchCapabilities: () => ({
+        capabilityVersion: "github-gh-search-query-v1",
+        revisionPinning: true,
+        supportedQualifiers: { codeSearch: [], repoSearch: [] },
+        codeSearch: true,
+        repoSearch: true,
+        issues: true,
+        batch: { codeSearch: false, repoSearch: false },
+      }),
+    } as unknown as EvidenceProvider;
+    await expect(
+      executeBrief(brief, {
+        provider: fakeGithub,
+        resumeRun: loaded as Extract<typeof loaded, { schemaVersion: 2 }>,
+      }),
+    ).rejects.toThrow(/provider/i);
+
+    // 3. CLI `find --resume` exits non-zero and issues zero provider/HTTP requests.
+    const cliRes = await spawnCli(
+      ["find", "--brief", briefPath, "--resume", runId, "--out", join(root, "resumed"), "--mode", "github", "--cache-dir", cacheDir],
+      { env: { PATH: `${binDir}:${process.env.PATH ?? ""}`, GITHUB_TOKEN: "", GH_TOKEN: "" } },
+    );
+    expect(cliRes.code).toBe(1);
+    expect(cliRes.stderr).toContain("error [invalid_resume]");
+    await expect(access(logPath)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(runPath, "utf8")).toBe(rawBytes);
   });
 });

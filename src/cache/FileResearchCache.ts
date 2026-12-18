@@ -10,7 +10,12 @@ import {
   downgradeImportedAnchor,
   downgradeImportedScore,
 } from "../core/evidencePolicy.js";
-import { ResearchCacheReadError, type RepoVisibilityState, type SaveRunOptions } from "../core/ports/ResearchRuntime.js";
+import {
+  LEGACY_MIGRATED_PROVIDER,
+  ResearchCacheReadError,
+  type RepoVisibilityState,
+  type SaveRunOptions,
+} from "../core/ports/ResearchRuntime.js";
 
 export { ResearchCacheReadError } from "../core/ports/ResearchRuntime.js";
 
@@ -250,6 +255,12 @@ export class FileResearchCache {
           };
         }),
       } as ResearchRun;
+      if (isRecord(decoded) && typeof decoded.providerName === "string" && isRecord(migrated) && decoded.providerName !== migrated.providerName) {
+        Object.defineProperty(run, LEGACY_MIGRATED_PROVIDER, {
+          value: decoded.providerName,
+          enumerable: false,
+        });
+      }
       return version === "v1" ? { status: "legacy_v1", run } : { status: "ok", run };
     } catch (error) {
       return { status: "corrupt_json", message: `Cached run ${runId} does not match its schema: ${(error as Error).message}` };

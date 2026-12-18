@@ -4,7 +4,7 @@ You are working on a new project called **Research Orchestrator**.
 
 ## Mission
 
-Build a TypeScript/Node tool that turns high-level implementation research goals into grounded planning artifacts. The tool should use Octocode when available for evidence collection, optionally enrich selected repositories with DeepWiki, and produce structured markdown/JSON artifacts that another coding agent can use to implement a feature.
+Build a TypeScript/Node tool that turns high-level implementation research goals into grounded planning artifacts. The tool uses the owned GitHub evidence adapters (`GhGitHubEvidenceProvider` / `GitHubEvidenceProvider`) for evidence collection, optionally enriches public repositories with DeepWiki, and produces structured markdown/JSON artifacts that another coding agent can use to implement a feature.
 
 Example user goal:
 
@@ -24,16 +24,13 @@ Example user goal:
 
 This is not another code search wrapper. It is a **research workflow engine**.
 
-Octocode should handle evidence primitives:
+The GitHub evidence adapters handle evidence primitives:
 
 - GitHub repo/code search
-- file reads
+- SHA-pinned file reads
 - repo tree browsing
-- npm package lookup
-- clone/materialize if needed
-- local search
-- structural search
-- LSP proof when needed
+- issue & pull request lookup
+- local clone/materialization and structural indexing (`repo.map`, `repo.callGraph`)
 
 Research Orchestrator should handle:
 
@@ -50,7 +47,7 @@ Research Orchestrator should handle:
 
 ## Implementation constraints
 
-Use TypeScript. Prefer small modules with explicit interfaces. Use Zod for runtime validation if available. Keep adapters isolated behind interfaces.
+Use TypeScript. Prefer small modules with explicit interfaces. Use Effect Schema for runtime validation. Keep adapters isolated behind `EvidenceProvider` and Effect Context ports.
 
 Start with a vertical slice before attempting MCP:
 
@@ -63,7 +60,7 @@ goal string
   -> research.md + evidence.json
 ```
 
-If Octocode MCP is not available in the current environment, create an adapter interface and a mock/in-memory adapter so the project is still testable. Do not block implementation on live GitHub access.
+If GitHub credentials (`gh auth login` or `GITHUB_TOKEN`/`GH_TOKEN`) are not available in the current environment, use the mock adapter and dependency-injected tests so the project remains testable without live GitHub access.
 
 ## Recommended initial project structure
 
@@ -78,8 +75,11 @@ src/
     extractPattern.ts
     writeArtifacts.ts
   adapters/
-    EvidenceProvider.ts
-    OctocodeEvidenceProvider.ts
+    github-gh/
+      GhGitHubEvidenceProvider.ts
+    deepwiki-mcp/
+    code-intel/
+    sqlite-store/
     GitHubEvidenceProvider.ts
     DeepWikiExplainer.ts
     MockEvidenceProvider.ts
@@ -130,13 +130,13 @@ The `--mock` flow should use `examples/sample_research_run.json` to produce:
 
 ## Second milestone
 
-Implement real adapter stubs with clear boundaries:
+Implement the owned evidence adapters behind `EvidenceProvider` and `RepoExplainer`:
 
-- `OctocodeEvidenceProvider`
-- `DeepWikiExplainer`
-- `GitHubEvidenceProvider`
+- `GhGitHubEvidenceProvider`
+- `GitHubEvidenceProvider` (REST fallback)
+- `DeepWikiExplainer` / `DeepWikiOrientationExplainer`
 
-The first real provider can still throw a helpful "not configured" error if credentials/tools are unavailable. Keep the interfaces stable.
+Real providers should throw a structured `provider_not_configured` error if credentials/tools are unavailable rather than guessing. Keep the interfaces stable.
 
 ## Third milestone
 
@@ -157,7 +157,6 @@ Do not build:
 - a custom semantic search engine
 - an embedding database
 - a browser automation dependency for DeepWiki as the only path
-- a full replacement for Octocode
 - a web UI
 
 ## Acceptance criteria
@@ -174,7 +173,7 @@ The initial implementation is acceptable when:
    - toy
    - false_positive
 4. Every accepted repo in generated artifacts includes evidence anchors.
-5. The code is organized so real Octocode/DeepWiki providers can be added without rewriting core logic.
+5. The code is organized behind `EvidenceProvider` and Effect ports so GitHub and DeepWiki providers can evolve without rewriting core logic.
 6. Security/privacy rules are enforced in artifact writing:
    - no token values
    - no secret values
