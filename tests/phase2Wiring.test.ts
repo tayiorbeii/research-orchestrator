@@ -2,7 +2,11 @@ import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Effect } from "effect";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { CachedEvidenceProvider, openResearchDb, SqliteCacheStore, SqliteQuotaCoordinator } from "../src/adapters/sqlite-store/index.js";
+import { executeBrief } from "../src/core/brief/executeBrief.js";
+import { DEFAULT_BRIEF_BUDGETS, type ResearchBrief } from "../src/schemas/researchBrief.js";
 import { MockEvidenceProvider } from "../src/adapters/MockEvidenceProvider.js";
 import { FileResearchCache, ResearchCacheReadError } from "../src/cache/FileResearchCache.js";
 import { runPipeline } from "../src/core/pipeline.js";
@@ -16,6 +20,9 @@ import { explainRepoPattern } from "../src/mcp/tools/explainRepoPattern.js";
 import type { ClaimAssessor } from "../src/core/assessment/types.js";
 import { collectEvidence } from "../src/core/collectEvidence.js";
 import type { EvidenceProvider } from "../src/adapters/EvidenceProvider.js";
+import { GhGitHubEvidenceProvider, type GhCommandRunner } from "../src/adapters/github-gh/index.js";
+import { GitHubEvidenceProvider } from "../src/adapters/GitHubEvidenceProvider.js";
+import { ResearchError } from "../src/core/errors.js";
 
 const GOAL = "Build a Next.js + Convex app with email magic links via Resend.";
 
@@ -132,6 +139,199 @@ describe("Phase 2 v2 wiring", () => {
     } as unknown as EvidenceProvider;
     const unavailable = await collectEvidence(unavailableProvider, run.featureSpec, candidate, () => new Date(0));
     expect(unavailable.observations[0]).toMatchObject({ path: `provider/${candidate.matchedPaths[0]}`, readStatus: "unavailable" });
+  });
+
+  it("records public-repo 404s and thrown not_found as unavailable with 'not found' warnings while keeping access_denied as failed", async () => {
+    const sha = "a".repeat(40);
+    const run = await runPipeline({ goal: GOAL, provider: new MockEvidenceProvider(), deterministic: true });
+    const candidate = {
+      ...run.candidates[0]!,
+      repo: "acme/tool",
+      owner: "acme",
+      name: "tool",
+      defaultBranch: sha,
+      matchedPaths: ["src/missing.ts"],
+    };
+
+    const ghPublicRunner: GhCommandRunner = {
+      run: async (args) => {
+        const endpoint = args[4];
+        if (endpoint?.includes("/contents/src/missing.ts")) {
+          return {
+            exitCode: 1,
+            stdout: Buffer.from("HTTP/2.0 404 Not Found\r\nContent-Type: application/json\r\n\r\n{\"message\":\"Not Found\"}"),
+          };
+        }
+        if (endpoint?.includes(`/commits/${sha}`)) {
+          return {
+            exitCode: 0,
+            stdout: Buffer.from(`HTTP/2.0 200 OK\r\n\r\n${sha}`),
+          };
+        }
+        return {
+          exitCode: 0,
+          stdout: Buffer.from(`HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n${JSON.stringify({ full_name: "acme/tool", owner: { login: "acme" }, name: "tool", private: false, visibility: "public" })}`),
+        };
+      },
+    };
+    const restPublicProvider = new GitHubEvidenceProvider({
+      token: "token",
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.includes("/contents/src/missing.ts")) {
+          return Response.json({ message: "Not Found" }, { status: 404 });
+        }
+        if (url.endsWith(`/repos/acme/tool/commits/${sha}`)) {
+          return new Response(sha, { status: 200 });
+        }
+        return Response.json({ full_name: "acme/tool", owner: { login: "acme" }, name: "tool", private: false, visibility: "public" });
+      },
+    });
+
+    for (const provider of [new GhGitHubEvidenceProvider({ runner: ghPublicRunner }), restPublicProvider]) {
+      const collected = await collectEvidence(provider, run.featureSpec, candidate, () => new Date(0));
+      expect(collected.observations[0]).toMatchObject({ path: "src/missing.ts", readStatus: "unavailable" });
+      const warning = collected.warnings.find((entry) => entry.startsWith("missingProof:"));
+      expect(warning).toBe("missingProof: acme/tool:src/missing.ts not found (File not found in public repository (HTTP 404): src/missing.ts.).");
+      expect(warning).not.toMatch(/could not be read|read failed|denied access/i);
+    }
+
+    const fallbackNotFoundProvider = {
+      name: "github" as const,
+      getFile: async ({ repo, path }: { repo: string; path: string }) => ({
+        provider: "github" as const,
+        repo,
+        path,
+        readStatus: "unavailable" as const,
+        errorKind: "not_found" as const,
+      }),
+    } as unknown as EvidenceProvider;
+    const fallbackResult = await collectEvidence(fallbackNotFoundProvider, run.featureSpec, candidate, () => new Date(0));
+    expect(fallbackResult.observations[0]).toMatchObject({ path: "src/missing.ts", readStatus: "unavailable" });
+    expect(fallbackResult.warnings).toContain("missingProof: acme/tool:src/missing.ts not found (File not found (HTTP 404).).");
+
+    const thrownNotFoundProvider = {
+      name: "github" as const,
+      getFile: async () => {
+        throw new ResearchError("not_found", "File absent at pinned commit.");
+      },
+    } as unknown as EvidenceProvider;
+    const thrownResult = await collectEvidence(thrownNotFoundProvider, run.featureSpec, candidate, () => new Date(0));
+    expect(thrownResult.observations[0]).toMatchObject({
+      path: "src/missing.ts",
+      readStatus: "unavailable",
+      truncationNotice: "File absent at pinned commit.",
+    });
+    expect(thrownResult.warnings).toContain("missingProof: acme/tool:src/missing.ts not found (File absent at pinned commit.).");
+
+    const ghDeniedRunner = (status: string): GhCommandRunner => ({
+      run: async (args) => {
+        const endpoint = args[4];
+        if (endpoint?.includes("/contents/src/missing.ts")) {
+          return {
+            exitCode: 1,
+            stdout: Buffer.from(`HTTP/2.0 ${status}\r\nContent-Type: application/json\r\n\r\n{"message":"Denied"}`),
+          };
+        }
+        return {
+          exitCode: 0,
+          stdout: Buffer.from(`HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n${JSON.stringify({ full_name: "acme/tool", owner: { login: "acme" }, name: "tool", private: true, visibility: "private" })}`),
+        };
+      },
+    });
+    const restDeniedProvider = (status: number) => new GitHubEvidenceProvider({
+      token: "token",
+      fetchImpl: async (input) => {
+        if (String(input).includes("/contents/src/missing.ts")) {
+          return Response.json({ message: "Denied" }, { status, headers: { "X-RateLimit-Remaining": "50" } });
+        }
+        return Response.json({ full_name: "acme/tool", owner: { login: "acme" }, name: "tool", private: true, visibility: "private" });
+      },
+    });
+
+    for (const provider of [
+      new GhGitHubEvidenceProvider({ runner: ghDeniedRunner("401 Unauthorized") }),
+      new GhGitHubEvidenceProvider({ runner: ghDeniedRunner("403 Forbidden") }),
+      new GhGitHubEvidenceProvider({ runner: ghDeniedRunner("404 Not Found") }),
+      restDeniedProvider(401),
+      restDeniedProvider(403),
+      restDeniedProvider(404),
+    ]) {
+      const denied = await collectEvidence(provider, run.featureSpec, candidate, () => new Date(0));
+      expect(denied.observations[0]).toMatchObject({ path: "src/missing.ts", readStatus: "failed" });
+      expect(denied.warnings.some((entry) => entry.startsWith("missingProof: acme/tool:src/missing.ts read failed ("))).toBe(true);
+    }
+
+    // Content-free invariant for not_found (even if an untrusted provider supplies content)
+    const spoofedNotFoundProvider = {
+      name: "github" as const,
+      getFile: async ({ repo, path }: { repo: string; path: string }) => ({
+        provider: "github" as const,
+        repo,
+        path,
+        resolvedRevision: sha,
+        readStatus: "unavailable" as const,
+        errorKind: "not_found" as const,
+        content: "spoofed proof bytes",
+        unavailableReason: "File not found in public repository (HTTP 404): src/missing.ts.",
+      }),
+    } as unknown as EvidenceProvider;
+    const spoofedDir = await mkdtemp(join(tmpdir(), "p2-notfound-content-"));
+    try {
+      const db = openResearchDb({ rootDir: spoofedDir });
+      try {
+        const cache = new SqliteCacheStore(db);
+        const quota = new SqliteQuotaCoordinator(db);
+        const cachedSpoofed = new CachedEvidenceProvider(spoofedNotFoundProvider, cache, quota);
+        const spoofedResult = await collectEvidence(cachedSpoofed, run.featureSpec, candidate, () => new Date(0));
+        expect(spoofedResult.observations[0]).toMatchObject({ path: "src/missing.ts", readStatus: "unavailable" });
+        expect(spoofedResult.observations[0]?.excerpt).toBeUndefined();
+        const blobSha = createHash("sha1").update(`blob ${Buffer.byteLength("spoofed proof bytes")}\0spoofed proof bytes`).digest("hex");
+        expect(await Effect.runPromise(cache.getPublicBlob("acme/tool", blobSha))).toBeUndefined();
+      } finally {
+        db.close();
+      }
+    } finally {
+      await rm(spoofedDir, { recursive: true, force: true });
+    }
+
+    // Missing filenames containing "budget" or "deadline" do not trigger false budget exhaustion receipts
+    const briefWithDeadlineFile: ResearchBrief = {
+      id: "brief-deadline-name",
+      revision: 1,
+      goal: "Inspect deadline handling",
+      questions: [{
+        id: "q1",
+        statement: "Does deadline.ts exist?",
+        intentHints: ["implementation_behavior"],
+        required: true,
+        answerScope: "One file.",
+        obligations: [{ facts: [{ kind: "quotation", signals: ["deadlineGuard"], path: "src/deadline.ts" }], combine: "all", scope: "same_repository" }],
+      }],
+      mechanisms: [],
+      vocabulary: [{ id: "v1", text: "deadlineGuard", questionIds: ["q1"], kind: "symbol", origin: "user_supplied", status: "observed" }],
+      seeds: [{ repo: "acme/tool", origin: "user_supplied", paths: ["src/deadline.ts"] }],
+      allowedSourceKinds: ["repository_file"],
+      budgets: { ...DEFAULT_BRIEF_BUDGETS },
+      readiness: { status: "ready" },
+      lookupOutcomes: [],
+    };
+    const deadlineProvider = new GitHubEvidenceProvider({
+      token: "token",
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.includes("/contents/src/deadline.ts")) return Response.json({ message: "Not Found" }, { status: 404 });
+        if (url.endsWith(`/repos/acme/tool/commits/${sha}`)) return new Response(sha, { status: 200 });
+        return Response.json({ full_name: "acme/tool", owner: { login: "acme" }, name: "tool", default_branch: sha, private: false, visibility: "public" });
+      },
+    });
+    const briefRun = await executeBrief(briefWithDeadlineFile, {
+      provider: deadlineProvider,
+      deterministic: true,
+      compileProbes: (_brief, _cap, ledger) => ({ probes: [], failures: [], ledger }),
+    });
+    expect(briefRun.observations[0]).toMatchObject({ path: "src/deadline.ts", readStatus: "unavailable" });
+    expect(briefRun.budgetLedger?.exhaustion?.repositories ?? []).toEqual([]);
   });
 
   it("stores bounded excerpts for large source reads with matching line ranges", async () => {

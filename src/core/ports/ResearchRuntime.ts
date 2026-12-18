@@ -4,6 +4,7 @@ import type { BudgetLimits } from "../../schemas/researchBrief.js";
 import type { CacheStore } from "./CacheStore.js";
 import type { ResearchRun } from "../../schemas/researchRun.js";
 import type { EvidenceProvider } from "./EvidenceProvider.js";
+import { ResearchError } from "../errors.js";
 
 export type RepoVisibilityState = "public" | "private" | "internal" | "unknown";
 
@@ -21,8 +22,36 @@ export interface RunStore {
 export const LEGACY_MIGRATED_PROVIDER = Symbol("research-orchestrator/legacyMigratedProvider");
 /** Non-enumerable marker set on SQLite-cached responses so visibility tracking never treats stale cache hits as live public confirmation. */
 export const CACHED_VISIBILITY_RESULT = Symbol("research-orchestrator/cachedVisibilityResult");
+/** Non-enumerable marker carrying live visibility observed during a fallback probe (for example, a 404 metadata check). */
+export const OBSERVED_REPO_VISIBILITY = Symbol("research-orchestrator/observedRepoVisibility");
+export interface ObservedRepoVisibility {
+  readonly repo: string;
+  readonly canonicalRepo?: string;
+  readonly visibility: RepoVisibilityState;
+}
 export interface LegacyProviderTagged {
   readonly [LEGACY_MIGRATED_PROVIDER]?: string;
+}
+
+export function markObservedRepoVisibility<T extends object>(value: T, info: ObservedRepoVisibility): T {
+  Object.defineProperty(value, OBSERVED_REPO_VISIBILITY, {
+    value: info,
+    enumerable: false,
+    configurable: true,
+  });
+  return value;
+}
+
+export function readObservedRepoVisibility(value: unknown): ObservedRepoVisibility | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const info = (value as { [OBSERVED_REPO_VISIBILITY]?: unknown })[OBSERVED_REPO_VISIBILITY];
+  if (!info || typeof info !== "object") return undefined;
+  const { repo, canonicalRepo, visibility } = info as Partial<ObservedRepoVisibility>;
+  if (typeof repo !== "string") return undefined;
+  if (visibility !== "public" && visibility !== "private" && visibility !== "internal" && visibility !== "unknown") {
+    return undefined;
+  }
+  return { repo, canonicalRepo: typeof canonicalRepo === "string" ? canonicalRepo : undefined, visibility };
 }
 
 export function markCachedVisibilityResult<T>(value: T): T {
@@ -79,7 +108,7 @@ export function inferRepoVisibility(meta: { visibility?: string; private?: boole
     return meta.visibility;
   }
   if (meta.private === true) return "private";
-  if (meta.private === false) return "public";
+  if (meta.visibility == null && meta.private === false) return "public";
   return "unknown";
 }
 
@@ -175,6 +204,30 @@ export function trackRepoVisibility(provider: EvidenceProvider): {
             return meta;
           } catch (error) {
             recordWithAliases(args[0]?.repo, "unknown", true);
+            throw error;
+          }
+        };
+      }
+      if (prop === "getFile") {
+        return async (...args: Parameters<EvidenceProvider["getFile"]>) => {
+          try {
+            const file = await target.getFile(...args);
+            const observed = readObservedRepoVisibility(file);
+            if (observed) {
+              linkAlias(args[0]?.repo, observed.canonicalRepo);
+              recordWithAliases(args[0]?.repo, observed.visibility, true);
+              if (observed.canonicalRepo) recordWithAliases(observed.canonicalRepo, observed.visibility, true);
+            }
+            return file;
+          } catch (error) {
+            const observed = readObservedRepoVisibility(error);
+            if (observed) {
+              linkAlias(args[0]?.repo, observed.canonicalRepo);
+              recordWithAliases(args[0]?.repo, observed.visibility, true);
+              if (observed.canonicalRepo) recordWithAliases(observed.canonicalRepo, observed.visibility, true);
+            } else if (error instanceof ResearchError && error.code === "access_denied") {
+              recordWithAliases(args[0]?.repo, "unknown", true);
+            }
             throw error;
           }
         };
