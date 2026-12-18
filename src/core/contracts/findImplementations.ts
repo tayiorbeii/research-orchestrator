@@ -103,9 +103,10 @@ export async function findImplementations(parsed: FindImplementationsInput, deps
     resumeLedger: resumeRun?.budgetLedger,
     resumeRun,
     parentRunId: resumeRun?.id,
+    repoVisibility: live ? visibility : undefined,
   });
   const evidence = runAnchors(run);
-  if (parsed.outDir) run.artifacts = await writeArtifacts(run, parsed.outDir, { evidence, repoVisibility: visibility });
+  if (parsed.outDir) run.artifacts = await writeArtifacts(run, parsed.outDir, { evidence, ...(live ? { repoVisibility: visibility } : {}) });
   if (!parsed.noCache && !deps.noCache) {
     const savedPath = await runs.saveRun(run, { repoVisibility: visibility });
     if (!savedPath) {

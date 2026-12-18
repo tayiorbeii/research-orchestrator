@@ -133,80 +133,12 @@ const PRIVATE_EXPLANATION_NOTE =
 const PRIVATE_WARNING =
   "Private or unconfirmed-visibility repository source excerpts were omitted from written artifacts.";
 const SOURCE_REF_WARNING_RE =
-  /^(source reference: ([^:\s]+):.+? \([^)]+\) references \S+?) \([\s\S]*\)(; (?:scheduled within the file-read budget|not read because the repository file-read budget was exhausted)\.)$/;
+  /^(source reference: ([^:\s]+):.+? \((?:[^()\s]+|observation unavailable)\) references .+?) \([\s\S]*\)(; (?:scheduled within the file-read budget|not read because the repository file-read budget was exhausted)\.)$/;
 
-function isEntirelySyntheticMockRun(
-  run: ResearchRun,
-  evidence: EvidenceAnchor[] | undefined,
-  flaggedPrivate: ReadonlySet<string>,
-): boolean {
-  if (flaggedPrivate.size > 0) return false;
-  if (run.evidenceOrigin === "repository_observation") return false;
-  if (run.providerName !== undefined && run.providerName !== "mock") return false;
-
-  const allExplanations = [
-    ...run.explanations,
-    ...(run.explanationResults ?? []).flatMap((entry) =>
-      entry.status === "succeeded" ? [entry.explanation] : [],
-    ),
-  ];
-  const allAnchors = [
-    ...(evidence ?? []),
-    ...collectRunAnchors(run),
-    ...(run.observations ?? []).flatMap((observation) => (observation.anchor ? [observation.anchor] : [])),
-    ...run.scoredCandidates.flatMap((scored) =>
-      [...scored.positiveSignals, ...scored.negativeSignals].flatMap((signal) => signal.evidence ?? []),
-    ),
-    ...(run.explanationResults ?? []).flatMap((entry) =>
-      entry.status === "succeeded"
-        ? [
-            ...entry.explanation.answers.flatMap((answer) => answer.evidence),
-            ...entry.explanation.implementationMap.files.flatMap((file) => file.evidence),
-          ]
-        : [],
-    ),
-  ];
-
-  if (!allAnchors.every((anchor) => anchor.provider === "mock")) return false;
-  if (!(run.observations ?? []).every((observation) =>
-    observation.provider === "mock" && (!observation.anchor || observation.anchor.provider === "mock"),
-  )) {
-    return false;
-  }
-  if (!allExplanations.every((explanation) =>
-    explanation.source === "mock" && explanation.evidenceOrigin !== "repository_observation",
-  )) {
-    return false;
-  }
-
-  const mockRepos = new Set<string>();
-  for (const observation of run.observations ?? []) {
-    if (observation.repo) mockRepos.add(observation.repo.toLowerCase());
-  }
-  for (const anchor of allAnchors) {
-    if (anchor.repo) mockRepos.add(anchor.repo.toLowerCase());
-  }
-  for (const explanation of allExplanations) mockRepos.add(explanation.repo.toLowerCase());
-
-  if (!(run.assessments ?? []).every((assessment) =>
-    assessment.evidenceOrigin !== "live" &&
-    (assessment.evidenceOrigin === "synthetic" || mockRepos.has(assessment.subject.repo.toLowerCase())),
-  )) {
-    return false;
-  }
-  if (!run.candidates.every((candidate) => candidate.raw === undefined || mockRepos.has(candidate.repo.toLowerCase()))) {
-    return false;
-  }
-  for (const warning of run.warnings) {
-    const match = SOURCE_REF_WARNING_RE.exec(warning);
-    if (match && !mockRepos.has(match[2]!.toLowerCase())) return false;
-  }
-
+function hasExternalOrigin(run: ResearchRun): boolean {
   return (
-    run.providerName === "mock" ||
-    allAnchors.length > 0 ||
-    (run.observations?.length ?? 0) > 0 ||
-    allExplanations.length > 0
+    run.observations?.some((observation) => observation.origin === "external") === true ||
+    run.assessments?.some((assessment) => assessment.assessorOrigin === "external") === true
   );
 }
 
@@ -235,15 +167,15 @@ function omitPrivateRepoContent(
   for (const candidate of run.candidates) recordIfFlagged(candidate.repo, candidate);
   for (const observation of run.observations ?? []) recordIfFlagged(observation.repo, observation);
 
-  if (isEntirelySyntheticMockRun(run, evidence, flaggedPrivate)) {
-    return { run, evidence };
-  }
+  const effectiveRepoVisibility =
+    options.repoVisibility ??
+    (hasExternalOrigin(run) ? new Map<string, RepoVisibilityState>() : undefined);
 
   const isNonPublic = (repo: string | undefined): boolean => {
-    if (!repo) return options.repoVisibility !== undefined;
+    if (!repo) return effectiveRepoVisibility !== undefined;
     const key = repo.toLowerCase();
     if (flaggedPrivate.has(key)) return true;
-    if (options.repoVisibility !== undefined) return options.repoVisibility.get(key) !== "public";
+    if (effectiveRepoVisibility !== undefined) return effectiveRepoVisibility.get(key) !== "public";
     return false;
   };
 

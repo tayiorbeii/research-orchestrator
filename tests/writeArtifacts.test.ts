@@ -6,9 +6,11 @@ import { runAnchors, runPipeline } from "../src/core/pipeline.js";
 import { collectEvidence } from "../src/core/collectEvidence.js";
 import { writeArtifacts } from "../src/core/writeArtifacts.js";
 import { writePlanArtifact } from "../src/core/contracts/writePlanArtifact.js";
+import { findImplementations } from "../src/core/contracts/findImplementations.js";
 import { redactSecrets } from "../src/core/redact.js";
 import { MockEvidenceProvider } from "../src/adapters/MockEvidenceProvider.js";
 import type { ResearchRunV2 } from "../src/schemas/index.js";
+import type { ResearchBrief } from "../src/schemas/researchBrief.js";
 
 const GOAL = "Build a Next.js + Convex app with email magic links via Resend.";
 
@@ -371,52 +373,140 @@ describe("writePlanArtifact unconfirmed visibility guard", () => {
         expect(spoofedJson).not.toContain(redacted);
       }
       expect(spoofedJson).toContain("source reference: public/repo:package.json (obs-pub-1) references scripts/ok.sh; not read because the repository file-read budget was exhausted.");
+
+      // Even when EVERY label is spoofed to "mock" / "synthetic_mock", inline writePlanArtifact
+      // and explicit repoVisibility still enforce private/unconfirmed scrubbing, including spaced paths.
+      const allMockAnchor = { ...privateAnchor, provider: "mock" as const };
+      const allMockExplanation = { ...privateExplanation, source: "mock" as const, evidenceOrigin: "synthetic_mock" as const, answers: [{ ...privateExplanation.answers[0]!, evidence: [allMockAnchor] }], implementationMap: { ...privateExplanation.implementationMap, files: [{ ...privateExplanation.implementationMap.files[0]!, evidence: [allMockAnchor] }] } };
+      const allMockSpoofRun = {
+        ...basePrivateRun,
+        evidenceOrigin: "synthetic_mock" as const,
+        providerName: "mock" as const,
+        candidates: [{ ...basePrivateRun.candidates[0]!, raw: { note: "RESTRICTED_RAW_987" } }],
+        observations: [{ ...basePrivateRun.observations[0]!, provider: "mock" as const, anchor: allMockAnchor }],
+        assessments: [{ ...basePrivateRun.assessments[0]!, evidenceOrigin: "synthetic" as const }],
+        explanations: [allMockExplanation],
+        explanationResults: [{ repo: "acme/private-repo", status: "succeeded" as const, explanation: allMockExplanation }],
+        warnings: [
+          "source reference: acme/private-repo:my app/package.json (obs-priv-1) references my app/scripts/helper.sh (node ./scripts/helper.sh (RESTRICTED_ARG)); scheduled within the file-read budget.",
+        ],
+      };
+
+      const allMockInlineDir = join(root, "all-mock-inline");
+      await writePlanArtifact(
+        { researchRun: allMockSpoofRun, evidence: [allMockAnchor], outDir: allMockInlineDir },
+        emptyRuns,
+      );
+      const allMockInlineJson = await readFile(join(allMockInlineDir, "evidence.json"), "utf8");
+      for (const redacted of ["RESTRICTED_MATCH_987", "RESTRICTED_RAW_987", "RESTRICTED_EXCERPT_987", "RESTRICTED_RATIONALE_987", "restricted-internal-dep", "restrictedHelper987", "RESTRICTED_ARG"]) {
+        expect(allMockInlineJson).not.toContain(redacted);
+      }
+      expect(allMockInlineJson).toContain("source reference: acme/private-repo:my app/package.json (obs-priv-1) references my app/scripts/helper.sh; scheduled within the file-read budget.");
+
+      const allMockVisibilityDir = join(root, "all-mock-vis");
+      await writeArtifacts(allMockSpoofRun, allMockVisibilityDir, {
+        evidence: [allMockAnchor],
+        repoVisibility: new Map([["acme/private-repo", "private"]]),
+      });
+      const allMockVisJson = await readFile(join(allMockVisibilityDir, "evidence.json"), "utf8");
+      for (const redacted of ["RESTRICTED_MATCH_987", "RESTRICTED_RAW_987", "RESTRICTED_EXCERPT_987", "RESTRICTED_RATIONALE_987", "restricted-internal-dep", "restrictedHelper987", "RESTRICTED_ARG"]) {
+        expect(allMockVisJson).not.toContain(redacted);
+      }
     } finally {
       await rm(root, { recursive: true, force: true });
     }
   });
 
-  it("omits source-reference match details for flagged private candidates during evidence collection", async () => {
-    const mockProvider = {
+  it("omits source-reference match details for unconfirmed/private repos during collection and findImplementations", async () => {
+    const sha = "c".repeat(40);
+    const liveProvider = {
       name: "github" as const,
-      getRepoMetadata: async ({ repo }: { repo: string }) => ({ repo, owner: "acme", name: "restricted", defaultBranch: "main" }),
-      resolveRevision: async () => ({ sha: "c".repeat(40), status: "immutable" as const }),
+      searchCapabilities: () => ({
+        capabilityVersion: "v1",
+        revisionPinning: true,
+        supportedQualifiers: { codeSearch: [], repoSearch: [] },
+        codeSearch: true,
+        repoSearch: true,
+        issues: false,
+        batch: { codeSearch: false, repoSearch: false },
+      }),
+      searchCode: async () => [],
+      searchRepos: async () => [],
+      getRepoMetadata: async () => { throw new Error("metadata lookup unavailable"); },
+      resolveRevision: async () => ({ sha, status: "immutable" as const }),
       getFile: async ({ repo, path }: { repo: string; path: string }) => ({
         provider: "github" as const,
         repo,
         path,
         readStatus: "complete" as const,
-        resolvedRevision: "c".repeat(40),
+        resolvedRevision: sha,
         content: path === "package.json"
-          ? '{"scripts":{"a":"echo 1 && node ./scripts/secret-a.sh","b":"echo 2 && node ./scripts/secret-b.sh"}}'
+          ? '{"scripts":{"a":"echo 1 && node ./scripts/helper-a.sh","b":"echo 2 && node ./scripts/helper-b.sh"}}'
           : "console.log('ok');",
       }),
     };
-    const collected = await collectEvidence(
-      mockProvider as never,
-      {
-        goal: "Check script ref",
-        goalKind: "research",
-        requirements: [{ key: "q1", description: "Check", required: true, signals: ["scripts"] }],
-        likelyFiles: [],
-        ecosystem: [],
-        requiredConcepts: [],
-      },
-      {
-        repo: "acme/restricted",
-        owner: "acme",
-        name: "restricted",
-        discoveredBy: ["test"],
-        matchedPaths: ["package.json", "f1.ts", "f2.ts", "f3.ts", "f4.ts", "f5.ts", "f6.ts", "f7.ts", "f8.ts", "f9.ts", "f10.ts"],
-        candidateSignals: [],
-        raw: { private: true },
-      },
+    const spec = {
+      goal: "Check script ref",
+      goalKind: "research" as const,
+      requirements: [{ key: "q1", description: "Check", required: true, signals: ["scripts"] }],
+      likelyFiles: [],
+      ecosystem: [],
+      requiredConcepts: [],
+    };
+    const candidate = {
+      repo: "acme/unconfirmed",
+      owner: "acme",
+      name: "unconfirmed",
+      discoveredBy: ["test"],
+      matchedPaths: ["package.json", "f1.ts", "f2.ts", "f3.ts", "f4.ts", "f5.ts", "f6.ts", "f7.ts", "f8.ts", "f9.ts", "f10.ts"],
+      candidateSignals: [],
+    };
+
+    // Unconfirmed visibility (omitted or unknown map entry) fails closed on literal quotations.
+    for (const repoVisibility of [undefined, new Map([["acme/unconfirmed", "unknown" as const]])]) {
+      const collected = await collectEvidence(liveProvider as never, spec, candidate, undefined, { repoVisibility });
+      const refWarnings = collected.warnings.filter((w) => w.startsWith("source reference:"));
+      expect(refWarnings.length).toBeGreaterThanOrEqual(2);
+      expect(refWarnings.join("\n")).toContain("references scripts/helper-a.sh; scheduled within the file-read budget.");
+      expect(refWarnings.join("\n")).toContain("references scripts/helper-b.sh; not read because the repository file-read budget was exhausted.");
+      expect(refWarnings.join("\n")).not.toContain("node ./scripts/helper-a.sh");
+      expect(refWarnings.join("\n")).not.toContain("node ./scripts/helper-b.sh");
+    }
+
+    // Confirmed public visibility retains literal quotations.
+    const publicCollected = await collectEvidence(liveProvider as never, spec, candidate, undefined, {
+      repoVisibility: new Map([["acme/unconfirmed", "public"]]),
+    });
+    expect(publicCollected.warnings.join("\n")).toContain("(node ./scripts/helper-a.sh); scheduled within the file-read budget.");
+
+    // findImplementations also omits source-reference quotations when metadata lookup fails.
+    const brief: ResearchBrief = {
+      id: "unconfirmed-source-ref",
+      revision: 1,
+      goal: "Check script ref",
+      questions: [{
+        id: "q1",
+        statement: "Does package.json declare example-pkg?",
+        intentHints: ["library_usage"],
+        required: true,
+        answerScope: "one declaration",
+        obligations: [{ facts: [{ kind: "dependency", packageName: "example-pkg", file: "package.json" }], combine: "all", scope: "same_repository" }],
+      }],
+      mechanisms: [],
+      vocabulary: [{ id: "v1", text: "example-pkg", questionIds: ["q1"], kind: "package", origin: "user_supplied", status: "observed", sourceRefs: ["operator-request"] }],
+      seeds: [{ repo: "acme/unconfirmed", origin: "user_supplied", paths: ["package.json"] }],
+      allowedSourceKinds: ["repository_file"],
+      budgets: { maxQuestions: 2, queryUnits: 0, reconnaissanceReads: 0, fileReads: 4, fileReadsPerRepo: 4, refinementRounds: 0, refinementProbes: 0, deadlineMs: 60_000 },
+      readiness: { status: "ready" },
+      lookupOutcomes: [],
+    };
+    const found = await findImplementations(
+      { brief, mode: "github" },
+      { provider: liveProvider as never, runs: { loadRun: async () => { throw new Error("unused"); }, saveRun: async () => "" }, noCache: true },
     );
-    const refWarnings = collected.warnings.filter((w) => w.startsWith("source reference:"));
-    expect(refWarnings.length).toBeGreaterThanOrEqual(2);
-    expect(refWarnings.join("\n")).toContain("references scripts/secret-a.sh; scheduled within the file-read budget.");
-    expect(refWarnings.join("\n")).toContain("references scripts/secret-b.sh; not read because the repository file-read budget was exhausted.");
-    expect(refWarnings.join("\n")).not.toContain("node ./scripts/secret-a.sh");
-    expect(refWarnings.join("\n")).not.toContain("node ./scripts/secret-b.sh");
+    const returnedRefWarnings = found.warnings.filter((w) => w.startsWith("source reference:"));
+    expect(returnedRefWarnings.length).toBeGreaterThanOrEqual(1);
+    expect(returnedRefWarnings.join("\n")).toContain("references scripts/helper-a.sh; scheduled within the file-read budget.");
+    expect(returnedRefWarnings.join("\n")).not.toContain("node ./scripts/helper-a.sh");
   });
 });

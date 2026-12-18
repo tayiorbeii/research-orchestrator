@@ -1,5 +1,5 @@
 import type { EvidenceProvider, FileEvidence, FileReadRequest, NormalizedSearchResult, RepoSearchResult } from "../ports/EvidenceProvider.js";
-import { LEGACY_MIGRATED_PROVIDER, type LegacyProviderTagged } from "../ports/ResearchRuntime.js";
+import { LEGACY_MIGRATED_PROVIDER, type LegacyProviderTagged, type RepoVisibilityState } from "../ports/ResearchRuntime.js";
 import { randomUUID } from "node:crypto";
 import { candidateShell } from "../ports/EvidenceProvider.js";
 import type { ResearchBrief, BriefFact } from "../../schemas/researchBrief.js";
@@ -27,6 +27,7 @@ export interface ExecuteBriefDeps {
   resumeLedger?: BudgetLedger;
   resumeRun?: ResearchRunV2;
   parentRunId?: string;
+  repoVisibility?: ReadonlyMap<string, RepoVisibilityState>;
 }
 
 function probeFailureKind(error: unknown): ProbeOutcome["failureKind"] {
@@ -265,7 +266,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
   const targets = proofTargetsFromBrief(brief);
   for (const [index, candidate] of candidates.entries()) {
     if (index >= (deps.maxReposToProve ?? candidates.length)) continue;
-    const collected = await collectEvidence(readProvider, targets, candidate, deps.deterministic ? () => new Date(DEFAULT_TIME) : now, { allowedSourceKinds: brief.allowedSourceKinds });
+    const collected = await collectEvidence(readProvider, targets, candidate, deps.deterministic ? () => new Date(DEFAULT_TIME) : now, { allowedSourceKinds: brief.allowedSourceKinds, repoVisibility: deps.repoVisibility });
     observations.push(...collected.observations);
     anchors.push(...collected.anchors);
     warnings.push(...collected.warnings);
@@ -344,7 +345,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
       }
       const existing = observations.filter((observation) => observation.repo === repo).length;
       const collected = await collectEvidence(readProvider, targets, candidate, deps.deterministic ? () => new Date(DEFAULT_TIME) : now, {
-        allowedSourceKinds: brief.allowedSourceKinds, paths, observationOffset: existing, anchorOffset: anchors.filter((anchor) => anchor.repo === repo).length,
+        allowedSourceKinds: brief.allowedSourceKinds, paths, observationOffset: existing, anchorOffset: anchors.filter((anchor) => anchor.repo === repo).length, repoVisibility: deps.repoVisibility,
       });
       observations.push(...collected.observations);
       anchors.push(...collected.anchors);
