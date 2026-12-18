@@ -10,7 +10,7 @@ export interface CreateServerOptions extends LiveLayerOptions {
   timeoutMsFor?: (name: string) => number;
 }
 
-/** SDK server exposing all 19 owned and legacy research tools for custom transports. */
+/** SDK server exposing all 22 owned and legacy research tools for custom transports. */
 export function createServer(options: CreateServerOptions = {}): McpServer {
   const server = new McpServer(
     { name: "research-orchestrator", version: "0.1.0" },

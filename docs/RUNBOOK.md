@@ -279,9 +279,12 @@ npx tsx src/cli.ts mcp
 ```
 
 Starts a stdio MCP server (server name `research-orchestrator` v0.1.0) exposing
-five tools: **`research.planResearch`**, **`research.findImplementations`**,
-**`research.scoreRepos`**, **`research.explainRepoPattern`**, and
-**`research.writePlanArtifact`**. See §10 for client wiring.
+**22 tools**: the five workflow tools (**`research.planResearch`**, **`research.findImplementations`**,
+**`research.scoreRepos`**, **`research.explainRepoPattern`**, **`research.writePlanArtifact`**)
+and 17 owned capability tools (`research.plan`, `research.find`, `research.artifacts`,
+`gh.searchCode`, `gh.searchRepos`, `gh.getFile`, `gh.getTree`, `gh.getPr`,
+`gh.searchIssues`, `gh.getIssue`, `repo.explain`, `repo.map`, `repo.callGraph`,
+`cache.clear`, `system.doctor`, `system.eval`, `system.schema`). See §11 for client wiring.
 
 ### `--help`
 
@@ -508,15 +511,20 @@ npx tsx src/cli.ts mcp      # dev
 node dist/cli.js mcp        # built
 ```
 
-It speaks MCP over stdio and exposes:
+It speaks MCP over stdio and exposes **22 strict-schema tools**:
 
 | Tool | Purpose |
 | --- | --- |
 | `research.planResearch` | Draft or validate a brief and return vocabulary needs without provider calls. |
 | `research.findImplementations` | Execute a brief or conservative goal input; supports resume and budget overrides. |
-| `scoreRepos` | Score candidate repos against a feature spec. |
-| `explainRepoPattern` | Extract the implementation pattern from evidence. |
-| `writePlanArtifact` | Render a plan/checklist from a research run. |
+| `research.scoreRepos` | Score candidate repos against a feature spec. |
+| `research.explainRepoPattern` | Extract the implementation pattern from evidence. |
+| `research.writePlanArtifact` | Render a plan/checklist from a research run. |
+| `research.plan` / `research.find` / `research.artifacts` | Owned capability equivalents for planning, brief discovery, and artifact rendering. |
+| `gh.searchCode` / `gh.searchRepos` / `gh.getFile` / `gh.getTree` / `gh.getPr` | Direct GitHub code, repository, commit-pinned file/tree, and pull request reads. |
+| `gh.searchIssues` / `gh.getIssue` | GitHub issue search and single-issue retrieval. |
+| `repo.explain` / `repo.map` / `repo.callGraph` | DeepWiki orientation (`verified: false`), PageRank AST map, and TypeScript/AST call hierarchy. |
+| `cache.clear` / `system.doctor` / `system.eval` / `system.schema` | Local SQLite/cache management, preflight diagnostics, offline eval, and schema catalog. |
 
 ### Connecting from an MCP client (e.g. Claude Desktop)
 

@@ -3,7 +3,7 @@ import { defineContract, implement, toCatalog, signatureLineOf } from "../../cap
 import { ResearchRuntimePort } from "../ports/ResearchRuntime.js";
 import {
   searchCodeCapability, searchReposCapability, getFileCapability, getTreeCapability, getPrCapability,
-  explainCapability, callGraphCapability, clearCacheCapability,
+  searchIssuesCapability, getIssueCapability, explainCapability, repoMapCapability, callGraphCapability, clearCacheCapability,
 } from "./evidence.js";
 import { planCapability, findCapability, artifactsCapability, scoreReposCapability, writePlanArtifactCapability } from "./research.js";
 import { attempt, jsonOutput, capabilityFailureSchema } from "./failure.js";
@@ -49,7 +49,8 @@ export const schemaCapability = implement(defineContract("system.schema", {
 export const researchCapabilities = [
   planCapability, findCapability, artifactsCapability, scoreReposCapability, writePlanArtifactCapability,
   searchCodeCapability, searchReposCapability, getFileCapability, getTreeCapability, getPrCapability,
-  explainCapability, callGraphCapability, clearCacheCapability, doctorCapability, evalCapability, schemaCapability,
+  searchIssuesCapability, getIssueCapability, explainCapability, repoMapCapability, callGraphCapability,
+  clearCacheCapability, doctorCapability, evalCapability, schemaCapability,
 ] as const;
 
 export * from "./evidence.js";

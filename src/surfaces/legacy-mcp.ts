@@ -74,6 +74,7 @@ export function timeoutMsFor(name: string): number {
     case "research.find":
     case "research.findImplementations":
       return 31 * 60_000;
+    case "repo.map":
     case "repo.callGraph":
     case "research.explainRepoPattern":
       return 3 * 60_000;

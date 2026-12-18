@@ -5,9 +5,9 @@ import { readFile } from "node:fs/promises";
 import { CurrentSurface, decodeToolInput, toCommand, type Capability, type AnyContract } from "../capability/index.js";
 import {
   artifactsCapability, callGraphCapability, clearCacheCapability, doctorCapability,
-  evalCapability, explainCapability, findCapability, getFileCapability, getPrCapability,
-  getTreeCapability, planCapability, schemaCapability, scoreReposCapability, searchCodeCapability,
-  searchReposCapability, writePlanArtifactCapability,
+  evalCapability, explainCapability, findCapability, getFileCapability, getIssueCapability, getPrCapability,
+  getTreeCapability, planCapability, repoMapCapability, schemaCapability, scoreReposCapability, searchCodeCapability,
+  searchIssuesCapability, searchReposCapability, writePlanArtifactCapability,
 } from "../core/contracts/index.js";
 import { fail, validateCommandFlags } from "./legacy-cli.js";
 import { makeLiveLayer, type LiveLayerOptions } from "./layers.js";
@@ -18,7 +18,10 @@ const commands = {
   "gh tree": getTreeCapability,
   "gh file": getFileCapability,
   "gh pr": getPrCapability,
+  "gh search-issues": searchIssuesCapability,
+  "gh issue": getIssueCapability,
   "repo explain": explainCapability,
+  "repo map": repoMapCapability,
   "repo call-graph": callGraphCapability,
   "cache clear": clearCacheCapability,
   schema: schemaCapability,
@@ -43,9 +46,12 @@ const root = Command.make("research-orchestrator").pipe(Command.withSubcommands(
     toCommand(getTreeCapability, { name: "tree", flagName: flags }),
     toCommand(getFileCapability, { name: "file", flagName: flags }),
     toCommand(getPrCapability, { name: "pr", flagName: flags }),
+    toCommand(searchIssuesCapability, { name: "search-issues", flagName: flags }),
+    toCommand(getIssueCapability, { name: "issue", flagName: flags }),
   ])),
   Command.make("repo").pipe(Command.withSubcommands([
     toCommand(explainCapability, { name: "explain", flagName: flags }),
+    toCommand(repoMapCapability, { name: "map", flagName: flags }),
     toCommand(callGraphCapability, { name: "call-graph", flagName: flags }),
   ])),
   Command.make("cache").pipe(Command.withSubcommands([

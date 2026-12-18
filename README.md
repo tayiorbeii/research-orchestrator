@@ -167,6 +167,26 @@ hits to read next — followed by the search table, candidates, the budget recei
 and grouped diagnostics. `evidence.json` carries every observation and claim;
 each claim names its fact (`questionId`, obligation and fact index, kind).
 
+## Capability CLI & MCP surfaces
+
+In addition to `plan`, `find`, `artifacts`, `doctor`, and `eval`, the unified CLI
+projects direct capability subcommands under strict Effect Schema contracts:
+
+- **GitHub (`gh`):** `gh search-code`, `gh search-repos`, `gh tree`, `gh file`,
+  `gh pr`, `gh search-issues`, `gh issue`
+- **Repository (`repo`):** `repo explain` (unverified DeepWiki orientation),
+  `repo map` (PageRank AST repository map), `repo call-graph` (semantic + AST call hierarchy)
+- **Cache & schema:** `cache clear`, `schema [--view summary|full]`
+
+Both stdio (`research-orchestrator mcp`) and `createServer()` expose **22 MCP tools**
+with strict schemas (`additionalProperties: false`): the 5 workflow tools
+(`research.planResearch`, `research.findImplementations`, `research.scoreRepos`,
+`research.explainRepoPattern`, `research.writePlanArtifact`) plus 17 owned capability tools
+(`research.plan`, `research.find`, `research.artifacts`, `gh.searchCode`,
+`gh.searchRepos`, `gh.getFile`, `gh.getTree`, `gh.getPr`, `gh.searchIssues`,
+`gh.getIssue`, `repo.explain`, `repo.map`, `repo.callGraph`, `cache.clear`,
+`system.doctor`, `system.eval`, `system.schema`).
+
 ## Offline evaluation
 
 `npm run eval` replays six frozen synthetic corpora, reports separate discovery,

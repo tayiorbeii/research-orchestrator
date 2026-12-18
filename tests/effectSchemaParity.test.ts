@@ -481,10 +481,10 @@ describe("MCP Effect inputs", () => {
       expect(tools.map(({ name }) => name)).toEqual(expect.arrayContaining([
         ...Object.keys(legacyInputs),
         "research.plan", "research.find", "research.artifacts",
-        "gh.searchCode", "gh.searchRepos", "gh.getFile", "gh.getTree", "gh.getPr",
-        "repo.explain", "repo.callGraph", "cache.clear", "system.doctor", "system.eval", "system.schema",
+        "gh.searchCode", "gh.searchRepos", "gh.getFile", "gh.getTree", "gh.getPr", "gh.searchIssues", "gh.getIssue",
+        "repo.explain", "repo.map", "repo.callGraph", "cache.clear", "system.doctor", "system.eval", "system.schema",
       ]));
-      expect(tools).toHaveLength(19);
+      expect(tools).toHaveLength(22);
       for (const tool of tools) {
         expect(tool.inputSchema.additionalProperties).toBe(false);
       }
@@ -493,9 +493,19 @@ describe("MCP Effect inputs", () => {
           client.callTool({ name, arguments: { ...args, unexpected: true } }),
         ).rejects.toMatchObject({ code: ErrorCode.InvalidParams, message: expect.stringContaining("unexpected") });
       }
+      for (const [name, args] of [
+        ["gh.getFile", { repo, path: "README.md" }],
+        ["gh.searchIssues", { query: "magic links", repo }],
+        ["gh.getIssue", { repo, number: 12 }],
+        ["repo.map", { path: "." }],
+      ] as const) {
+        await expect(
+          client.callTool({ name, arguments: { ...args, unexpected: true } }),
+        ).rejects.toMatchObject({ code: ErrorCode.InvalidParams, message: expect.stringContaining("unexpected") });
+      }
       await expect(
-        client.callTool({ name: "gh.getFile", arguments: { repo, path: "README.md", unexpected: true } }),
-      ).rejects.toMatchObject({ code: ErrorCode.InvalidParams, message: expect.stringContaining("unexpected") });
+        client.callTool({ name: "repo.map", arguments: { repo, ref: "main" } }),
+      ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
 
       await expect(
         client.callTool({ name: "research.planResearch", arguments: { goal: 123 } as never }),
