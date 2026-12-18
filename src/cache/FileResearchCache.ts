@@ -301,7 +301,7 @@ function stripEnrichmentConfidence(
   return {
     ...explanation,
     answers: explanation.answers.map((answer) => {
-      if (!stripEnrichment && answer.source !== "deepwiki") return answer;
+      if (!stripEnrichment && answer.source !== "deepwiki" && answer.source !== "hybrid") return answer;
       const { confidence: _dropped, ...rest } = answer;
       return rest;
     }),
@@ -338,7 +338,7 @@ function normalizeExplanation(
       : LEGACY_EVIDENCE_POLICY_VERSION,
     answers: explanation.answers.map((answer) => {
       const { confidence, ...rest } = answer;
-      const omitConfidence = stripEnrichmentConfidence || answer.source === "deepwiki";
+      const omitConfidence = stripEnrichmentConfidence || answer.source === "deepwiki" || answer.source === "hybrid";
       return {
         ...rest,
         verified: false,

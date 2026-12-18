@@ -641,6 +641,60 @@ process.exit(0);
         retrievedAt: answer!.retrievedAt,
       });
       expect("confidence" in downgradedV1.explanations[0]!.answers[0]!).toBe(false);
+
+      // Hybrid answer confidence under github_fallback explanation is stripped on save, reload, and artifact output.
+      const mixedRun: typeof historicalRun = {
+        ...historicalRun,
+        id: "mixed-hybrid-answer-run",
+        explanations: [
+          {
+            ...historicalRun.explanations[0]!,
+            source: "github_fallback",
+            answers: [
+              {
+                ...historicalRun.explanations[0]!.answers[0]!,
+                source: "hybrid",
+                confidence: 0.91,
+              },
+            ],
+          },
+        ],
+        explanationResults: [
+          {
+            ...historicalRun.explanationResults![0]!,
+            status: "succeeded",
+            explanation: {
+              ...historicalRun.explanations[0]!,
+              source: "github_fallback",
+              answers: [
+                {
+                  ...historicalRun.explanations[0]!.answers[0]!,
+                  source: "hybrid",
+                  confidence: 0.91,
+                },
+              ],
+            },
+          },
+        ],
+      };
+      const mixedSavedPath = await cache.saveRun(mixedRun, {
+        repoVisibility: new Map([["example/public-repo", "public"]]),
+      });
+      expect(mixedSavedPath).toBeTruthy();
+      const mixedDisk = JSON.parse(await readFile(mixedSavedPath, "utf8")) as {
+        explanations: Array<{ answers: Array<Record<string, unknown>> }>;
+        explanationResults: Array<{ status: string; explanation?: { answers: Array<Record<string, unknown>> } }>;
+      };
+      expect("confidence" in mixedDisk.explanations[0]!.answers[0]!).toBe(false);
+      expect("confidence" in mixedDisk.explanationResults[0]!.explanation!.answers[0]!).toBe(false);
+      const mixedReloaded = await cache.loadRun("mixed-hybrid-answer-run");
+      expect("confidence" in mixedReloaded.explanations[0]!.answers[0]!).toBe(false);
+      const mixedOut = join(root, "mixed-artifacts");
+      await writePlanArtifact({ researchRun: mixedRun, outDir: mixedOut }, cacheDir);
+      const mixedEvidence = JSON.parse(await readFile(join(mixedOut, "evidence.json"), "utf8")) as {
+        explanationResults: Array<{ status: string; explanation?: { answers: Array<Record<string, unknown>> } }>;
+      };
+      expect("confidence" in mixedEvidence.explanationResults[0]!.explanation!.answers[0]!).toBe(false);
     } finally {
       await new Promise<void>((done) => {
         server.close(() => done());

@@ -195,7 +195,7 @@ export function scoreCandidate(
   }
 
   // --- Missing proof from required requirements.
-  missingProof.push(...getMissingRequiredProof(spec, anchors));
+  missingProof.push(...getMissingRequiredProof(spec, scoringAnchors));
   // Only flag a missing dependency proof when the spec actually requires one
   // (research/migration goals have no dependency manifest to prove).
   const requiresDependencyProof = spec.proofRequirements.some(

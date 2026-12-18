@@ -208,7 +208,7 @@ export async function explainRepoPattern(input: unknown, options: ExplainRepoPat
             : {}),
           answers: out.answers.map((answer) => {
             const { confidence, ...rest } = answer;
-            const omitConfidence = stripConfidence || answer.source === "deepwiki";
+            const omitConfidence = stripConfidence || answer.source === "deepwiki" || answer.source === "hybrid";
             return {
               ...rest,
               verified: false,

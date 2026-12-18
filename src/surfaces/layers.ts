@@ -20,6 +20,7 @@ export interface LiveLayerOptions {
   cacheDir?: string;
   noCache?: boolean;
   fetchImpl?: GitHubEvidenceProviderConfig["fetchImpl"];
+  deepwikiEndpoint?: string;
   envStatus?: ReturnType<typeof loadKitEnv>;
   onBudgets?: ResearchRuntime["onBudgets"];
 }
@@ -119,6 +120,7 @@ export function makeLiveLayer(options: LiveLayerOptions = {}) {
       import("../adapters/deepwiki-mcp/index.js"), import("../adapters/code-intel/index.js"),
     ]);
     const orientation = new DeepWikiOrientationExplainer({
+      ...(options.deepwikiEndpoint ? { endpoint: options.deepwikiEndpoint } : {}),
       getVisibility: (repo) => Effect.runPromise(Effect.scoped(Effect.gen(function* () {
         const provider = yield* runtime.evidence({ mode: "github", noCache: true });
         const metadata = yield* asEffect(() => provider.getRepoMetadata(repo));

@@ -958,4 +958,97 @@ describe("DeepWikiOrientationExplainer", () => {
       },
     ]);
   });
+
+  it("does not fall back on -32602 repository errors, rejects URL-only hidden refs or unbacked fragments, and blocks post-close init", async () => {
+    const repoErrorServer = await mcpServer((request, response) => {
+      if (initialize(request, response)) return;
+      json(response, { jsonrpc: "2.0", id: request.body?.id, error: { code: -32602, message: "ask_question: repository not found" } });
+    });
+    const repoErrorClient = new DeepWikiMcpClient({ endpoint: repoErrorServer.endpoint });
+    await expect(repoErrorClient.askQuestion({ ...args, question: "Missing repo?" })).rejects.toMatchObject({
+      code: "deepwiki_unavailable",
+    });
+    await repoErrorClient.close();
+    expect(repoErrorServer.requests.filter(({ body }) => body?.method === "tools/call").map(({ body }) => body?.params?.name)).toEqual([
+      "ask_question",
+    ]);
+
+    let resolveVis!: (value: "public") => void;
+    const visPending = new Promise<"public">((resolve) => { resolveVis = resolve; });
+    const raceServer = await mcpServer((request, response) => {
+      if (initialize(request, response, "never-opened")) return;
+      json(response, { jsonrpc: "2.0", id: request.body?.id, result: payload("unexpected") });
+    });
+    const raceClient = new DeepWikiMcpClient({
+      endpoint: raceServer.endpoint,
+      getVisibility: () => visPending,
+    });
+    const pendingCall = raceClient.callTool("read_wiki_structure", { repoName: args.repoName });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    const closePromise = raceClient.close();
+    resolveVis("public");
+    await expect(pendingCall).rejects.toMatchObject({ code: "deepwiki_unavailable" });
+    await closePromise;
+    await raceClient.close();
+    expect(raceServer.requests).toEqual([]);
+
+    const urlFilterServer = await mcpServer((request, response) => {
+      if (initialize(request, response)) return;
+      const name = request.body?.params?.name;
+      if (name === "read_wiki_structure" || name === "read_wiki_contents") {
+        json(response, { jsonrpc: "2.0", id: request.body?.id, result: payload("Overview") });
+        return;
+      }
+      json(response, {
+        jsonrpc: "2.0",
+        id: request.body?.id,
+        result: {
+          structuredContent: {
+            result: "URL-only test.",
+            citations: [
+              { path: "src/hidden.py", url: `https://github.com/${args.repoName}/blob/.hidden/src/hidden.py` },
+              { path: "src/fragment.py", url: `https://github.com/${args.repoName}/blob/main/src/fragment.py#L50-L75` },
+              { path: "src/ok.py", url: `https://github.com/${args.repoName}/blob/main/src/ok.py` },
+            ],
+          },
+        },
+      });
+    });
+    const urlExplainer = new DeepWikiOrientationExplainer({ endpoint: urlFilterServer.endpoint, getVisibility: () => "public" });
+    const urlResult = await urlExplainer.explain({
+      repo: { repo: args.repoName, visibility: "public" },
+      questions: ["Details?"],
+      feature: {} as ExplainInput["feature"],
+    });
+    expect(urlResult.answers[0]?.evidence).toEqual([
+      {
+        id: "deepwiki_citation_q1_1",
+        provider: "deepwiki",
+        repo: args.repoName,
+        path: "src/hidden.py",
+        role: "deepwiki_citation",
+        proofLevel: "candidate",
+        verified: false,
+      },
+      {
+        id: "deepwiki_citation_q1_2",
+        provider: "deepwiki",
+        repo: args.repoName,
+        path: "src/fragment.py",
+        role: "deepwiki_citation",
+        proofLevel: "candidate",
+        verified: false,
+      },
+      {
+        id: "deepwiki_citation_q1_3",
+        provider: "deepwiki",
+        repo: args.repoName,
+        path: "src/ok.py",
+        url: `https://github.com/${args.repoName}/blob/main/src/ok.py`,
+        role: "deepwiki_citation",
+        proofLevel: "candidate",
+        verified: false,
+      },
+    ]);
+  });
 });

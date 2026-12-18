@@ -121,7 +121,7 @@ function downgradeExplanation(explanation: ResearchRun["explanations"][number]):
     evidencePolicyVersion: LEGACY_EVIDENCE_POLICY_VERSION,
     answers: explanation.answers.map((answer) => {
       const { confidence, ...rest } = answer;
-      const omitConfidence = stripEnrichmentConfidence || answer.source === "deepwiki";
+      const omitConfidence = stripEnrichmentConfidence || answer.source === "deepwiki" || answer.source === "hybrid";
       return {
         ...rest,
         verified: false,

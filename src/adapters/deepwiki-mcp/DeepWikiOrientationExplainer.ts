@@ -139,10 +139,9 @@ function safeCitationUrl(
       if (!Number.isSafeInteger(hashStart) || !Number.isSafeInteger(hashEnd) || hashStart < 1 || hashEnd < hashStart) {
         return undefined;
       }
-      if (startLine !== undefined) {
-        const expectedEnd = endLine ?? startLine;
-        if (hashStart !== startLine || hashEnd !== expectedEnd) return undefined;
-      }
+      if (startLine === undefined) return undefined;
+      const expectedEnd = endLine ?? startLine;
+      if (hashStart !== startLine || hashEnd !== expectedEnd) return undefined;
     }
     const segments = parsed.pathname.split("/").filter(Boolean).map((segment) => decodeURIComponent(segment));
     if (segments.length < 5) return undefined;
@@ -152,9 +151,12 @@ function safeCitationUrl(
     if (ref !== undefined) {
       if (restAfterKind.join("/") !== `${ref}/${path}`) return undefined;
     } else {
-      const [refSegment, ...rest] = restAfterKind;
-      if (!refSegment || refSegment === "." || refSegment === ".." || rest.some((part) => part === "." || part === "..")) return undefined;
-      if (rest.join("/") !== path) return undefined;
+      const pathSegments = path.split("/");
+      if (restAfterKind.length <= pathSegments.length) return undefined;
+      const refSegments = restAfterKind.slice(0, restAfterKind.length - pathSegments.length);
+      const trailingPath = restAfterKind.slice(restAfterKind.length - pathSegments.length);
+      if (trailingPath.join("/") !== path) return undefined;
+      if (!isValidCitationRef(refSegments.join("/"))) return undefined;
     }
     return parsed.href;
   } catch {
