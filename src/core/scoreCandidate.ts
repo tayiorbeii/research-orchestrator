@@ -67,6 +67,8 @@ function anchorMatchesSignal(anchor: EvidenceAnchor, signal: string): boolean {
   return anchor.matchText?.toLowerCase().includes(expected) ?? false;
 }
 
+const ENRICHMENT_ANCHOR_ROLES = new Set(["deepwiki_citation", "enrichment_citation"]);
+
 export function scoreCandidate(
   spec: FeatureSpec,
   candidate: CandidateRepo,
@@ -74,8 +76,9 @@ export function scoreCandidate(
   options: ScoreOptions = {},
 ): ScoredCandidate {
   const anchors = evidence.filter((a) => !a.repo || a.repo === candidate.repo);
-  const proved = anchors.filter(isExactQuotationSupport);
-  const partial = anchors.filter((a) => !isExactQuotationSupport(a));
+  const scoringAnchors = anchors.filter((a) => !ENRICHMENT_ANCHOR_ROLES.has(a.role));
+  const proved = scoringAnchors.filter(isExactQuotationSupport);
+  const partial = scoringAnchors.filter((a) => !isExactQuotationSupport(a));
   const isResearchSpec = spec.goalKind === "research";
   const positiveSignals: Signal[] = [];
   const negativeSignals: Signal[] = [];

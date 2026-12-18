@@ -157,11 +157,12 @@ export class FileResearchCache {
       return "";
     }
     const completeRun = run.schemaVersion === 2 ? decodeSync(ResearchRunV2Schema, run) : run;
+    const sanitizedRun = sanitizeRunExplanationsForSave(completeRun);
     const versionedRun = {
-      ...completeRun,
+      ...sanitizedRun,
       ...("parentRunId" in run && typeof run.parentRunId === "string" ? { parentRunId: run.parentRunId } : {}),
-      evidencePolicyVersion: completeRun.evidencePolicyVersion ?? LEGACY_EVIDENCE_POLICY_VERSION,
-      evidenceOrigin: completeRun.evidenceOrigin ?? "legacy_unvalidated" as const,
+      evidencePolicyVersion: sanitizedRun.evidencePolicyVersion ?? LEGACY_EVIDENCE_POLICY_VERSION,
+      evidenceOrigin: sanitizedRun.evidenceOrigin ?? "legacy_unvalidated" as const,
     };
     const dir = this.path("runs");
     await mkdir(dir, { recursive: true });
@@ -291,6 +292,36 @@ export class FileResearchCache {
   async clear(): Promise<void> {
     await rm(this.rootDir, { recursive: true, force: true });
   }
+}
+
+function stripEnrichmentConfidence(
+  explanation: ResearchRun["explanations"][number],
+): ResearchRun["explanations"][number] {
+  const stripEnrichment = explanation.source === "deepwiki" || explanation.source === "hybrid";
+  return {
+    ...explanation,
+    answers: explanation.answers.map((answer) => {
+      if (!stripEnrichment && answer.source !== "deepwiki") return answer;
+      const { confidence: _dropped, ...rest } = answer;
+      return rest;
+    }),
+  };
+}
+
+function sanitizeRunExplanationsForSave(run: ResearchRun): ResearchRun {
+  return {
+    ...run,
+    explanations: run.explanations.map(stripEnrichmentConfidence),
+    ...(run.explanationResults
+      ? {
+          explanationResults: run.explanationResults.map((result) =>
+            result.status === "succeeded"
+              ? { ...result, explanation: stripEnrichmentConfidence(result.explanation) }
+              : result,
+          ),
+        }
+      : {}),
+  };
 }
 
 function normalizeExplanation(

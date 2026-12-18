@@ -504,6 +504,12 @@ describe("HybridRepoExplainer (DeepWiki explains, exact evidence verifies)", () 
 
     const scored = scoreCandidate(researchSpec, candidate, out.anchors);
     expect(scored.positiveSignals.some((signal) => signal.key === "behavior_proof")).toBe(false);
+
+    // A bare candidate with only a DeepWiki citation retains the no_exact_evidence penalty (score 0.00).
+    const bareCandidate = { repo: REPO, owner: "headcodecms", name: "headcodecms", matchedPaths: [], discoveredBy: [], candidateSignals: [] };
+    const bareScored = scoreCandidate(researchSpec, bareCandidate, out.anchors);
+    expect(bareScored.negativeSignals.some((signal) => signal.key === "no_exact_evidence")).toBe(true);
+    expect(bareScored.score).toBe(0);
   });
 });
 
@@ -565,19 +571,55 @@ describe("research.explainRepoPattern (hybrid MCP tool)", () => {
     expect(fetchMock).not.toHaveBeenCalled();
     expect(askMock).not.toHaveBeenCalled();
 
-    const optedIn = new DeepWikiExplainer({
+    const refused = new DeepWikiExplainer({
       askQuestion: askMock,
       allowPrivate: true,
       fetchImpl: fetchMock as unknown as typeof fetch,
       now: NOW,
-    });
-    const out = await optedIn.explain({
-      repo: { repo: "private/repo", private: true },
-      feature: spec,
-      questions: ["How?"],
-    });
-    expect(out.answers).toHaveLength(1);
-    expect(askMock).toHaveBeenCalledTimes(1);
+    } as never);
+    await expect(refused.canExplain({ repo: "private/repo", private: true })).resolves.toMatchObject({ available: false });
+    await expect(
+      refused.explain({
+        repo: { repo: "private/repo", private: true },
+        feature: spec,
+        questions: ["How?"],
+      }),
+    ).rejects.toMatchObject({ code: "access_denied" });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(askMock).not.toHaveBeenCalled();
+  });
+
+  it("enforces the public-only gate on explainRepoPattern even when an injected deepwikiExplainer is supplied", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const sha = "a".repeat(40);
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/repos/private/secret")) {
+        return Response.json({
+          full_name: "private/secret",
+          owner: { login: "private" },
+          name: "secret",
+          default_branch: "main",
+          private: true,
+        });
+      }
+      if (url.endsWith("/repos/private/secret/commits/main")) return new Response(sha, { status: 200 });
+      if (url.includes("/repos/private/secret/git/trees/")) return Response.json({ tree: [], truncated: false });
+      return new Response("not found", { status: 404 });
+    };
+    const injectedExplainer = {
+      canExplain: vi.fn(async () => ({ provider: "deepwiki", available: true })),
+      explain: vi.fn(async () => ({ provider: "deepwiki" as const, repo: "private/secret", answers: [], warnings: [] })),
+    };
+    const out = await explainRepoPattern(
+      { featureSpec: spec, repos: ["private/secret"], mode: "github", preferDeepWiki: true },
+      { noCache: true, fetchImpl, deepwikiExplainer: injectedExplainer },
+    );
+    expect(out.explanations[0]?.source).toBe("github_fallback");
+    expect(injectedExplainer.canExplain).not.toHaveBeenCalled();
+    expect(injectedExplainer.explain).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("gates explainRepoPattern DeepWiki calls via provider metadata", async () => {

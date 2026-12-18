@@ -219,7 +219,7 @@ describe("DeepWikiMcpClient", () => {
       if (initialize(request, response)) return;
       const tool = request.body?.params?.name;
       if (tool === "ask_question") {
-        json(response, { jsonrpc: "2.0", id: request.body?.id, error: { code: -32601, message: "Method not found" } });
+        json(response, { jsonrpc: "2.0", id: request.body?.id, error: { code: -32601, message: "Tool ask_question not found" } });
       } else {
         json(response, { jsonrpc: "2.0", id: request.body?.id, result: payload("fallback answer") });
       }
@@ -230,6 +230,19 @@ describe("DeepWikiMcpClient", () => {
     expect(requests.filter(({ body }) => body?.method === "tools/call").map(({ body }) => body?.params?.name)).toEqual([
       "ask_question",
       "ask_wiki_question",
+    ]);
+
+    const bareMethodNotFoundServer = await mcpServer((request, response) => {
+      if (initialize(request, response)) return;
+      json(response, { jsonrpc: "2.0", id: request.body?.id, error: { code: -32601, message: "Method not found" } });
+    });
+    const bareClient = new DeepWikiMcpClient({ endpoint: bareMethodNotFoundServer.endpoint });
+    await expect(bareClient.askQuestion({ ...args, question: "Where?" })).rejects.toMatchObject({
+      code: "deepwiki_unavailable",
+    });
+    await bareClient.close();
+    expect(bareMethodNotFoundServer.requests.filter(({ body }) => body?.method === "tools/call").map(({ body }) => body?.params?.name)).toEqual([
+      "ask_question",
     ]);
 
     const unknownToolResultServer = await mcpServer((request, response) => {
@@ -821,5 +834,128 @@ describe("DeepWikiOrientationExplainer", () => {
       available: true,
     });
     expect(requests).toEqual([]);
+  });
+
+  it("aborts stalled visibility resolution and cleans up sessions on failed notifications/initialized", async () => {
+    const { endpoint, requests } = await mcpServer((request, response) => {
+      if (request.body?.method === "initialize") {
+        response.setHeader("Mcp-Session-Id", "sess-init-fail");
+        json(response, { jsonrpc: "2.0", id: request.body.id, result: { protocolVersion: "2025-03-26" } });
+        return;
+      }
+      if (request.body?.method === "notifications/initialized") {
+        response.writeHead(403).end();
+        return;
+      }
+      if (request.method === "DELETE") {
+        response.writeHead(200).end();
+        return;
+      }
+    });
+
+    const hangingVisibilityClient = new DeepWikiMcpClient({
+      endpoint,
+      timeoutMs: 15,
+      getVisibility: () => new Promise(() => undefined),
+    });
+    const started = Date.now();
+    await expect(hangingVisibilityClient.askQuestion({ repoName: args.repoName, question: "How?" })).rejects.toMatchObject({
+      code: "deepwiki_unavailable",
+    });
+    expect(Date.now() - started).toBeLessThan(1_000);
+
+    const extController = new AbortController();
+    setTimeout(() => extController.abort(), 15);
+    await expect(
+      hangingVisibilityClient.checkPublicAccess({ repoName: args.repoName }, { signal: extController.signal, timeoutMs: 5_000 }),
+    ).rejects.toMatchObject({ code: "deepwiki_unavailable" });
+    await hangingVisibilityClient.close();
+
+    const initFailClient = new DeepWikiMcpClient({ endpoint });
+    await expect(initFailClient.askQuestion({ ...args, question: "How?" })).rejects.toMatchObject({
+      code: "access_denied",
+    });
+    await initFailClient.close();
+    expect(requests.map(({ method, body, session }) => ({ method: body?.method ?? method, session }))).toEqual([
+      { method: "initialize", session: undefined },
+      { method: "notifications/initialized", session: "sess-init-fail" },
+      { method: "DELETE", session: "sess-init-fail" },
+    ]);
+  });
+
+  it("rejects invalid git ref components and URL hash fragments mismatched against citation lines", async () => {
+    const validSha = "a".repeat(40);
+    const { endpoint } = await mcpServer((request, response) => {
+      if (initialize(request, response)) return;
+      const name = request.body?.params?.name;
+      if (name === "read_wiki_structure" || name === "read_wiki_contents") {
+        json(response, { jsonrpc: "2.0", id: request.body?.id, result: payload("Overview") });
+        return;
+      }
+      json(response, {
+        jsonrpc: "2.0",
+        id: request.body?.id,
+        result: {
+          structuredContent: {
+            result: "Details.",
+            citations: [
+              { path: "src/a.py", ref: "foo/.hidden", startLine: 1 },
+              { path: "src/a.py", ref: "foo/bar.lock", startLine: 1 },
+              { path: "src/a.py", ref: "a//b", startLine: 1 },
+              { path: "src/a.py", ref: "branch.", startLine: 1 },
+              { path: "src/a.py", ref: "a@{0}", startLine: 1 },
+              {
+                path: "src/a.py",
+                ref: validSha,
+                startLine: 5,
+                endLine: 6,
+                url: `https://github.com/${args.repoName}/blob/${validSha}/src/a.py#L0-L2`,
+              },
+              {
+                path: "src/b.py",
+                ref: validSha,
+                startLine: 5,
+                endLine: 6,
+                url: `https://github.com/${args.repoName}/blob/${validSha}/src/b.py#L5-L6`,
+              },
+            ],
+          },
+        },
+      });
+    });
+
+    const explainer = new DeepWikiOrientationExplainer({ endpoint, getVisibility: () => "public" });
+    const result = await explainer.explain({
+      repo: { repo: args.repoName, visibility: "public" },
+      questions: ["Details?"],
+      feature: {} as ExplainInput["feature"],
+    });
+    expect(result.answers[0]?.evidence).toEqual([
+      {
+        id: "deepwiki_citation_q1_1",
+        provider: "deepwiki",
+        repo: args.repoName,
+        ref: validSha,
+        path: "src/a.py",
+        startLine: 5,
+        endLine: 6,
+        role: "deepwiki_citation",
+        proofLevel: "candidate",
+        verified: false,
+      },
+      {
+        id: "deepwiki_citation_q1_2",
+        provider: "deepwiki",
+        repo: args.repoName,
+        ref: validSha,
+        path: "src/b.py",
+        startLine: 5,
+        endLine: 6,
+        url: `https://github.com/${args.repoName}/blob/${validSha}/src/b.py#L5-L6`,
+        role: "deepwiki_citation",
+        proofLevel: "candidate",
+        verified: false,
+      },
+    ]);
   });
 });

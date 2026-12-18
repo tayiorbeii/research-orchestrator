@@ -96,7 +96,7 @@ function legacyToolLayer(legacy: ReadonlyMap<string, RegisteredTool>) {
       yield* server.addTool({
         tool: new McpSchema.Tool(tool.definition),
         annotations: Context.empty(),
-        handle: (input: unknown) => Effect.promise(() => callLegacyTool(tool, input)).pipe(
+        handle: (input: unknown) => Effect.promise((signal) => callLegacyTool(tool, input, signal)).pipe(
           Effect.map((result) => new McpSchema.CallToolResult(result)),
         ),
       });

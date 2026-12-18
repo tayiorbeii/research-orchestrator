@@ -72,12 +72,24 @@ function mentionsToolName(text: string, toolName: string): boolean {
   return new RegExp(`(?<![\\w.-])${escaped}(?![\\w.-])`, "i").test(text);
 }
 
-function isUnsupportedToolMessage(text: string, toolName: string, allowGenericMethodNotFound: boolean): boolean {
+function isUnsupportedToolMessage(text: string, toolName: string): boolean {
   if (/\btools\/call\b/i.test(text) || namedOtherTool(text, toolName)) return false;
-  if (mentionsToolName(text, toolName)) {
-    return /\b(?:unknown|unsupported|not found|not supported|does not exist|no such tool|method not found)\b/i.test(text);
+  return mentionsToolName(text, toolName)
+    && /\b(?:unknown|unsupported|not found|not supported|does not exist|no such tool|method not found)\b/i.test(text);
+}
+
+async function awaitAbortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    throw unavailable("DeepWiki MCP request aborted or timed out.");
   }
-  return allowGenericMethodNotFound && /\b(?:method not found|tool not found)\b/i.test(text);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(unavailable("DeepWiki MCP request aborted or timed out."));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => { signal.removeEventListener("abort", onAbort); resolve(value); },
+      (error) => { signal.removeEventListener("abort", onAbort); reject(error); },
+    );
+  });
 }
 
 function errorTextFromToolResult(result: Record<string, unknown>): string {
@@ -177,7 +189,10 @@ export class DeepWikiMcpClient {
     };
   }
 
-  async checkPublicAccess(args: DeepWikiCallToolArgs): Promise<{ allowed: true } | { allowed: false; reason: string }> {
+  async checkPublicAccess(
+    args: DeepWikiCallToolArgs,
+    options: DeepWikiCallOptions = {},
+  ): Promise<{ allowed: true } | { allowed: false; reason: string }> {
     if (!/^[\w.-]+\/[\w.-]+$/.test(args.repoName) || args.repoName.split("/").some((part) => part === "." || part === "..")) {
       return { allowed: false, reason: "DeepWiki requires a GitHub owner/name repository identifier." };
     }
@@ -186,9 +201,13 @@ export class DeepWikiMcpClient {
       : args.visibility ?? (args.private === false ? "public" : "unknown");
     let visibility: DeepWikiRepoVisibility = reported;
     if (reported !== "private" && this.getVisibility) {
+      const visSignal = combineSignals(options.timeoutMs ?? this.timeoutMs, options.signal);
       try {
-        visibility = await this.getVisibility(args.repoName);
-      } catch {
+        visibility = await awaitAbortable(Promise.resolve(this.getVisibility(args.repoName)), visSignal);
+      } catch (error) {
+        if (visSignal.aborted) {
+          throw error instanceof ResearchError ? error : unavailable("DeepWiki MCP visibility check aborted or timed out.");
+        }
         visibility = "unknown";
       }
     }
@@ -201,8 +220,8 @@ export class DeepWikiMcpClient {
     };
   }
 
-  private async assertPublicAccess(args: DeepWikiCallToolArgs): Promise<void> {
-    const access = await this.checkPublicAccess(args);
+  private async assertPublicAccess(args: DeepWikiCallToolArgs, options: DeepWikiCallOptions = {}): Promise<void> {
+    const access = await this.checkPublicAccess(args, options);
     if (!access.allowed) {
       throw new ResearchError("access_denied", access.reason, { recoverable: false });
     }
@@ -262,7 +281,7 @@ export class DeepWikiMcpClient {
           method === "tools/call" &&
           calledTool &&
           (errCode === -32601 || errCode === -32602) &&
-          isUnsupportedToolMessage(errMessage, calledTool, errCode === -32601)
+          isUnsupportedToolMessage(errMessage, calledTool)
         ) {
           throw new DeepWikiUnsupportedToolError(message);
         }
@@ -278,26 +297,21 @@ export class DeepWikiMcpClient {
 
   private async initialize(signal?: AbortSignal, timeoutMs = this.timeoutMs): Promise<void> {
     const stepTimeout = Math.min(this.timeoutMs, timeoutMs);
-    try {
-      const result = await this.post(
-        "initialize",
-        {
-          protocolVersion: PROTOCOL_VERSION,
-          capabilities: {},
-          clientInfo: { name: "research-orchestrator", version: "0.1.0" },
-        },
-        false,
-        stepTimeout,
-        signal,
-      );
-      if (!isRecord(result) || result.protocolVersion !== PROTOCOL_VERSION) {
-        throw unavailable(`DeepWiki MCP did not negotiate protocol ${PROTOCOL_VERSION}.`);
-      }
-      await this.post("notifications/initialized", undefined, true, stepTimeout, signal);
-    } catch (error) {
-      this.sessionId = undefined;
-      throw error;
+    const result = await this.post(
+      "initialize",
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        capabilities: {},
+        clientInfo: { name: "research-orchestrator", version: "0.1.0" },
+      },
+      false,
+      stepTimeout,
+      signal,
+    );
+    if (!isRecord(result) || result.protocolVersion !== PROTOCOL_VERSION) {
+      throw unavailable(`DeepWiki MCP did not negotiate protocol ${PROTOCOL_VERSION}.`);
     }
+    await this.post("notifications/initialized", undefined, true, stepTimeout, signal);
   }
 
   private ensureInitialized(force = false, signal?: AbortSignal, timeoutMs = this.timeoutMs): Promise<void> {
@@ -317,12 +331,12 @@ export class DeepWikiMcpClient {
     }
     if (this.closing) throw unavailable("DeepWiki MCP client is closed.");
     if (options.signal?.aborted) throw unavailable(`DeepWiki MCP request aborted before ${name}.`);
-    await this.assertPublicAccess(args);
     const questionTool = isQuestionTool(name);
+    const callTimeoutMs = options.timeoutMs ?? (questionTool ? this.questionTimeoutMs : this.timeoutMs);
+    await this.assertPublicAccess(args, { signal: options.signal, timeoutMs: callTimeoutMs });
     if (questionTool && (typeof args.question !== "string" || args.question.trim().length === 0)) {
       throw new ResearchError("invalid_request", `DeepWiki MCP tool ${name} requires a non-empty question.`, { recoverable: false });
     }
-    const callTimeoutMs = options.timeoutMs ?? (questionTool ? this.questionTimeoutMs : this.timeoutMs);
     await this.ensureInitialized(false, options.signal, callTimeoutMs);
     const session = this.sessionId;
     const wireArgs = questionTool ? { repoName: args.repoName, question: args.question! } : { repoName: args.repoName };
@@ -350,7 +364,7 @@ export class DeepWikiMcpClient {
     }
     if (isRecord(result) && result.isError === true) {
       const message = `DeepWiki MCP tool ${name} reported an error.`;
-      if (isUnsupportedToolMessage(errorTextFromToolResult(result), name, false)) {
+      if (isUnsupportedToolMessage(errorTextFromToolResult(result), name)) {
         throw new DeepWikiUnsupportedToolError(message);
       }
       throw unavailable(message);

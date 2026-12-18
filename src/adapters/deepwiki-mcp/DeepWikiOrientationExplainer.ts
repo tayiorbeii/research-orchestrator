@@ -110,20 +110,40 @@ function isValidRepoSlug(rawRepo: string): boolean {
 }
 
 function isValidCitationRef(rawRef: string): boolean {
-  return /^[A-Za-z0-9._/-]+$/.test(rawRef)
-    && !rawRef.includes("..")
-    && !rawRef.startsWith("/")
-    && !rawRef.endsWith("/")
-    && !rawRef.startsWith("-");
+  if (!rawRef || rawRef.startsWith("-") || rawRef.startsWith("/") || rawRef.endsWith("/") || rawRef.endsWith(".")) {
+    return false;
+  }
+  if (rawRef.includes("..") || rawRef.includes("//") || rawRef.includes("@{")) return false;
+  if (!/^[A-Za-z0-9._/-]+$/.test(rawRef)) return false;
+  return rawRef.split("/").every((segment) => segment.length > 0 && !segment.startsWith(".") && !segment.endsWith(".lock"));
 }
 
-function safeCitationUrl(rawUrl: unknown, repo: string, path: string, ref?: string): string | undefined {
+function safeCitationUrl(
+  rawUrl: unknown,
+  repo: string,
+  path: string,
+  ref?: string,
+  startLine?: number,
+  endLine?: number,
+): string | undefined {
   if (typeof rawUrl !== "string" || !rawUrl.trim()) return undefined;
   try {
     const parsed = new URL(rawUrl.trim());
     if (parsed.protocol !== "https:" || parsed.hostname.toLowerCase() !== "github.com") return undefined;
     if (parsed.username || parsed.password || parsed.port || parsed.search) return undefined;
-    if (parsed.hash && !/^#L\d+(?:-L\d+)?$/.test(parsed.hash)) return undefined;
+    if (parsed.hash) {
+      const hashMatch = /^#L(\d+)(?:-L(\d+))?$/.exec(parsed.hash);
+      if (!hashMatch) return undefined;
+      const hashStart = Number.parseInt(hashMatch[1]!, 10);
+      const hashEnd = hashMatch[2] ? Number.parseInt(hashMatch[2], 10) : hashStart;
+      if (!Number.isSafeInteger(hashStart) || !Number.isSafeInteger(hashEnd) || hashStart < 1 || hashEnd < hashStart) {
+        return undefined;
+      }
+      if (startLine !== undefined) {
+        const expectedEnd = endLine ?? startLine;
+        if (hashStart !== startLine || hashEnd !== expectedEnd) return undefined;
+      }
+    }
     const segments = parsed.pathname.split("/").filter(Boolean).map((segment) => decodeURIComponent(segment));
     if (segments.length < 5) return undefined;
     const [owner, name, kind, ...restAfterKind] = segments;
@@ -209,7 +229,7 @@ function extractStructuredCitations(
         }
 
         const matchText = firstNonEmptyString(entry.matchText, entry.excerpt, entry.quote, entry.snippet);
-        const url = safeCitationUrl(entry.url, repo, rawPath, ref);
+        const url = safeCitationUrl(entry.url, repo, rawPath, ref, startLine, endLine);
 
         const dedupKey = `${repo}|${ref ?? ""}|${rawPath}|${startLine ?? ""}|${endLine ?? ""}|${matchText ?? ""}|${url ?? ""}`;
         if (seen.has(dedupKey)) continue;

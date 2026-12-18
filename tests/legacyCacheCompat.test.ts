@@ -605,6 +605,19 @@ process.exit(0);
         expect("confidence" in reloaded.explanationResults[0].explanation.answers[0]!).toBe(false);
       }
 
+      // Direct saveRun also strips DeepWiki/hybrid confidence before writing to disk.
+      const savedPath = await cache.saveRun(
+        { ...historicalRun, id: "run_saved_dw" },
+        { repoVisibility: new Map([["example/public-repo", "public"]]) },
+      );
+      expect(savedPath).toBeTruthy();
+      const savedDisk = JSON.parse(await readFile(savedPath, "utf8")) as {
+        explanations: Array<{ answers: Array<Record<string, unknown>> }>;
+        explanationResults: Array<{ status: string; explanation?: { answers: Array<Record<string, unknown>> } }>;
+      };
+      expect("confidence" in savedDisk.explanations[0]!.answers[0]!).toBe(false);
+      expect("confidence" in savedDisk.explanationResults[0]!.explanation!.answers[0]!).toBe(false);
+
       const artifactOut = join(root, "artifacts");
       await expect(writePlanArtifact({ researchRun: historicalRun, outDir: artifactOut }, cacheDir)).resolves.toMatchObject({
         artifacts: expect.any(Array),

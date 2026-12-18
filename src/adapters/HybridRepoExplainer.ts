@@ -14,6 +14,7 @@ import type {
   RepoRef,
 } from "./EvidenceProvider.js";
 import { candidateShell } from "./EvidenceProvider.js";
+import { ResearchError } from "../core/errors.js";
 import { collectEvidence } from "../core/collectEvidence.js";
 import { downgradeImportedAnchor, EVIDENCE_POLICY_VERSION } from "../core/evidencePolicy.js";
 import { applyFreshnessPolicy } from "./DeepWikiExplainer.js";
@@ -67,6 +68,9 @@ export class HybridRepoExplainer implements RepoExplainer {
   }
 
   async explain(input: ExplainInput): Promise<ExplainOutput> {
+    if (input.signal?.aborted) {
+      throw new ResearchError("deepwiki_unavailable", "Hybrid repository explanation aborted.");
+    }
     const warnings: string[] = [];
     const repo = input.repo.repo;
 
@@ -105,6 +109,9 @@ export class HybridRepoExplainer implements RepoExplainer {
     }
 
     let capability = await this.config.explainer.canExplain(input.repo);
+    if (input.signal?.aborted) {
+      throw new ResearchError("deepwiki_unavailable", "Hybrid repository explanation aborted.");
+    }
     capability = applyFreshnessPolicy(
       capability,
       {
@@ -127,6 +134,7 @@ export class HybridRepoExplainer implements RepoExplainer {
     try {
       enriched = await this.config.explainer.explain(input);
     } catch (error) {
+      if (input.signal?.aborted) throw error;
       warnings.push(
         `Enrichment explain failed for ${repo} (${(error as Error).message}); using the exact-evidence fallback.`,
       );
