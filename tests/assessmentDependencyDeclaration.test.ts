@@ -776,6 +776,72 @@ for setup in [dict]:
 setup(name="x", install_requires=["ghost>=1.0"])
 `;
     expect(dependencyDeclarationAssessor(unfiledClaim("ghost", ">=1.0"), [observation({ path: "setup.py", excerpt: forLoopReboundSetup })]).status).toBe("partial");
+
+    // Round 3 P1 regressions: semicolon conditional imports, Unicode NFKC shadowing, and unreachable/short-circuit call forms.
+    const round3PartialFixtures = [
+      `
+from builtins import print as build
+if False: pass; from setuptools import setup as build
+build(name="x", install_requires=["demo==1.0"])
+`,
+      `
+from setuptools import setup
+match print:
+    case \u017fetup:
+        pass
+setup(name="x", install_requires=["demo==1.0"])
+`,
+      `
+from setuptools import setup
+for \u017fetup in [print]:
+    pass
+setup(name="x", install_requires=["demo==1.0"])
+`,
+      `
+from setuptools import setup
+try:
+    raise ValueError()
+except ValueError as \u017fetup:
+    pass
+setup(name="x", install_requires=["demo==1.0"])
+`,
+      `
+from setuptools import setup
+\u{1D42C}\u{1D41E}\u{1D42D}\u{1D42E}\u{1D429} = print
+setup(name="x", install_requires=["demo==1.0"])
+`,
+      `
+from setuptools import setup
+if __name__ == "__main__":
+    False and setup(name="x", install_requires=["demo==1.0"])
+`,
+      `
+from setuptools import setup as build
+if __name__ == "__main__":
+    (build := print) and build(name="x", install_requires=["demo==1.0"])
+`,
+      `
+from setuptools import setup
+setup(name="x", install_requires=["demo==1.0"]) if False else None
+`,
+      `
+from setuptools import setup
+[setup(name="x", install_requires=["demo==1.0"]) for _ in []]
+`,
+    ];
+    for (const fixtureExcerpt of round3PartialFixtures) {
+      const parsed = parseDependencyManifest("setup_py", fixtureExcerpt);
+      expect(parsed.entries).toEqual([]);
+      expect(parsed.incompleteCoverage).toBe(true);
+      expect(dependencyDeclarationAssessor(unfiledClaim("demo", "==1.0"), [observation({ path: "setup.py", excerpt: fixtureExcerpt })]).status).toBe("partial");
+    }
+
+    const validMainGuardSetup = `
+from setuptools import setup
+if __name__ == "__main__":
+    setup(name="x", install_requires=["textstat>=0.7.3"])
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("textstat", ">=0.7.3"), [observation({ path: "setup.py", excerpt: validMainGuardSetup })]).status).toBe("supported");
   });
 
   it("retains limitations from other incomplete manifests alongside partial matches and bounds TOML traversal and validity", () => {
