@@ -6,7 +6,7 @@ import { validateBrief } from "../brief/validateBrief.js";
 import { ResearchBriefSchema } from "../../schemas/researchBrief.js";
 import { ResearchError } from "../errors.js";
 import type { EvidenceProvider } from "../ports/EvidenceProvider.js";
-import { trackRepoVisibility, type RunStore } from "../ports/ResearchRuntime.js";
+import { LEGACY_MIGRATED_PROVIDER, trackRepoVisibility, type LegacyProviderTagged, type RunStore } from "../ports/ResearchRuntime.js";
 import { writeArtifacts } from "../writeArtifacts.js";
 import { runAnchors } from "../pipeline.js";
 import type { ResearchRunV2 } from "../../schemas/researchRun.js";
@@ -33,14 +33,14 @@ export const findImplementationsBaseInputSchema = mutableStruct({
   language: optional(Schema.String),
   maxCandidates: optional(Integer.check(Schema.isGreaterThan(0))),
   maxReposToProve: optional(Integer.check(Schema.isGreaterThan(0))),
-  mode: optional(Schema.Literals(["mock", "octocode", "github", "gh", "hybrid"])).annotate({ description: "Evidence provider mode; defaults to mock." }),
+  mode: optional(Schema.Literals(["mock", "github", "gh"])).annotate({ description: "Evidence provider mode; defaults to github." }),
   outDir: optional(Schema.NonEmptyString),
   noCache: optional(Schema.Boolean),
-  pinRevisions: optional(Schema.Boolean).annotate({ description: "In octocode/hybrid mode, pin each repository to a commit SHA through the GitHub token so observations bind to immutable revisions." }),
+  pinRevisions: optional(Schema.Boolean).annotate({ description: "GitHub mode pins every repository observation to a commit SHA automatically; retained as an optional compatibility flag." }),
   deepwiki: optional(mutableStruct({
     enabled: optional(Schema.Boolean),
     maxAgeDays: optional(JsNumber),
-    fallbackToOctocode: optional(Schema.Boolean),
+    fallbackToExactEvidence: optional(Schema.Boolean),
   })),
 });
 
@@ -66,7 +66,8 @@ export async function loadFindParent(runs: RunStore, runId: string, providerName
   if (parent.schemaVersion !== 2 || !parent.brief || !parent.compiledProbes || !parent.probeOutcomes || !parent.providerName || parent.evidencePolicyVersion !== "phase2_claim_evidence_v2") {
     throw new ResearchError("invalid_resume", "Resume requires a compatible Phase 5 v2 brief run.");
   }
-  if (parent.providerName !== providerName) {
+  const originalProvider = (parent as LegacyProviderTagged)[LEGACY_MIGRATED_PROVIDER] ?? parent.providerName;
+  if (originalProvider !== providerName) {
     throw new ResearchError("invalid_resume", "Changing provider requires a fresh find. Keep --brief, remove --resume and use a new --out directory.");
   }
   if (parent.brief.id !== briefId) {
@@ -90,7 +91,8 @@ export async function findImplementations(parsed: FindImplementationsInput, deps
   if (validation.issues.length > 0) throw new ResearchError("invalid_feature_spec", `Invalid research brief: ${validation.issues.map((issue) => issue.code).join(", ")}`);
   const drafted = validation.brief;
   const brief = parsed.brief ? drafted : withLegacyTerms(drafted, [...(parsed.mustHave ?? []), ...(parsed.shouldHave ?? [])]);
-  const live = (parsed.mode ?? "mock") !== "mock";
+  const effectiveMode = parsed.mode ?? (provider.name === "mock" ? "mock" : "github");
+  const live = effectiveMode !== "mock";
   const budgets = resolveRunBudgets(brief.budgets, { live, overrides: parsed.budgetOverrides });
   deps.onBudgets?.(budgets);
   const run = await (deps.executeBrief ?? executeBrief)({ ...brief, budgets }, {
@@ -101,9 +103,10 @@ export async function findImplementations(parsed: FindImplementationsInput, deps
     resumeLedger: resumeRun?.budgetLedger,
     resumeRun,
     parentRunId: resumeRun?.id,
+    repoVisibility: live ? visibility : undefined,
   });
   const evidence = runAnchors(run);
-  if (parsed.outDir) run.artifacts = await writeArtifacts(run, parsed.outDir, { evidence });
+  if (parsed.outDir) run.artifacts = await writeArtifacts(run, parsed.outDir, { evidence, ...(live ? { repoVisibility: visibility } : {}) });
   if (!parsed.noCache && !deps.noCache) {
     const savedPath = await runs.saveRun(run, { repoVisibility: visibility });
     if (!savedPath) {
@@ -113,7 +116,7 @@ export async function findImplementations(parsed: FindImplementationsInput, deps
 
   return {
     runId: run.id,
-    mode: parsed.mode ?? "mock",
+    mode: effectiveMode,
     provider: provider.name,
     evidenceOrigin: run.evidenceOrigin,
     featureSpec: run.featureSpec,

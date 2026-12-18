@@ -3,7 +3,7 @@
 ## Purpose and lane boundaries
 
 `npm run eval` runs a deterministic, offline replay over frozen synthetic
-provider corpora. It does not contact GitHub, Octocode, DeepWiki, or another live
+provider corpora. It does not contact GitHub, DeepWiki, or another live
 provider. The report labels this as `mock_replay`; a future live pilot must be
 reported separately with provider versions, exact input, source revisions,
 calls, cost, and limitations. A mock result is not evidence of live search

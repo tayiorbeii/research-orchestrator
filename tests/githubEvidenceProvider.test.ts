@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +9,10 @@ import { openResearchDb, SqliteQuotaCoordinator } from "../src/adapters/sqlite-s
 import { looksLikeSecret, redactSecrets } from "../src/core/redact.js";
 
 const scratchDirs: string[] = [];
+const blobDigest = (bytes: Buffer | string) => {
+  const buf = typeof bytes === "string" ? Buffer.from(bytes, "utf8") : bytes;
+  return createHash("sha1").update(`blob ${buf.length}\0`).update(buf).digest("hex");
+};
 afterEach(() => {
   vi.unstubAllEnvs();
   for (const dir of scratchDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
@@ -19,7 +24,15 @@ describe("GitHubEvidenceProvider authentication", () => {
     const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.endsWith("/repos/acme/tool/commits/main")) return new Response(sha, { status: 200 });
-      if (url.includes("/contents/README.md")) return new Response(JSON.stringify({ path: "README.md", content: Buffer.from("hello").toString("base64"), encoding: "base64" }), { status: 200 });
+      if (url.includes("/contents/README.md")) {
+        return new Response(JSON.stringify({
+          path: "README.md",
+          sha: blobDigest("hello"),
+          size: 5,
+          content: Buffer.from("hello").toString("base64"),
+          encoding: "base64",
+        }), { status: 200 });
+      }
       throw new Error(`unexpected URL ${url}; Accept=${new Headers(init?.headers).get("Accept")}`);
     });
     const provider = new GitHubEvidenceProvider({ token: "token", fetchImpl });
@@ -48,6 +61,27 @@ describe("GitHubEvidenceProvider authentication", () => {
     expect(String(fetchImpl.mock.calls[0]?.[0])).toContain("/search/issues?q=custom%20rules%20repo%3Aacme%2Ftool+is%3Aissue&per_page=4");
     expect(await provider.getIssue({ repo: "acme/tool", number: 7 })).toMatchObject({ state: "closed", updatedAt: "2025-01-02T00:00:00Z" });
     expect(String(fetchImpl.mock.calls[1]?.[0])).toBe("https://api.github.com/repos/acme/tool/issues/7");
+  });
+
+  it("rejects pull requests returned by the REST issues endpoint", async () => {
+    const fetchImpl = vi.fn(async () =>
+      new Response(JSON.stringify({
+        repository_url: "https://api.github.com/repos/acme/tool",
+        number: 8,
+        title: "Open PR",
+        body: "PR body",
+        state: "open",
+        html_url: "https://github.com/acme/tool/pull/8",
+        created_at: "2025-01-01T00:00:00Z",
+        updated_at: "2025-01-02T00:00:00Z",
+        pull_request: { url: "https://api.github.com/repos/acme/tool/pulls/8" },
+      }), { status: 200 }),
+    );
+    const provider = new GitHubEvidenceProvider({ token: "token", fetchImpl });
+    await expect(provider.getIssue({ repo: "acme/tool", number: 8 })).rejects.toMatchObject({
+      code: "access_denied",
+      message: expect.stringMatching(/pull request/i),
+    });
   });
 
   it("uses gh auth when no token environment variable is configured", async () => {
@@ -140,5 +174,489 @@ describe("GitHubEvidenceProvider authentication", () => {
     } finally {
       db.close();
     }
+  });
+});
+
+describe("GitHubEvidenceProvider REST parity", () => {
+  const SHA = "ABCDEF0123456789ABCDEF0123456789ABCDEF01";
+  const LOWER_SHA = SHA.toLowerCase();
+
+  it("short-circuits full commit SHAs in resolveRevision with zero HTTP calls and resolves HEAD / omitted refs", async () => {
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/repos/acme/tool")) {
+        return Response.json({ full_name: "acme/tool", owner: { login: "acme" }, name: "tool", default_branch: "trunk" });
+      }
+      if (url.endsWith("/repos/acme/tool/commits/trunk")) {
+        return new Response(`${SHA}\n`, { status: 200 });
+      }
+      if (url.endsWith("/repos/acme/no-branch")) {
+        return Response.json({ full_name: "acme/no-branch", owner: { login: "acme" }, name: "no-branch" });
+      }
+      if (url.endsWith("/repos/acme/broken/commits/main")) {
+        return new Response("not a sha", { status: 200 });
+      }
+      return new Response("missing", { status: 500 });
+    });
+
+    const provider = new GitHubEvidenceProvider({ token: "token", fetchImpl });
+    expect(await provider.resolveRevision({ repo: "acme/tool", ref: SHA })).toEqual({
+      sha: LOWER_SHA,
+      ref: SHA,
+      source: "provider",
+    });
+    expect(fetchImpl).not.toHaveBeenCalled();
+
+    expect(await provider.resolveRevision({ repo: "acme/tool" })).toEqual({
+      sha: LOWER_SHA,
+      ref: "trunk",
+      source: "provider",
+    });
+    expect(await provider.resolveRevision({ repo: "acme/tool", ref: "HEAD" })).toEqual({
+      sha: LOWER_SHA,
+      ref: "trunk",
+      source: "provider",
+    });
+    expect(await provider.resolveRevision({ repo: "acme/no-branch" })).toMatchObject({
+      unavailableReason: expect.stringContaining("default branch is unknown"),
+    });
+    expect(await provider.resolveRevision({ repo: "acme/broken", ref: "main" })).toMatchObject({
+      unavailableReason: expect.stringContaining("40-character commit SHA"),
+    });
+    expect(await provider.resolveRevision({ repo: "acme/tool", ref: ".." })).toMatchObject({
+      unavailableReason: expect.stringContaining("invalid"),
+    });
+  });
+
+  it("auto-pins getFile reads, populates resolvedRevision and blob url, and validates paths", async () => {
+    const body = "line 1\nline 2\n";
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/repos/acme/tool")) {
+        return Response.json({ full_name: "acme/tool", owner: { login: "acme" }, name: "tool", default_branch: "main" });
+      }
+      if (url.endsWith("/repos/acme/tool/commits/main")) {
+        return new Response(LOWER_SHA, { status: 200 });
+      }
+      if (url.endsWith(`/repos/acme/tool/contents/src/a%20b.ts?ref=${LOWER_SHA}`)) {
+        return Response.json({
+          path: "src/a b.ts",
+          type: "file",
+          sha: blobDigest(body),
+          encoding: "base64",
+          size: Buffer.byteLength(body),
+          content: Buffer.from(body).toString("base64"),
+        });
+      }
+      if (url.endsWith("/repos/acme/fail-ref/commits/main")) {
+        return new Response("server error", { status: 500 });
+      }
+      return new Response("unexpected", { status: 404 });
+    });
+
+    const provider = new GitHubEvidenceProvider({ token: "token", fetchImpl });
+    const file = await provider.getFile({ repo: "acme/tool", path: "src/a b.ts" });
+    expect(file).toMatchObject({
+      provider: "github",
+      repo: "acme/tool",
+      path: "src/a b.ts",
+      resolvedRevision: LOWER_SHA,
+      readStatus: "complete",
+      content: body,
+      url: `https://github.com/acme/tool/blob/${LOWER_SHA}/src/a%20b.ts`,
+    });
+
+    for (const invalidPath of ["", ".", "src/../secret.ts", "/abs/path.ts"]) {
+      const callsBefore = fetchImpl.mock.calls.length;
+      const bad = await provider.getFile({ repo: "acme/tool", path: invalidPath, ref: LOWER_SHA });
+      expect(bad).toMatchObject({ readStatus: "unavailable", unavailableReason: expect.stringContaining("repository file") });
+      expect(fetchImpl.mock.calls.length).toBe(callsBefore);
+    }
+
+    const unpinned = await provider.getFile({ repo: "acme/fail-ref", path: "README.md", ref: "main" });
+    expect(unpinned).toMatchObject({
+      readStatus: "unavailable",
+      unavailableReason: expect.stringContaining("GitHub revision resolution failed"),
+    });
+
+    vi.stubEnv("GITHUB_TOKEN", "");
+    vi.stubEnv("GH_TOKEN", "");
+    const unconfigured = new GitHubEvidenceProvider({ getGhToken: () => undefined });
+    await expect(unconfigured.getFile({ repo: "acme/tool", path: "README.md", ref: LOWER_SHA })).rejects.toMatchObject({
+      code: "provider_not_configured",
+    });
+  });
+
+  it("requests text-match+json in searchCode and extracts deduplicated content snippets", async () => {
+    const fetchImpl = vi.fn(async () =>
+      Response.json({
+        incomplete_results: true,
+        items: [
+          {
+            repository: { full_name: "acme/tool", private: false },
+            path: "src/index.ts",
+            text_matches: [
+              { property: "content", fragment: "const a = 1;" },
+              { property: "path", fragment: "src/index.ts" },
+              { property: "content", fragment: "const a = 1;" },
+              { fragment: "const b = 2;" },
+            ],
+          },
+        ],
+      }),
+    );
+
+    const provider = new GitHubEvidenceProvider({ token: "token", fetchImpl });
+    const hits = await provider.searchCode([
+      { id: "p1", kind: "high_precision", query: "const a", rationale: "r", expectedSignals: [] },
+    ]);
+
+    expect(fetchImpl).toHaveBeenCalledWith(
+      "https://api.github.com/search/code?q=const%20a&per_page=10",
+      expect.objectContaining({
+        headers: expect.objectContaining({ Accept: "application/vnd.github.text-match+json" }),
+      }),
+    );
+    expect(hits).toEqual([
+      {
+        repo: "acme/tool",
+        path: "src/index.ts",
+        probeId: "p1",
+        snippet: "const a = 1;\n…\nconst b = 2;",
+        truncated: true,
+        visibility: "public",
+      },
+    ]);
+  });
+
+  it("appends language qualifier in searchRepos without duplicating an existing qualifier", async () => {
+    const fetchImpl = vi.fn(async () => Response.json({ items: [] }));
+    const provider = new GitHubEvidenceProvider({ token: "token", fetchImpl });
+
+    await provider.searchRepos({ query: "state machine", language: "TypeScript", maxResults: 5 });
+    expect(fetchImpl).toHaveBeenNthCalledWith(
+      1,
+      "https://api.github.com/search/repositories?q=state%20machine%20language%3ATypeScript&per_page=5",
+      expect.anything(),
+    );
+
+    await provider.searchRepos({ query: "state machine language:rust", language: "TypeScript", maxResults: 5 });
+    expect(fetchImpl).toHaveBeenNthCalledWith(
+      2,
+      "https://api.github.com/search/repositories?q=state%20machine%20language%3Arust&per_page=5",
+      expect.anything(),
+    );
+  });
+
+  it("fetches and normalizes getRepoTree entries and blob paths", async () => {
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/repos/acme/tool/commits/main")) return new Response(LOWER_SHA, { status: 200 });
+      if (url.endsWith(`/repos/acme/tool/git/trees/${LOWER_SHA}?recursive=1`)) {
+        return Response.json({
+          truncated: true,
+          tree: [
+            { path: "src", type: "tree", sha: "t1" },
+            { path: "src/index.ts", type: "blob", sha: "b1", size: 42 },
+            { path: "", type: "blob", sha: "ignored" },
+            { path: "submodule", type: "commit", sha: "c1" },
+          ],
+        });
+      }
+      return new Response("missing", { status: 500 });
+    });
+
+    const provider = new GitHubEvidenceProvider({ token: "token", fetchImpl });
+    const tree = await provider.getRepoTree({ repo: "acme/tool", ref: "main" });
+    expect(tree).toEqual({
+      repo: "acme/tool",
+      sha: LOWER_SHA,
+      paths: ["src/index.ts"],
+      entries: [
+        { path: "src", type: "tree", sha: "t1" },
+        { path: "src/index.ts", type: "blob", sha: "b1", size: 42 },
+      ],
+      truncated: true,
+    });
+
+    await expect(provider.getRepoTree({ repo: "acme/broken", ref: "main" })).rejects.toMatchObject({
+      code: "incomplete_results",
+    });
+  });
+
+  it("reads paginated pull requests with commit SHA consistency verification", async () => {
+    const baseSha = "1".repeat(40);
+    const headSha1 = "2".repeat(40);
+    const headSha2 = "3".repeat(40);
+    let prCall = 0;
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/repos/acme/tool/pulls/7")) {
+        prCall += 1;
+        // Simulate head SHA moving during attempt 1, then stabilizing on attempt 2.
+        const currentHead = prCall === 1 ? headSha1 : headSha2;
+        return Response.json({
+          number: 7,
+          title: "Improve parser",
+          body: "Details",
+          state: "closed",
+          html_url: "https://github.com/acme/tool/pull/7",
+          created_at: "2026-01-01T00:00:00Z",
+          updated_at: "2026-01-02T00:00:00Z",
+          merged_at: "2026-01-02T01:00:00Z",
+          base: { ref: "main", sha: baseSha },
+          head: { ref: "feat", sha: currentHead },
+          changed_files: 2,
+        });
+      }
+      if (url.endsWith("/repos/acme/tool/pulls/7/files?per_page=100&page=1")) {
+        return Response.json(
+          [{ filename: "a.ts", status: "modified", additions: 3, deletions: 1, patch: "@@ -1 +1 @@" }],
+          { headers: { Link: '<https://api.github.com/repos/acme/tool/pulls/7/files?per_page=100&page=2>; rel="next"' } },
+        );
+      }
+      if (url.endsWith("/repos/acme/tool/pulls/7/files?per_page=100&page=2")) {
+        return Response.json(
+          [{ filename: "b.ts", previous_filename: "old-b.ts", status: "renamed", additions: 0, deletions: 0 }],
+        );
+      }
+      return new Response("unexpected", { status: 404 });
+    });
+
+    const provider = new GitHubEvidenceProvider({ token: "token", fetchImpl });
+    const pr = await provider.getPullRequest({ repo: "acme/tool", number: 7 });
+    expect(pr).toEqual({
+      repo: "acme/tool",
+      number: 7,
+      title: "Improve parser",
+      state: "closed",
+      url: "https://github.com/acme/tool/pull/7",
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-02T00:00:00Z",
+      mergedAt: "2026-01-02T01:00:00Z",
+      body: "Details",
+      baseRef: "main",
+      headRef: "feat",
+      baseSha,
+      headSha: headSha2,
+      files: [
+        { path: "a.ts", previousPath: undefined, status: "modified", additions: 3, deletions: 1, patch: "@@ -1 +1 @@" },
+        { path: "b.ts", previousPath: "old-b.ts", status: "renamed", additions: 0, deletions: 0, patch: undefined },
+      ],
+    });
+    expect(prCall).toBe(4);
+
+    await expect(provider.getPullRequest({ repo: "acme/tool", number: 0 })).rejects.toMatchObject({
+      code: "access_denied",
+    });
+
+    // Reject if changed_files disagrees with returned file count.
+    const mismatchProvider = new GitHubEvidenceProvider({
+      token: "token",
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith("/pulls/8")) {
+          return Response.json({
+            number: 8,
+            title: "Mismatch",
+            state: "open",
+            html_url: "https://github.com/acme/tool/pull/8",
+            created_at: "2026-01-01T00:00:00Z",
+            updated_at: "2026-01-02T00:00:00Z",
+            base: { ref: "main", sha: baseSha },
+            head: { ref: "feat", sha: headSha1 },
+            changed_files: 3,
+          });
+        }
+        return Response.json([{ filename: "only-one.ts", status: "added", additions: 1, deletions: 0 }]);
+      },
+    });
+    await expect(mismatchProvider.getPullRequest({ repo: "acme/tool", number: 8 })).rejects.toMatchObject({
+      code: "incomplete_results",
+    });
+  });
+
+  it("rejects dereferenced symlinks whose git blob SHA mismatches metadata before pinning resolvedRevision", async () => {
+    const symlinkTargetBytes = Buffer.from("Release notes body from symlink target\n");
+    const wrongBlobSha = "5".repeat(40);
+    const matchingContent = "Real tracked README content\n";
+    const matchingBytes = Buffer.from(matchingContent);
+    const matchingSha = createHash("sha1").update(`blob ${matchingBytes.length}\0`).update(matchingBytes).digest("hex");
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/contents/RelNotes")) {
+        return Response.json({
+          type: "file",
+          path: "RelNotes",
+          sha: wrongBlobSha,
+          size: symlinkTargetBytes.length,
+          encoding: "base64",
+          target: null,
+          content: symlinkTargetBytes.toString("base64"),
+        });
+      }
+      if (url.includes("/contents/README.md")) {
+        return Response.json({
+          type: "file",
+          path: "README.md",
+          sha: matchingSha,
+          size: matchingBytes.length,
+          encoding: "base64",
+          target: null,
+          content: matchingBytes.toString("base64"),
+        });
+      }
+      return new Response("unexpected", { status: 404 });
+    });
+
+    const provider = new GitHubEvidenceProvider({ token: "token", fetchImpl });
+    const symlinkRead = await provider.getFile({ repo: "acme/tool", path: "RelNotes", ref: LOWER_SHA });
+    expect(symlinkRead.readStatus).toBe("unavailable");
+    expect(symlinkRead.resolvedRevision).toBeUndefined();
+    expect(symlinkRead.content).toBeUndefined();
+    expect(symlinkRead.unavailableReason).toContain("blob SHA");
+
+    const validRead = await provider.getFile({ repo: "acme/tool", path: "README.md", ref: LOWER_SHA });
+    expect(validRead).toMatchObject({
+      readStatus: "complete",
+      resolvedRevision: LOWER_SHA,
+      content: matchingContent,
+    });
+  });
+
+  it("rejects REST getFile when blob SHA is missing or malformed and blocks empty repo issue search", async () => {
+    const content = "export const ok = true;\n";
+    const bytes = Buffer.from(content);
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/contents/missing-sha.ts")) {
+        return Response.json({ type: "file", path: "missing-sha.ts", size: bytes.length, encoding: "base64", content: bytes.toString("base64") });
+      }
+      if (url.includes("/contents/bad-sha.ts")) {
+        return Response.json({ type: "file", path: "bad-sha.ts", sha: "not-a-sha", size: bytes.length, encoding: "base64", content: bytes.toString("base64") });
+      }
+      return new Response("unexpected", { status: 404 });
+    });
+    const provider = new GitHubEvidenceProvider({ token: "token", fetchImpl });
+
+    for (const badPath of ["missing-sha.ts", "bad-sha.ts"]) {
+      const read = await provider.getFile({ repo: "acme/tool", path: badPath, ref: LOWER_SHA });
+      expect(read.readStatus).toBe("unavailable");
+      expect(read.resolvedRevision).toBeUndefined();
+      expect(read.content).toBeUndefined();
+      expect(read.unavailableReason).toContain("blob SHA");
+    }
+
+    const callsBefore = fetchImpl.mock.calls.length;
+    await expect(provider.searchIssues({ query: "bug", repo: "", maxResults: 5 })).rejects.toMatchObject({ code: "access_denied" });
+    expect(fetchImpl.mock.calls.length).toBe(callsBefore);
+  });
+
+  it("validates owner/name syntax across all repo-scoped methods before issuing requests", async () => {
+    const fetchImpl = vi.fn(async () => new Response("should not be called", { status: 500 }));
+    const provider = new GitHubEvidenceProvider({ token: "token", fetchImpl });
+
+    for (const badRepo of ["../evil/repo", "acme/tool?x=1", "acme/tool#frag", "acme/..", "single"]) {
+      await expect(provider.resolveRevision({ repo: badRepo, ref: LOWER_SHA })).rejects.toMatchObject({ code: "access_denied" });
+      await expect(provider.getFile({ repo: badRepo, path: "README.md", ref: LOWER_SHA })).rejects.toMatchObject({ code: "access_denied" });
+      await expect(provider.getRepoTree({ repo: badRepo, ref: LOWER_SHA })).rejects.toMatchObject({ code: "access_denied" });
+      await expect(provider.getRepoMetadata({ repo: badRepo })).rejects.toMatchObject({ code: "access_denied" });
+      await expect(provider.getIssue({ repo: badRepo, number: 1 })).rejects.toMatchObject({ code: "access_denied" });
+      await expect(provider.searchIssues({ query: "bug", repo: badRepo, maxResults: 5 })).rejects.toMatchObject({ code: "access_denied" });
+      await expect(provider.getPullRequest({ repo: badRepo, number: 1 })).rejects.toMatchObject({ code: "access_denied" });
+    }
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("preserves rate_limited and access_denied errors in getRepoTree when ref is omitted", async () => {
+    const rateLimited = new GitHubEvidenceProvider({
+      token: "token",
+      fetchImpl: async () => new Response("slow down", { status: 429, headers: { "Retry-After": "10" } }),
+    });
+    await expect(rateLimited.getRepoTree({ repo: "acme/tool" })).rejects.toMatchObject({ code: "rate_limited" });
+
+    const denied = new GitHubEvidenceProvider({
+      token: "token",
+      fetchImpl: async () => new Response("not found", { status: 404 }),
+    });
+    await expect(denied.getRepoTree({ repo: "acme/private" })).rejects.toMatchObject({ code: "access_denied" });
+  });
+
+  it("marks searchCode results truncated when total_count exceeds returned items", async () => {
+    const provider = new GitHubEvidenceProvider({
+      token: "token",
+      fetchImpl: async () =>
+        Response.json({
+          total_count: 50,
+          incomplete_results: false,
+          items: [{ repository: { full_name: "acme/tool", private: false }, path: "src/index.ts" }],
+        }),
+    });
+    const hits = await provider.searchCode([
+      { id: "p1", kind: "high_precision", query: "needle", rationale: "r", expectedSignals: [] },
+    ], { limit: 1 });
+    expect(hits).toHaveLength(1);
+    expect(hits[0]?.truncated).toBe(true);
+  });
+
+  it("reads >1 MiB files via raw+json and falls back to git/blobs while enforcing blob SHA and size limits", async () => {
+    const bigBody = "x".repeat(1024 * 1024 + 16);
+    const bigBytes = Buffer.from(bigBody, "utf8");
+    const bigSha = createHash("sha1").update(`blob ${bigBytes.length}\0`).update(bigBytes).digest("hex");
+    const endpoints: string[] = [];
+
+    const provider = new GitHubEvidenceProvider({
+      token: "token",
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        const accept = new Headers(init?.headers).get("Accept") ?? "";
+        endpoints.push(`${url} [${accept}]`);
+        if (url.includes("/contents/raw-ok.txt")) {
+          if (accept === "application/vnd.github.raw+json") {
+            return new Response(bigBytes, { status: 200, headers: { "Content-Type": "application/octet-stream" } });
+          }
+          return Response.json({ type: "file", path: "raw-ok.txt", encoding: "none", size: bigBytes.length, sha: bigSha });
+        }
+        if (url.includes("/contents/blob-fallback.json")) {
+          if (accept === "application/vnd.github.raw+json") {
+            return new Response("unsupported", { status: 415 });
+          }
+          return Response.json({ type: "file", path: "blob-fallback.json", encoding: "none", size: bigBytes.length, sha: bigSha });
+        }
+        if (url.endsWith(`/repos/acme/tool/git/blobs/${bigSha}`)) {
+          return Response.json({ sha: bigSha, encoding: "base64", content: bigBytes.toString("base64") });
+        }
+        if (url.includes("/contents/oversized.bin")) {
+          return Response.json({ message: "too_large", errors: [{ code: "too_large" }] }, { status: 403 });
+        }
+        return new Response("unexpected", { status: 404 });
+      },
+    });
+
+    const rawFile = await provider.getFile({ repo: "acme/tool", path: "raw-ok.txt", ref: LOWER_SHA, maxBytes: 128 });
+    expect(rawFile).toMatchObject({
+      readStatus: "partial",
+      resolvedRevision: LOWER_SHA,
+      byteLength: bigBytes.length,
+      content: "x".repeat(128),
+    });
+
+    const blobFile = await provider.getFile({ repo: "acme/tool", path: "blob-fallback.json", ref: LOWER_SHA, maxBytes: 64 });
+    expect(blobFile).toMatchObject({
+      readStatus: "partial",
+      resolvedRevision: LOWER_SHA,
+      byteLength: bigBytes.length,
+      content: "x".repeat(64),
+    });
+    expect(endpoints.some((entry) => entry.includes(`/git/blobs/${bigSha}`))).toBe(true);
+
+    const oversized = await provider.getFile({ repo: "acme/tool", path: "oversized.bin", ref: LOWER_SHA });
+    expect(oversized).toMatchObject({
+      readStatus: "unavailable",
+      unavailableReason: expect.stringContaining("100 MiB"),
+    });
+    expect(oversized.resolvedRevision).toBeUndefined();
   });
 });

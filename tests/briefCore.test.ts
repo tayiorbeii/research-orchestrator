@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
-import { OctocodeEvidenceProvider } from "../src/adapters/OctocodeEvidenceProvider.js";
 import { GitHubEvidenceProvider } from "../src/adapters/GitHubEvidenceProvider.js";
 import { MockEvidenceProvider } from "../src/adapters/MockEvidenceProvider.js";
 import { compileProbes } from "../src/core/brief/compileProbes.js";
@@ -24,9 +23,9 @@ describe("brief adapter and compiler", () => {
       questions: [{ id: "proposal", statement: "Was custom rule support proposed?", intentHints: ["feature_exploration"], required: true, answerScope: "A user proposal.", obligations: [{ facts: [{ kind: "quotation", signals: ["custom rules"], claimScope: "proposed" }], combine: "all", scope: "same_repository" }] }],
       vocabulary: [{ id: "custom-rules", text: "custom rules", questionIds: ["proposal"], kind: "symbol", origin: "user_supplied", status: "proposed" }],
     };
-    const provider = new OctocodeEvidenceProvider();
-    expect(provider.searchCapabilities().issues).toBe(false);
-    const compiled = compileProbes(brief, provider.searchCapabilities(), ledger());
+    const capabilities = { ...new MockEvidenceProvider().searchCapabilities(), issues: false };
+    expect(capabilities.issues).toBe(false);
+    const compiled = compileProbes(brief, capabilities, ledger());
     expect(compiled.probes).toEqual([]);
     expect(compiled.failures).toMatchObject([{ questionId: "proposal", qualifier: "source_access_unavailable", reason: expect.stringContaining("no absence claim was made") }]);
 
@@ -65,12 +64,10 @@ describe("brief adapter and compiler", () => {
     ]));
     expect(github.probes.some((probe) => probe.rationale.includes("broader unqualified alternative"))).toBe(true);
 
-    for (const provider of [new OctocodeEvidenceProvider(), new MockEvidenceProvider()]) {
-      const degraded = compileProbes(brief, provider.searchCapabilities(), ledger(8), { allowDegraded: true });
-      expect(degraded.probes).toHaveLength(3);
-      expect(degraded.probes.find((probe) => probe.questionIds.includes("q_ruff"))?.rationale).toContain("Intended scope: filename:.pre-commit-config.yaml");
-      expect(degraded.failures.some((failure) => failure.degraded && failure.reason.includes("actual scope"))).toBe(true);
-    }
+    const degraded = compileProbes(brief, new MockEvidenceProvider().searchCapabilities(), ledger(8), { allowDegraded: true });
+    expect(degraded.probes).toHaveLength(3);
+    expect(degraded.probes.find((probe) => probe.questionIds.includes("q_ruff"))?.rationale).toContain("Intended scope: filename:.pre-commit-config.yaml");
+    expect(degraded.failures.some((failure) => failure.degraded && failure.reason.includes("actual scope"))).toBe(true);
   });
 
   it("keeps late historical anchors and splits obvious subtopics", () => {
@@ -79,7 +76,7 @@ describe("brief adapter and compiler", () => {
     for (const term of ["pyright", "pre-commit", "ast"]) expect(texts.join(" ")).toContain(term);
     expect(brief.questions.length).toBeGreaterThan(1);
     expect(brief.vocabulary.map((term) => term.text.toLowerCase())).not.toContain("proven");
-    const compiled = compileProbes(brief, new OctocodeEvidenceProvider().searchCapabilities(), ledger());
+    const compiled = compileProbes(brief, new MockEvidenceProvider().searchCapabilities(), ledger());
     const compiledQueries = compiled.probes.map((probe) => probe.providerQuery.toLowerCase()).join("\n");
     for (const anchor of ["pyright", "pre-commit", "ast"]) expect(compiledQueries).toContain(anchor);
     const generic = new Set(["strict", "lint", "gradual", "baseline", "baselines", "forbidden", "vendor", "imports", "custom", "rules", "sensitive", "logging", "changed-line", "coverage", "parity", "checks", "ci", "pre-review"]);
@@ -111,7 +108,7 @@ describe("brief adapter and compiler", () => {
       vocabulary: [{ id: "feature", text: "feature", questionIds: ["q1"], kind: "domain_phrase", origin: "user_supplied", status: "proposed" }],
     });
     const brief = { ...draft, readiness: { status: "ready" as const } };
-    expect(compileProbes(brief, new OctocodeEvidenceProvider().searchCapabilities(), ledger()).probes).toEqual([]);
+    expect(compileProbes(brief, new MockEvidenceProvider().searchCapabilities(), ledger()).probes).toEqual([]);
     expect(draftBriefFromGoal("proven repository implementations").readiness.status).toBe("needs_input");
   });
 
@@ -122,13 +119,13 @@ describe("brief adapter and compiler", () => {
     expect(brief.lookupOutcomes).toEqual([]);
     expect(brief.lookupNeeds).toEqual([]);
     expect(brief.seeds).toEqual([{ repo: "acme/auth-example", origin: "planner_hypothesis" }]);
-    expect(compileProbes(brief, new OctocodeEvidenceProvider().searchCapabilities(), ledger()).probes.length).toBeGreaterThan(0);
+    expect(compileProbes(brief, new MockEvidenceProvider().searchCapabilities(), ledger()).probes.length).toBeGreaterThan(0);
   });
 
   it("reserves the first query for each required question before additional anchors", () => {
     const brief = draftBriefFromGoal("Research the following: alphaTool; betaTool; gammaTool");
     const limited = ledger(2);
-    const compiled = compileProbes(brief, new OctocodeEvidenceProvider().searchCapabilities(), limited);
+    const compiled = compileProbes(brief, new MockEvidenceProvider().searchCapabilities(), limited);
     expect(new Set(compiled.probes.flatMap((probe) => probe.questionIds)).size).toBe(2);
     // Compilation reserves capacity; only a physical probe attempt consumes a logical query unit.
     expect(compiled.ledger.consumed.queryUnits).toBe(0);
@@ -139,7 +136,7 @@ describe("brief adapter and compiler", () => {
   it("preserves unsupported qualifier intent in failure and explicit degradation records", () => {
     const brief = draftBriefFromGoal("Find pyright usage");
     brief.vocabulary = brief.vocabulary.map((term) => ({ ...term, proposedQualifiers: ["language:python"] }));
-    const capabilities = new OctocodeEvidenceProvider().searchCapabilities();
+    const capabilities = new MockEvidenceProvider().searchCapabilities();
     const failed = compileProbes(brief, capabilities, ledger());
     expect(failed.failures[0]).toMatchObject({ qualifier: "language:python", degraded: false });
     expect(failed.probes).toHaveLength(0);

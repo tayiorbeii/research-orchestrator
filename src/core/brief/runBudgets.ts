@@ -6,7 +6,7 @@
 // 60-second brief default only suits deterministic mock runs.
 import { DEFAULT_BRIEF_BUDGETS, type BudgetLimits } from "../../schemas/researchBrief.js";
 
-/** Default wall-clock deadline for live (octocode/github) runs: 30 minutes. */
+/** Default wall-clock deadline for live (github/gh) runs: 30 minutes. */
 export const LIVE_DEFAULT_DEADLINE_MS = 30 * 60_000;
 
 /**

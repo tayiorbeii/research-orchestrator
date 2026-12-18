@@ -60,7 +60,7 @@ export const RepoPatternExplanationSchema = mutableStruct({
   repo: Schema.String,
   evidencePolicyVersion: optional(EvidencePolicyVersionSchema),
   evidenceOrigin: optional(EvidenceOriginSchema),
-  source: Schema.Literals(["deepwiki", "octocode_fallback", "hybrid", "mock"]),
+  source: Schema.Literals(["deepwiki", "github_fallback", "hybrid", "mock"]),
   freshness: optional(mutableStruct({
     checkedAt: Schema.String,
     lastIndexedAt: optional(Schema.String),

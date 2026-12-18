@@ -60,7 +60,7 @@ Acceptance criteria:
 
 Implement provider classes, even if some methods are not yet fully wired:
 
-- `OctocodeEvidenceProvider`
+- `GhGitHubEvidenceProvider`
 - `GitHubEvidenceProvider`
 - `DeepWikiExplainer`
 - `MockEvidenceProvider`
@@ -71,9 +71,9 @@ Acceptance criteria:
 - unavailable providers return structured configuration errors
 - mock provider remains default for tests
 
-## Phase 3: Octocode-backed discovery
+## Phase 3: GitHub-backed discovery
 
-Implement a real Octocode adapter.
+Implement the owned GitHub evidence adapters (`GitHubEvidenceProvider` and `GhGitHubEvidenceProvider`).
 
 Initial capabilities:
 
@@ -118,7 +118,7 @@ Capabilities:
 - collect visible freshness/index metadata when available
 - collect wiki page/source-file metadata where possible
 - return stale/unavailable status clearly
-- fallback to Octocode explainer
+- fallback to exact-evidence GitHub explainer
 
 Acceptance criteria:
 

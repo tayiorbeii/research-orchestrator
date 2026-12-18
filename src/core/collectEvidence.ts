@@ -1,5 +1,6 @@
 import type { CandidateRepo, EvidenceAnchor, FeatureSpec, ProofRequirement } from "../schemas/index.js";
 import type { EvidenceProvider, FileEvidence, FileReadRequest } from "./ports/EvidenceProvider.js";
+import type { RepoVisibilityState } from "./ports/ResearchRuntime.js";
 import { EVIDENCE_POLICY_VERSION } from "./evidencePolicy.js";
 import { createHash } from "node:crypto";
 import type { SourceObservation } from "../schemas/researchContracts.js";
@@ -57,6 +58,7 @@ export interface CollectEvidenceOptions {
   observationOffset?: number;
   onFileRead?: (file: FileEvidence, request: FileReadRequest) => void;
   anchorOffset?: number;
+  repoVisibility?: ReadonlyMap<string, RepoVisibilityState>;
 }
 
 export async function collectEvidence(
@@ -216,16 +218,19 @@ export async function collectEvidence(
         })),
         budget: { total: remaining, perRepo: remaining },
       });
+      const quoteSourceRefs = canQuoteSourceReference(candidate, provider, options.repoVisibility);
       for (const read of followed.reads) {
         scheduled.add(read.path);
         pathsToRead.push(read);
         if (read.referencedBy) {
-          warnings.push(`source reference: ${candidate.repo}:${read.referencedBy.path} (${read.referencedBy.observationId ?? "observation unavailable"}) references ${read.path} (${read.referencedBy.detail}); scheduled within the file-read budget.`);
+          const detail = quoteSourceRefs ? ` (${read.referencedBy.detail})` : "";
+          warnings.push(`source reference: ${candidate.repo}:${read.referencedBy.path} (${read.referencedBy.observationId ?? "observation unavailable"}) references ${read.path}${detail}; scheduled within the file-read budget.`);
         }
       }
       for (const skipped of followed.untouched) {
         const source = references.find((reference) => reference.path === skipped.path);
-        warnings.push(`source reference: ${candidate.repo}:${path} (${sourceObservation.id}) references ${skipped.path}${source ? ` (${source.detail})` : ""}; not read because the repository file-read budget was exhausted.`);
+        const detail = quoteSourceRefs && source ? ` (${source.detail})` : "";
+        warnings.push(`source reference: ${candidate.repo}:${path} (${sourceObservation.id}) references ${skipped.path}${detail}; not read because the repository file-read budget was exhausted.`);
       }
     }
 
@@ -508,6 +513,39 @@ export function lineHasSignal(line: string, signal: string): boolean {
     from = idx + 1;
   }
   return false;
+}
+
+function candidateFlagSources(candidate: CandidateRepo): Array<{ private?: unknown; visibility?: unknown }> {
+  const sources: Array<{ private?: unknown; visibility?: unknown }> = [
+    candidate as unknown as { private?: unknown; visibility?: unknown },
+  ];
+  if (candidate.raw && typeof candidate.raw === "object") {
+    sources.push(candidate.raw as { private?: unknown; visibility?: unknown });
+  }
+  return sources;
+}
+
+function isCandidateNonPublic(candidate: CandidateRepo): boolean {
+  return candidateFlagSources(candidate).some(
+    (flags) => flags.private === true || flags.visibility === "private" || flags.visibility === "internal",
+  );
+}
+
+function isCandidatePublic(candidate: CandidateRepo): boolean {
+  return candidateFlagSources(candidate).some(
+    (flags) => flags.private === false || flags.visibility === "public",
+  );
+}
+
+function canQuoteSourceReference(
+  candidate: CandidateRepo,
+  provider: EvidenceProvider,
+  repoVisibility?: ReadonlyMap<string, RepoVisibilityState>,
+): boolean {
+  if (isCandidateNonPublic(candidate)) return false;
+  if (provider.name === "mock") return true;
+  if (repoVisibility !== undefined) return repoVisibility.get(candidate.repo.toLowerCase()) === "public";
+  return isCandidatePublic(candidate);
 }
 
 function dedupeAnchors(anchors: EvidenceAnchor[]): EvidenceAnchor[] {

@@ -19,7 +19,7 @@ export interface DeepWikiExplainerConfig {
   /**
    * Injected question function bridging to DeepWiki (e.g. an MCP deepwiki
    * server's ask_question tool). Without it the explainer reports
-   * unavailable and callers must use the Octocode fallback.
+   * unavailable and callers must use the exact-evidence GitHub fallback.
    */
   askQuestion?: (repo: string, question: string) => Promise<string>;
   /**
@@ -40,8 +40,8 @@ export interface DeepWikiExplainerConfig {
 }
 
 const NOT_CONFIGURED_HINT =
-  "Inject an askQuestion bridge (e.g. a DeepWiki MCP client) or rely on the Octocode fallback explainer. " +
-  "DeepWiki explains; Octocode verifies — no run may depend exclusively on DeepWiki.";
+  "Inject an askQuestion bridge (e.g. a DeepWiki MCP client) or rely on the exact-evidence GitHub fallback explainer. " +
+  "DeepWiki explains; exact GitHub source evidence verifies — no run may depend exclusively on DeepWiki.";
 
 /**
  * Optional DeepWiki enrichment adapter. DeepWiki output is enrichment, not
@@ -92,7 +92,7 @@ export class DeepWikiExplainer implements RepoExplainer {
   /**
    * Cheap availability probe: does a DeepWiki page exist for this repo?
    * Never throws for network issues — reports available:false with a reason
-   * so callers fall back to Octocode.
+   * so callers fall back to exact GitHub source evidence.
    */
   async canExplain(repo: DeepWikiRepoRef): Promise<CapabilityResult> {
     if (!this.configured) {
@@ -187,7 +187,7 @@ export class DeepWikiExplainer implements RepoExplainer {
     const warnings: string[] = [];
     if (!capability.available) {
       warnings.push(
-        `DeepWiki unavailable for ${input.repo.repo}: ${capability.reason ?? "unknown"}. Use the Octocode fallback.`,
+        `DeepWiki unavailable for ${input.repo.repo}: ${capability.reason ?? "unknown"}. Use the exact-evidence GitHub fallback.`,
       );
       return { provider: "deepwiki", repo: input.repo.repo, answers: [], freshness: capability, warnings };
     }

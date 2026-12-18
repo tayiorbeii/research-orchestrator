@@ -2,7 +2,6 @@ import { Schema } from "effect";
 import { Integer, mutableStruct, optional } from "./schemaHelpers.js";
 
 export const EvidenceProviderNameSchema = Schema.Literals([
-  "octocode",
   "github",
   "deepwiki",
   "local",

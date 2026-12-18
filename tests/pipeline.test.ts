@@ -2,7 +2,7 @@ import { decodeSync, safeDecode } from "../src/schemas/schemaHelpers.js";
 import { describe, expect, it } from "vitest";
 import { runAnchors, runPipeline } from "../src/core/pipeline.js";
 import { MockEvidenceProvider } from "../src/adapters/MockEvidenceProvider.js";
-import { OctocodeEvidenceProvider } from "../src/adapters/OctocodeEvidenceProvider.js";
+import { GhGitHubEvidenceProvider } from "../src/adapters/github-gh/index.js";
 import { GitHubEvidenceProvider } from "../src/adapters/GitHubEvidenceProvider.js";
 import { DeepWikiExplainer } from "../src/adapters/DeepWikiExplainer.js";
 import { ResearchError } from "../src/core/errors.js";
@@ -86,27 +86,31 @@ describe("runPipeline (mock goal adapter)", () => {
   it("declares adapter search capabilities from the queries each adapter sends", () => {
     const mock = new MockEvidenceProvider().searchCapabilities();
     const github = new GitHubEvidenceProvider({ token: "test" }).searchCapabilities();
-    const octocode = new OctocodeEvidenceProvider().searchCapabilities();
+    const gh = new GhGitHubEvidenceProvider().searchCapabilities();
     expect(mock).toMatchObject({ codeSearch: true, repoSearch: true, supportedQualifiers: { codeSearch: [], repoSearch: [] }, batch: { codeSearch: true, repoSearch: false } });
-    expect(github).toMatchObject({ codeSearch: true, repoSearch: true, supportedQualifiers: { codeSearch: ["language", "path", "filename", "extension", "repo", "org"], repoSearch: ["language", "org"] }, batch: { codeSearch: false, repoSearch: false } });
-    expect(octocode).toMatchObject({ codeSearch: true, repoSearch: true, supportedQualifiers: { codeSearch: [], repoSearch: [] }, batch: { codeSearch: true, repoSearch: false, maxCodeQueriesPerCall: 5 } });
+    expect(github).toMatchObject({ codeSearch: true, repoSearch: true, revisionPinning: true, supportedQualifiers: { codeSearch: ["language", "path", "filename", "extension", "repo", "org"], repoSearch: ["language", "org"] }, batch: { codeSearch: false, repoSearch: false } });
+    expect(gh).toMatchObject({ codeSearch: true, repoSearch: true, revisionPinning: true, supportedQualifiers: { codeSearch: ["language", "path", "filename", "extension", "repo", "org"], repoSearch: ["language", "org"] }, batch: { codeSearch: false, repoSearch: false } });
   });
 });
 
 describe("provider stubs (milestone 2)", () => {
-  it("Octocode provider throws structured not-configured errors", async () => {
-    const provider = new OctocodeEvidenceProvider();
-    expect(provider.configured).toBe(false);
-    await expect(provider.searchCode([])).rejects.toMatchObject({
-      name: "ResearchError",
-      code: "provider_not_configured",
-    });
-  });
-
   it("GitHub provider throws structured not-configured errors without a token", async () => {
-    const provider = new GitHubEvidenceProvider({ token: undefined });
-    if (!provider.configured) {
-      await expect(provider.searchCode([])).rejects.toBeInstanceOf(ResearchError);
+    const savedGithub = process.env.GITHUB_TOKEN;
+    const savedGh = process.env.GH_TOKEN;
+    delete process.env.GITHUB_TOKEN;
+    delete process.env.GH_TOKEN;
+    try {
+      const provider = new GitHubEvidenceProvider({ token: undefined, getGhToken: () => undefined });
+      expect(provider.configured).toBe(false);
+      await expect(provider.searchCode([])).rejects.toMatchObject({
+        name: "ResearchError",
+        code: "provider_not_configured",
+      });
+    } finally {
+      if (savedGithub === undefined) delete process.env.GITHUB_TOKEN;
+      else process.env.GITHUB_TOKEN = savedGithub;
+      if (savedGh === undefined) delete process.env.GH_TOKEN;
+      else process.env.GH_TOKEN = savedGh;
     }
   });
 

@@ -9,7 +9,7 @@ import {
 } from "../src/adapters/HybridRepoExplainer.js";
 import { MockEvidenceProvider } from "../src/adapters/MockEvidenceProvider.js";
 import type { EvidenceProvider } from "../src/adapters/EvidenceProvider.js";
-import { setDeepWikiAskQuestion, setOctocodeToolCaller } from "../src/adapters/bridge.js";
+import { setDeepWikiAskQuestion } from "../src/adapters/bridge.js";
 import { collectEvidence } from "../src/core/collectEvidence.js";
 import { normalizeFeatureSpec } from "../src/core/normalizeFeatureSpec.js";
 import { explainRepoPattern } from "../src/mcp/tools/explainRepoPattern.js";
@@ -64,7 +64,8 @@ const answerWithSignals = async (_repo: string, question: string) =>
 
 afterEach(() => {
   setDeepWikiAskQuestion(undefined);
-  setOctocodeToolCaller(undefined);
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
 });
 
 describe("DeepWiki freshness metadata (docs/05)", () => {
@@ -306,10 +307,10 @@ describe("HybridRepoExplainer (DeepWiki explains, exact evidence verifies)", () 
   });
 
   it("falls back to the exact-evidence explainer when DeepWiki is stale", async () => {
-    // Wrap the mock provider under an octocode name to assert fallback labeling.
+    // Wrap the mock provider under a github name to assert fallback labeling.
     const mock = new MockEvidenceProvider();
     const provider = {
-      name: "octocode",
+      name: "github",
       searchCode: mock.searchCode.bind(mock),
       searchRepos: mock.searchRepos.bind(mock),
       getRepoMetadata: mock.getRepoMetadata.bind(mock),
@@ -333,7 +334,7 @@ describe("HybridRepoExplainer (DeepWiki explains, exact evidence verifies)", () 
       questions: ["How is the email provider wired?"],
     });
 
-    expect(out.provider).toBe("octocode-fallback");
+    expect(out.provider).toBe("github-fallback");
     expect(out.freshness?.stale).toBe(true);
     expect(out.warnings.some((w) => w.includes("exact-evidence fallback"))).toBe(true);
     // A source excerpt alone does not establish the free-form fallback answer.
@@ -400,10 +401,19 @@ describe("research.explainRepoPattern (hybrid MCP tool)", () => {
     expect(output.warnings.some((w) => w.includes("DeepWiki bridge not configured"))).toBe(true);
   });
 
-  it("fails fast with a structured error in octocode mode when nothing is wired", async () => {
+  it("fails fast with a structured error in github mode when unauthenticated", async () => {
+    vi.stubEnv("PATH", "");
+    vi.stubEnv("GITHUB_TOKEN", "");
+    vi.stubEnv("GH_TOKEN", "");
     await expect(
-      explainRepoPattern({ featureSpec: spec, repos: [REPO], mode: "octocode" }),
+      explainRepoPattern({ featureSpec: spec, repos: [REPO], mode: "github" }),
     ).rejects.toMatchObject({ code: "provider_not_configured" });
+  });
+
+  it("rejects removed octocode mode on explainRepoPattern", async () => {
+    await expect(
+      explainRepoPattern({ featureSpec: spec, repos: [REPO], mode: "octocode" as never }),
+    ).rejects.toThrow();
   });
 
   it("blocks private and unknown repos from DeepWiki before any fetch or bridge call", async () => {
@@ -448,28 +458,35 @@ describe("research.explainRepoPattern (hybrid MCP tool)", () => {
     vi.stubGlobal("fetch", fetchMock);
     const askMock = vi.fn(answerWithSignals);
     setDeepWikiAskQuestion(askMock);
-    setOctocodeToolCaller(async (tool, params) => {
-      const repoName = String(params.owner ?? "") && String(params.repo ?? "") ? `${params.owner}/${params.repo}` : "private/secret";
-      if (tool === "ghGetFileContent") {
-        return { content: [{ type: "text", text: JSON.stringify({ content: "private", private: true }) }] };
+    const sha = "a".repeat(40);
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/repos/private/secret")) {
+        return Response.json({
+          full_name: "private/secret",
+          owner: { login: "private" },
+          name: "secret",
+          default_branch: "main",
+          private: true,
+        });
       }
-      if (tool === "ghSearchRepositories") {
-        return { content: [{ type: "text", text: JSON.stringify({ items: [{ full_name: repoName, private: true }] }) }] };
+      if (url.endsWith("/repos/private/secret/commits/main")) {
+        return new Response(sha, { status: 200 });
       }
-      return { content: [{ type: "text", text: JSON.stringify({ total_count: 0, items: [] }) }] };
-    });
-    try {
-      const output = await explainRepoPattern({
-        featureSpec: spec,
-        repos: ["private/secret"],
-        mode: "octocode",
-        preferDeepWiki: true,
-      }, { noCache: true });
-      expect(output.explanations).toHaveLength(1);
-      expect(askMock).not.toHaveBeenCalled();
-      expect(fetchMock).not.toHaveBeenCalled();
-    } finally {
-      vi.unstubAllGlobals();
-    }
+      if (url.includes("/repos/private/secret/git/trees/")) {
+        return Response.json({ tree: [], truncated: false });
+      }
+      return new Response("not found", { status: 404 });
+    };
+    const output = await explainRepoPattern({
+      featureSpec: spec,
+      repos: ["private/secret"],
+      mode: "github",
+      preferDeepWiki: true,
+    }, { noCache: true, fetchImpl });
+    expect(output.explanations).toHaveLength(1);
+    expect(output.explanations[0]!.source).toBe("github_fallback");
+    expect(askMock).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

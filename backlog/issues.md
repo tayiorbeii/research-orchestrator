@@ -6,7 +6,7 @@ Create package skeleton, test runner, CLI entrypoint, and module layout.
 
 ## Issue 2: Define schemas
 
-Implement TypeScript/Zod schemas and align with `schemas/*.json`.
+Implement TypeScript/Effect schemas and align with `schemas/*.json`.
 
 ## Issue 3: Implement `normalizeFeatureSpec`
 
@@ -32,9 +32,9 @@ Write `research.md`, `plan.md`, `evidence.json`, and `implementation-checklist.m
 
 Support `research-orchestrator find --goal ... --out ... --mock`.
 
-## Issue 9: Implement provider stubs
+## Issue 9: Implement provider adapters
 
-Add `OctocodeEvidenceProvider`, `GitHubEvidenceProvider`, and `DeepWikiExplainer`.
+Add `GhGitHubEvidenceProvider`, `GitHubEvidenceProvider` (REST fallback), and `DeepWikiExplainer`.
 
 ## Issue 10: Add MCP server
 

@@ -19,6 +19,7 @@ import {
 import { ResearchError } from "../src/core/errors.js";
 import { CacheStorePort } from "../src/core/ports/CacheStore.js";
 import { QuotaCoordinatorPort } from "../src/core/ports/QuotaCoordinator.js";
+import { markCachedVisibilityResult, trackRepoVisibility } from "../src/core/ports/ResearchRuntime.js";
 import type { SearchProbe } from "../src/schemas/index.js";
 
 const repo = "example/source";
@@ -332,6 +333,31 @@ describe("cached evidence provider", () => {
     expect(handle.db.prepare("SELECT * FROM public_blobs").all()).toHaveLength(0);
   });
 
+  it("ignores legacy unversioned getFile cache keys so updated verification rules re-run cleanly", async () => {
+    const provider = mockProvider();
+    vi.spyOn(provider, "getRepoMetadata").mockResolvedValue({ repo, owner: "example", name: "source", visibility: "public" });
+    const file = vi.spyOn(provider, "getFile").mockResolvedValue({
+      provider: "github", repo, path: "README.md", ref: sha, resolvedRevision: sha, readStatus: "complete", content: "fresh verified body",
+    });
+
+    const cached = new CachedEvidenceProvider(provider, cache, quota);
+    await cached.getRepoMetadata({ repo });
+    // Seed a legacy "getFile" key matching pre-v2 cache format.
+    const legacyKey = hashSearchCacheKey([provider.name, quota.authScopeHash, "getFile", { repo, ref: sha, path: "README.md" }]);
+    await Effect.runPromise(cache.putFileExcerpt(legacyKey, {
+      repo,
+      repoIsPrivate: false,
+      value: {
+        file: { provider: "github", repo, path: "README.md", ref: sha, resolvedRevision: sha, readStatus: "complete" },
+        visibility: "public",
+      },
+    }, "stale unverified symlink body"));
+
+    const read = await cached.getFile({ repo, ref: sha, path: "README.md" });
+    expect(file).toHaveBeenCalledTimes(1);
+    expect(read.content).toBe("fresh verified body");
+  });
+
   it("expires metadata and branch lookups while keeping pinned revisions and complete trees", async () => {
     const provider = mockProvider();
     const metadata = vi.spyOn(provider, "getRepoMetadata");
@@ -446,5 +472,155 @@ describe("cached evidence provider", () => {
     expect((await cached.searchCode([p2]))[0]?.snippet).toBe("b");
     expect((await cached.searchCode([p1]))[0]?.snippet).toBe("a2");
     expect(search).toHaveBeenCalledTimes(3);
+  });
+
+  it("downgrades internal public visibility on metadata failure/unknown and never authorizes trackRepoVisibility from cached hits", async () => {
+    const provider = mockProvider();
+    const targetA = "example/became-private";
+    const targetB = "example/became-unknown";
+    vi.spyOn(provider, "searchCode").mockResolvedValue([
+      { repo: targetA, path: "a.ts", probeId: "p1", visibility: "public" },
+      { repo: targetB, path: "b.ts", probeId: "p1", visibility: "public" },
+    ]);
+    vi.spyOn(provider, "getRepoMetadata")
+      .mockRejectedValueOnce(new ResearchError("access_denied", "not found"))
+      .mockResolvedValueOnce({ repo: targetB, owner: "example", name: "became-unknown" });
+    vi.spyOn(provider, "getFile").mockImplementation(async (input) => ({
+      provider: "mock", ...input, resolvedRevision: sha, readStatus: "complete", content: "restricted source",
+    }));
+
+    const cached = new CachedEvidenceProvider(provider, cache, quota);
+    await cached.searchCode([probe]);
+    await expect(cached.getRepoMetadata({ repo: targetA })).rejects.toMatchObject({ code: "access_denied" });
+    expect((await cached.getRepoMetadata({ repo: targetB })).visibility).toBeUndefined();
+
+    // Neither targetA nor targetB may persist a subsequent getFile read into public_blobs.
+    await cached.getFile({ repo: targetA, ref: sha, path: "a.ts" });
+    await cached.getFile({ repo: targetB, ref: sha, path: "b.ts" });
+    expect(handle.db.prepare("SELECT * FROM public_blobs WHERE LOWER(repo) IN (?, ?)").all(targetA, targetB)).toHaveLength(0);
+
+    // Cached search or cached metadata (with metadataTtlMs > 0) must NOT mark visibility public in trackRepoVisibility.
+    const cacheableProvider = mockProvider();
+    vi.spyOn(cacheableProvider, "searchCode").mockResolvedValue([
+      { repo: "example/cached-public", path: "c.ts", probeId: "p2", visibility: "public" },
+    ]);
+    vi.spyOn(cacheableProvider, "getRepoMetadata").mockResolvedValue({
+      repo: "example/cached-public", owner: "example", name: "cached-public", visibility: "public",
+    });
+    const session1 = new CachedEvidenceProvider(cacheableProvider, cache, quota);
+    const p2 = { ...probe, id: "p2", query: "cached-public-query" };
+    await session1.searchCode([p2]);
+    await session1.getRepoMetadata({ repo: "example/cached-public" });
+
+    const session2 = new CachedEvidenceProvider(cacheableProvider, cache, quota);
+    const tracked = trackRepoVisibility(session2);
+    await tracked.provider.searchCode([p2]);
+    await tracked.provider.getRepoMetadata({ repo: "example/cached-public" });
+    expect(tracked.visibility.get("example/cached-public")).toBeUndefined();
+  });
+
+  it("downgrades both requested and canonical alias names when metadata recheck fails", async () => {
+    const provider = mockProvider();
+    vi.spyOn(provider, "getRepoMetadata")
+      .mockResolvedValueOnce({ repo: "new/canonical", owner: "new", name: "canonical", visibility: "public" })
+      .mockRejectedValueOnce(new ResearchError("access_denied", "gone private"));
+    vi.spyOn(provider, "getFile").mockResolvedValue({
+      provider: "mock", repo: "new/canonical", path: "secret.ts", ref: sha, resolvedRevision: sha,
+      readStatus: "complete", content: "private content after rename",
+    });
+
+    const cached = new CachedEvidenceProvider(provider, cache, quota, { metadataTtlMs: 0 });
+    const tracked = trackRepoVisibility(cached);
+    await tracked.provider.getRepoMetadata({ repo: "old/alias" });
+    expect(tracked.visibility.get("old/alias")).toBe("public");
+    expect(tracked.visibility.get("new/canonical")).toBe("public");
+
+    await expect(tracked.provider.getRepoMetadata({ repo: "old/alias" })).rejects.toMatchObject({ code: "access_denied" });
+    expect(tracked.visibility.get("old/alias")).toBe("unknown");
+    expect(tracked.visibility.get("new/canonical")).toBe("unknown");
+
+    await tracked.provider.getFile({ repo: "new/canonical", path: "secret.ts", ref: sha });
+    expect(handle.db.prepare("SELECT * FROM public_blobs WHERE LOWER(repo) IN ('old/alias', 'new/canonical')").all()).toHaveLength(0);
+  });
+
+  it("blocks memoized metadata writes, links SQLite metadata aliases, and keeps public confirmation non-transitive", async () => {
+    // 1. Memoized (cached-marked) metadata from inner provider must NOT mark requested or canonical repo public.
+    const inner = mockProvider();
+    vi.spyOn(inner, "getRepoMetadata").mockResolvedValue(
+      markCachedVisibilityResult({ repo: "memo/canonical", owner: "memo", name: "canonical", visibility: "public" }),
+    );
+    vi.spyOn(inner, "getFile").mockResolvedValue({
+      provider: "mock", repo: "memo/canonical", path: "a.ts", ref: sha, resolvedRevision: sha,
+      readStatus: "complete", content: "memoized check content",
+    });
+    const cachedMemo = new CachedEvidenceProvider(inner, cache, quota, { metadataTtlMs: 60_000 });
+    await cachedMemo.getRepoMetadata({ repo: "memo/alias" });
+    await cachedMemo.getFile({ repo: "memo/alias", path: "a.ts", ref: sha });
+    await cachedMemo.getFile({ repo: "memo/canonical", path: "a.ts", ref: sha });
+    expect(handle.db.prepare("SELECT * FROM public_blobs WHERE LOWER(repo) IN ('memo/alias', 'memo/canonical')").all()).toHaveLength(0);
+
+    // 2. SQLite metadata hit registers alias so later failed recheck downgrades live-search-public canonical name.
+    const recheckProvider = mockProvider();
+    const metaSpy = vi.spyOn(recheckProvider, "getRepoMetadata")
+      .mockResolvedValueOnce({ repo: "canon/target", owner: "canon", name: "target", visibility: "public" })
+      .mockRejectedValueOnce(new ResearchError("access_denied", "recheck failed"));
+    vi.spyOn(recheckProvider, "searchCode").mockResolvedValue([
+      { repo: "canon/target", path: "b.ts", probeId: "p1", visibility: "public" },
+    ]);
+    vi.spyOn(recheckProvider, "getFile").mockResolvedValue({
+      provider: "mock", repo: "canon/target", path: "b.ts", ref: sha, resolvedRevision: sha,
+      readStatus: "complete", content: "post-failure content",
+    });
+    const seedSession = new CachedEvidenceProvider(recheckProvider, cache, quota, { metadataTtlMs: 60_000 });
+    await seedSession.getRepoMetadata({ repo: "alias/source" });
+
+    const activeSession = new CachedEvidenceProvider(recheckProvider, cache, quota, { metadataTtlMs: 60_000 });
+    await activeSession.getRepoMetadata({ repo: "alias/source" });
+    await activeSession.searchCode([{ ...probe, id: "p-canon", query: "canon-search" }]);
+    now += 61_000;
+    await expect(activeSession.getRepoMetadata({ repo: "alias/source" })).rejects.toMatchObject({ code: "access_denied" });
+    expect(metaSpy).toHaveBeenCalledTimes(2);
+    await activeSession.getFile({ repo: "canon/target", path: "b.ts", ref: sha });
+    expect(handle.db.prepare("SELECT * FROM public_blobs WHERE LOWER(repo) = 'canon/target'").all()).toHaveLength(0);
+
+    // 3. Historical alias link must NOT propagate new "public" back to previous canonical target.
+    const redirectProvider = mockProvider();
+    vi.spyOn(redirectProvider, "getRepoMetadata")
+      .mockResolvedValueOnce({ repo: "old/canonical", owner: "old", name: "canonical" }) // unknown visibility
+      .mockResolvedValueOnce({ repo: "other/public", owner: "other", name: "public", visibility: "public" });
+    vi.spyOn(redirectProvider, "getFile").mockResolvedValue({
+      provider: "mock", repo: "old/canonical", path: "c.ts", ref: sha, resolvedRevision: sha,
+      readStatus: "complete", content: "old canonical stays unknown",
+    });
+    const redirectCached = new CachedEvidenceProvider(redirectProvider, cache, quota, { metadataTtlMs: 0 });
+    const trackedRedirect = trackRepoVisibility(redirectCached);
+    await trackedRedirect.provider.getRepoMetadata({ repo: "shared/alias" });
+    await trackedRedirect.provider.getRepoMetadata({ repo: "shared/alias" });
+    expect(trackedRedirect.visibility.get("shared/alias")).toBe("public");
+    expect(trackedRedirect.visibility.get("other/public")).toBe("public");
+    expect(trackedRedirect.visibility.get("old/canonical")).toBe("unknown");
+    await trackedRedirect.provider.getFile({ repo: "old/canonical", path: "c.ts", ref: sha });
+    expect(handle.db.prepare("SELECT * FROM public_blobs WHERE LOWER(repo) = 'old/canonical'").all()).toHaveLength(0);
+
+    // 4. Multi-hop alias chain A -> B -> C downgrades ALL hops (including A) when C fails recheck.
+    const chainProvider = mockProvider();
+    vi.spyOn(chainProvider, "getRepoMetadata")
+      .mockResolvedValueOnce({ repo: "chain/b", owner: "chain", name: "b", visibility: "public" })
+      .mockResolvedValueOnce({ repo: "chain/c", owner: "chain", name: "c", visibility: "public" })
+      .mockRejectedValueOnce(new ResearchError("access_denied", "chain c gone private"));
+    vi.spyOn(chainProvider, "getFile").mockResolvedValue({
+      provider: "mock", repo: "chain/a", path: "d.ts", ref: sha, resolvedRevision: sha,
+      readStatus: "complete", content: "chain a must not persist after chain c fails",
+    });
+    const chainCached = new CachedEvidenceProvider(chainProvider, cache, quota, { metadataTtlMs: 0 });
+    const trackedChain = trackRepoVisibility(chainCached);
+    await trackedChain.provider.getRepoMetadata({ repo: "chain/a" }); // links a <-> b (both public)
+    await trackedChain.provider.getRepoMetadata({ repo: "chain/b" }); // links b <-> c (b & c public)
+    await expect(trackedChain.provider.getRepoMetadata({ repo: "chain/c" })).rejects.toMatchObject({ code: "access_denied" });
+    expect(trackedChain.visibility.get("chain/a")).toBe("unknown");
+    expect(trackedChain.visibility.get("chain/b")).toBe("unknown");
+    expect(trackedChain.visibility.get("chain/c")).toBe("unknown");
+    await trackedChain.provider.getFile({ repo: "chain/a", path: "d.ts", ref: sha });
+    expect(handle.db.prepare("SELECT * FROM public_blobs WHERE LOWER(repo) = 'chain/a'").all()).toHaveLength(0);
   });
 });

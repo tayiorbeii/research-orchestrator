@@ -13,6 +13,7 @@ import { downgradeAnchorsForRedactedObservations, redactArtifactContent, redactR
 import { EVIDENCE_POLICY_VERSION, isExactQuotationSupport } from "./evidencePolicy.js";
 import { deriveCoverage } from "./assessment/coverage.js";
 import { deriveBriefCoverage } from "./assessment/briefCoverage.js";
+import type { RepoVisibilityState } from "./ports/ResearchRuntime.js";
 import { deriveBriefReport, isBriefRun, renderBriefChecklistMd, renderBriefPlanMd, renderBriefResearchMd } from "./report/briefReport.js";
 
 export interface WriteArtifactsOptions {
@@ -21,6 +22,8 @@ export interface WriteArtifactsOptions {
   /** @deprecated Phase 1 ignores imported patterns and recomputes a conservative view. */
   pattern?: ExtractedPattern;
   formats?: Array<"research_md" | "plan_md" | "evidence_json" | "checklist_md">;
+  repoVisibility?: ReadonlyMap<string, RepoVisibilityState>;
+  persistPrivateEvidence?: boolean;
 }
 
 const ALL_FORMATS = ["research_md", "plan_md", "evidence_json", "checklist_md"] as const;
@@ -36,6 +39,8 @@ export async function writeArtifacts(
   options: WriteArtifactsOptions = {},
 ): Promise<ArtifactRef[]> {
   run = redactResearchRun(run);
+  const visibilityFiltered = omitPrivateRepoContent(run, options.evidence, options);
+  run = visibilityFiltered.run;
   // Brief runs re-derive coverage from the brief's own questions, exactly as the engine
   // did; the FeatureSpec projection has different question ids and would disagree.
   const derived = run.schemaVersion !== 2 ? undefined : run.brief ? deriveBriefCoverage({
@@ -52,7 +57,10 @@ export async function writeArtifacts(
   const receiptRun: ResearchRun = derived && run.schemaVersion === 2
     ? { ...run, coverage: derived.coverage, outcome: outcome! } : run;
   const formats = options.formats ?? [...ALL_FORMATS];
-  const evidence = downgradeAnchorsForRedactedObservations(options.evidence ?? collectRunAnchors(run), run.observations ?? []);
+  const evidence = downgradeAnchorsForRedactedObservations(
+    visibilityFiltered.evidence ?? collectRunAnchors(run),
+    run.observations ?? [],
+  );
   const pattern = extractPattern(receiptRun.featureSpec, receiptRun.scoredCandidates, evidence);
 
   try {
@@ -114,6 +122,194 @@ function hasMockOrigin(run: ResearchRun, evidence: EvidenceAnchor[]): boolean {
     run.candidates.some((candidate) => candidate.candidateSignals.some((signal) => signal.source === "mock")) ||
     run.explanations.some((explanation) => explanation.source === "mock")
   );
+}
+
+const PRIVATE_EXCERPT_NOTE =
+  "Private or unconfirmed-visibility repository source excerpt omitted from written artifacts by default.";
+const PRIVATE_ASSESSMENT_NOTE =
+  "Assessment recorded for a private or unconfirmed-visibility repository; source-derived details omitted from written artifacts.";
+const PRIVATE_EXPLANATION_NOTE =
+  "Private or unconfirmed-visibility repository explanation omitted from written artifacts.";
+const PRIVATE_WARNING =
+  "Private or unconfirmed-visibility repository source excerpts were omitted from written artifacts.";
+const SOURCE_REF_PREFIX_RE = /^\s*source reference\s*:\s*([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)\s*:/i;
+const SOURCE_REF_ANY_RE = /^\s*source reference\s*:/i;
+
+function isValidRepoSlug(repo: string): boolean {
+  const [owner, name, extra] = repo.split("/");
+  return Boolean(
+    owner && /^[\w-]+$/.test(owner) &&
+    name && /^[\w.-]+$/.test(name) && !/^\.{1,2}$/.test(name) &&
+    extra === undefined,
+  );
+}
+
+function hasExternalOrigin(run: ResearchRun): boolean {
+  return (
+    run.observations?.some((observation) => observation.origin === "external") === true ||
+    run.assessments?.some((assessment) => assessment.assessorOrigin === "external") === true
+  );
+}
+
+function omitPrivateRepoContent(
+  run: ResearchRun,
+  evidence: EvidenceAnchor[] | undefined,
+  options: Pick<WriteArtifactsOptions, "repoVisibility" | "persistPrivateEvidence">,
+): { run: ResearchRun; evidence: EvidenceAnchor[] | undefined } {
+  if (options.persistPrivateEvidence === true) {
+    return { run, evidence };
+  }
+  const flaggedPrivate = new Set<string>();
+  const recordIfFlagged = (repo: string | undefined, item: unknown) => {
+    if (!repo || !item || typeof item !== "object") return;
+    const flags = item as { private?: unknown; visibility?: unknown; raw?: unknown };
+    if (flags.private === true || flags.visibility === "private" || flags.visibility === "internal") {
+      flaggedPrivate.add(repo.toLowerCase());
+    }
+    if (flags.raw && typeof flags.raw === "object") {
+      const rawFlags = flags.raw as { private?: unknown; visibility?: unknown };
+      if (rawFlags.private === true || rawFlags.visibility === "private" || rawFlags.visibility === "internal") {
+        flaggedPrivate.add(repo.toLowerCase());
+      }
+    }
+  };
+  for (const candidate of run.candidates) recordIfFlagged(candidate.repo, candidate);
+  for (const observation of run.observations ?? []) recordIfFlagged(observation.repo, observation);
+
+  const effectiveRepoVisibility =
+    options.repoVisibility ??
+    (hasExternalOrigin(run) ? new Map<string, RepoVisibilityState>() : undefined);
+
+  const isNonPublic = (repo: string | undefined): boolean => {
+    if (!repo) return effectiveRepoVisibility !== undefined;
+    const key = repo.toLowerCase();
+    if (flaggedPrivate.has(key)) return true;
+    if (effectiveRepoVisibility !== undefined) return effectiveRepoVisibility.get(key) !== "public";
+    return false;
+  };
+
+  let omittedAny = false;
+  const scrubAnchor = (anchor: EvidenceAnchor, fallbackRepo?: string): EvidenceAnchor => {
+    if (!isNonPublic(anchor.repo ?? fallbackRepo)) return anchor;
+    if (anchor.matchText !== undefined) omittedAny = true;
+    const { matchText: _omitted, ...rest } = anchor;
+    return rest;
+  };
+  const scrubAnchors = (anchors: EvidenceAnchor[] | undefined, fallbackRepo?: string) =>
+    anchors?.map((anchor) => scrubAnchor(anchor, fallbackRepo));
+  const scrubExplanation = (explanation: ResearchRun["explanations"][number]) => {
+    const nonPublic = isNonPublic(explanation.repo);
+    if (nonPublic) omittedAny = true;
+    return {
+      ...explanation,
+      answers: explanation.answers.map((answer) => ({
+        ...answer,
+        ...(nonPublic ? { answer: PRIVATE_EXPLANATION_NOTE } : {}),
+        evidence: scrubAnchors(answer.evidence, explanation.repo) ?? [],
+      })),
+      implementationMap: {
+        ...explanation.implementationMap,
+        ...(nonPublic ? {
+          dependencies: [],
+          serverFlow: [],
+          clientFlow: [],
+          environmentVariables: [],
+          pitfalls: [],
+          ...(explanation.implementationMap.routeProtection ? { routeProtection: [] } : {}),
+          ...(explanation.implementationMap.tests ? { tests: [] } : {}),
+        } : {}),
+        files: explanation.implementationMap.files.map((file) => {
+          const { keyExports: _omittedKeyExports, ...restFile } = file;
+          return {
+            ...(nonPublic ? restFile : file),
+            evidence: scrubAnchors(file.evidence, explanation.repo) ?? [],
+          };
+        }),
+      },
+    };
+  };
+
+  const observations = run.observations?.map((observation) => {
+    if (!isNonPublic(observation.repo)) return observation;
+    if (observation.excerpt !== undefined) omittedAny = true;
+    const { excerpt: _omittedExcerpt, ...rest } = observation;
+    return {
+      ...rest,
+      ...(observation.anchor ? { anchor: scrubAnchor(observation.anchor, observation.repo) } : {}),
+      redacted: true,
+      redactionNotes: [...new Set([...(observation.redactionNotes ?? []), PRIVATE_EXCERPT_NOTE])],
+    };
+  });
+  const assessments = run.assessments?.map((assessment) => {
+    if (!isNonPublic(assessment.subject.repo)) return assessment;
+    omittedAny = true;
+    return {
+      ...assessment,
+      rationale: PRIVATE_ASSESSMENT_NOTE,
+      limitations: [PRIVATE_EXCERPT_NOTE],
+    };
+  });
+  const candidates = run.candidates.map((candidate) => {
+    const nonPublic = isNonPublic(candidate.repo);
+    if (nonPublic && candidate.raw !== undefined) omittedAny = true;
+    const { raw: _omittedRaw, ...rest } = candidate;
+    return {
+      ...(nonPublic ? rest : candidate),
+      candidateSignals: candidate.candidateSignals.map((signal) => ({
+        ...signal,
+        ...(signal.evidence ? { evidence: scrubAnchors(signal.evidence, candidate.repo) } : {}),
+      })),
+    };
+  });
+  const scoredCandidates = run.scoredCandidates.map((scored) => ({
+    ...scored,
+    positiveSignals: scored.positiveSignals.map((signal) => ({
+      ...signal,
+      ...(signal.evidence ? { evidence: scrubAnchors(signal.evidence, scored.repo) } : {}),
+    })),
+    negativeSignals: scored.negativeSignals.map((signal) => ({
+      ...signal,
+      ...(signal.evidence ? { evidence: scrubAnchors(signal.evidence, scored.repo) } : {}),
+    })),
+  }));
+  const explanations = run.explanations.map(scrubExplanation);
+  const explanationResults = run.explanationResults?.map((entry) =>
+    entry.status === "succeeded"
+      ? { ...entry, explanation: scrubExplanation(entry.explanation) }
+      : entry,
+  );
+  const filteredEvidence = evidence?.map((anchor) => scrubAnchor(anchor));
+  const scrubWarning = (warning: string): string => {
+    const prefix = SOURCE_REF_PREFIX_RE.exec(warning);
+    if (prefix && isValidRepoSlug(prefix[1]!)) {
+      if (!isNonPublic(prefix[1])) return warning;
+      omittedAny = true;
+      return `source reference: ${prefix[1]}: details omitted for private or unconfirmed-visibility repository.`;
+    }
+    if (SOURCE_REF_ANY_RE.test(warning) && (isNonPublic(undefined) || flaggedPrivate.size > 0)) {
+      omittedAny = true;
+      return "source reference: details omitted for private or unconfirmed-visibility repository.";
+    }
+    return warning;
+  };
+  const sanitizedWarnings = run.warnings.map(scrubWarning);
+  const warnings = omittedAny
+    ? [...new Set([...sanitizedWarnings, PRIVATE_WARNING])]
+    : sanitizedWarnings;
+
+  return {
+    run: {
+      ...run,
+      ...(observations !== undefined ? { observations } : {}),
+      ...(assessments !== undefined ? { assessments } : {}),
+      candidates,
+      scoredCandidates,
+      explanations,
+      ...(explanationResults !== undefined ? { explanationResults } : {}),
+      warnings,
+    },
+    evidence: filteredEvidence,
+  };
 }
 
 function collectRunAnchors(run: ResearchRun): EvidenceAnchor[] {
@@ -481,13 +677,13 @@ function renderRecoveryChecklistMd(run: ResearchRun, status: RunStatus): string 
 - [ ] Confirm the goal was classified correctly (research/migration vs. application build).
 
 ## Verify the evidence provider
-- [ ] Confirm the Octocode bridge is configured (RESEARCH_OCTOCODE_BRIDGE, transport, auth).
+- [ ] Confirm GitHub authentication is configured (\`gh auth status\`, \`GITHUB_TOKEN\`/\`GH_TOKEN\`, or \`research-orchestrator doctor\`).
 - [ ] Distinguish a transport/auth failure from a genuine empty result (see Diagnostics).
 - [ ] Check rate limits / quotas if searches returned nothing.
-- [ ] Re-run with RESEARCH_OCTOCODE_DEBUG=1 and inspect generated probes + provider responses.
+- [ ] Inspect generated probes + provider responses in \`evidence.json\`.
 
 ## Broaden discovery
-- [ ] Run each repo_search probe individually against ghSearchRepos and inspect results.
+- [ ] Run each repo_search probe individually against \`research-orchestrator gh search-repos\` and inspect results.
 - [ ] For migration goals, add the source and target project repos/docs as explicit candidates.
 - [ ] Add official documentation URLs as explicit hints if discovery keeps missing the project.
 
@@ -501,7 +697,7 @@ function renderRecoveryChecklistMd(run: ResearchRun, status: RunStatus): string 
 function recoveryQuestions(status: RunStatus): string[] {
   const q: string[] = [];
   if (status.reasons.includes("provider_search_failed")) {
-    q.push("Is the evidence provider (Octocode bridge) configured and authenticated?");
+    q.push("Is the GitHub evidence provider configured and authenticated?");
   }
   if (status.reasons.includes("no_candidates")) {
     q.push("Did the generated probes match real repositories? Are the product names correct?");
@@ -522,7 +718,7 @@ function recoverySteps(status: RunStatus): string[] {
   return [
     "Inspect research.md \"What was searched\" to confirm probes targeted the right entities.",
     status.reasons.includes("provider_search_failed")
-      ? "Fix the provider/transport: set RESEARCH_OCTOCODE_BRIDGE, verify auth, and re-run."
+      ? "Fix the provider/auth configuration: verify `gh auth status` or `GITHUB_TOKEN`/`GH_TOKEN`, run `research-orchestrator doctor`, and re-run."
       : "If discovery missed the project, add the official repo/docs URL as an explicit hint or candidate.",
     "Provide structured hints (requiredConcepts, likelyFiles, proofRequirements) for novel domains.",
     "Re-run into a new output directory and compare; do not overwrite inconclusive artifacts.",

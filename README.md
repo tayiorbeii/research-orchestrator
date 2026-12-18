@@ -5,22 +5,21 @@ goal sentence it drafts into one) — it searches GitHub, reads source at pinned
 revisions, assesses every fact against every repository it read, keeps spending
 its budget on unresolved questions, and writes planning artifacts
 (`research.md`, `plan.md`, `evidence.json`, `implementation-checklist.md`) that
-cite file and line. Runs as a CLI and as an MCP server, with Octocode as the
-evidence engine and optional DeepWiki enrichment.
+cite file and line. Runs as a CLI and as an MCP server, backed by owned GitHub
+evidence adapters (`GitHubEvidenceProvider` / `GhGitHubEvidenceProvider`) and
+optional DeepWiki enrichment.
 
 > "Find examples of a Next.js + Convex app using email magic links, extract
 > the implementation pattern, and produce a grounded plan."
 
-> "Find examples of a Next.js + Convex app using email magic links, extract the implementation pattern, and produce a grounded plan."
-
-into a repeatable workflow. Every run uses a validated v2 research brief and a
+Every run uses a validated v2 research brief and a
 question-scoped claim ledger: a repository is *selected* only when the engine
 supported at least one of its claims from source.
 
 One run does the following (see `docs/01_architecture.md`):
 
 1. Validate the brief (or draft one from a goal sentence) and resolve its budgets.
-2. Compile one GitHub/Octocode search per distinctive term, plus a combined search
+2. Compile one GitHub search per distinctive term, plus a combined search
    for each multi-signal fact.
 3. Select candidate repositories fairly across questions and read their matched
    files at a pinned commit.
@@ -41,10 +40,7 @@ npm install -g research-orchestrator   # or: npx research-orchestrator
 ### Requirements
 
 - **Node 24+** (enforced via `engines` and `.nvmrc`, with built-in `node:sqlite`)
-- **npx** available for optional legacy `--mode octocode` (spawns
-  `@octocodeai/mcp` as a subprocess; first call downloads the package)
-- Network access to GitHub for live modes; **no config, no network for
-  `--mode mock`**
+- **GitHub authentication** (`gh auth login` or `GITHUB_TOKEN`/`GH_TOKEN`) plus network access for live `github` / `gh` modes; **no config, no network for `--mock`**
 - Runtime deps built on `effect` (`effect/Schema`, `@effect/platform-node`) and `@modelcontextprotocol/sdk`
 
 ### Check live readiness
@@ -59,31 +55,11 @@ credentials, installs packages or runs a search. See [preflight](docs/RUNBOOK.md
 
 | Mode | Needs |
 | --- | --- |
-| `mock` (default) | Nothing — offline, deterministic |
-| `octocode` (live GitHub evidence) | Bridge env vars (below) + `gh auth login` or `GITHUB_TOKEN`/`GH_TOKEN` |
-| `github` (built-in REST provider) | `gh auth login` or `GITHUB_TOKEN`/`GH_TOKEN` |
+| `github` (default, live GitHub evidence) | `gh auth login` (uses `GhGitHubEvidenceProvider`) or `GITHUB_TOKEN`/`GH_TOKEN` (uses REST `GitHubEvidenceProvider`) |
+| `gh` (live GitHub CLI provider) | Authenticated `gh` CLI (`gh auth login`) |
+| `mock` (`--mock` or `--mode mock`) | Nothing — offline, deterministic synthetic fixtures |
 
-For `--mode octocode`, copy `.env.example` → `.env` and set the bridge config:
-
-- **Local clone:** put `.env` at the package root (next to `package.json`) —
-  the CLI self-loads it from its install location regardless of your cwd.
-- **Global install:** either export the variables directly (they always win):
-
-  ```bash
-  export RESEARCH_OCTOCODE_BRIDGE="$(npm root -g)/research-orchestrator/dist/bridges/octocode-mcp.js"
-  export RESEARCH_OCTOCODE_COMMAND=npx
-  export RESEARCH_OCTOCODE_ARGS='["-y","@octocodeai/mcp@latest"]'
-  ```
-
-  …or place the `.env` at the installed package root
-  (`$(npm root -g)/research-orchestrator/.env`).
-
-- **SSE/HTTP transport** (Octocode server already running elsewhere):
-  `RESEARCH_OCTOCODE_TRANSPORT=sse` + `RESEARCH_OCTOCODE_URL` +
-  `RESEARCH_OCTOCODE_API_KEY` instead of the stdio vars.
-
-For stdio, the bridge forwards the token from `gh auth token` to Octocode as
-`GH_TOKEN` when no token environment variable is set. Use doctor to check the effective credential before live research.
+If needed, copy `.env.example` → `.env` at the package root (the CLI self-loads it regardless of cwd; explicit env vars always win). When `gh auth login` is configured, no `.env` is required.
 
 Full variable reference: [`.env.example`](.env.example) and
 [`docs/RUNBOOK.md`](docs/RUNBOOK.md) §7.
@@ -94,7 +70,7 @@ Full variable reference: [`.env.example`](.env.example) and
 # 1. Offline smoke run — no config, deterministic
 research-orchestrator find \
   --goal "Next.js + Convex app with email magic links via Resend" \
-  --out ./my-research --mode mock
+  --out ./my-research --mock
 
 # 2. Read the artifacts
 ls ./my-research   # research.md plan.md evidence.json implementation-checklist.md
@@ -103,13 +79,15 @@ ls ./my-research   # research.md plan.md evidence.json implementation-checklist.
 research-orchestrator doctor
 ```
 
-The CLI self-loads a `.env` at the package root (see `.env.example`) for the
-Octocode bridge; explicit environment variables always win. Exit codes:
+The CLI self-loads a `.env` at the package root (see `.env.example`) when
+present; explicit environment variables always win. Live modes (`github`, `gh`)
+fail closed with `provider_not_configured` when unauthenticated and never fall
+back silently to mock. Exit codes:
 `find` exits 0 for complete, 2 for partial, inconclusive or needs_input,
 and 1 for errors. Check `plan` JSON for `readiness.status` even on exit 0.
 
 > **Full details** — [`docs/RUNBOOK.md`](docs/RUNBOOK.md) covers the verified
-> mock-mode quickstart, live Octocode setup, MCP server registration, tests,
+> mock-mode quickstart, live GitHub setup, MCP server registration, tests,
 > output artifacts, and troubleshooting.
 
 ## Brief-based research
@@ -155,10 +133,9 @@ and synthetic origin are shown in receipts.
 After the first proving pass the run reinvests unspent budget: while required
 questions are unresolved it reads the search hits nobody opened, promotes hit
 repositories beyond the candidate cap, and reassesses, until the questions are
-satisfied or the search/read/deadline budgets run out. `--mode octocode` pins
-each repository to a commit SHA through your GitHub token (`gh auth login` or
-`GITHUB_TOKEN`), so findings cite an immutable revision; the MCP find tool opts
-in with `pinRevisions: true`.
+satisfied or the search/read/deadline budgets run out. Both live GitHub adapters
+(`github` and `gh`) pin repository reads to an immutable commit SHA natively, so
+findings cite a verifiable commit revision.
 
 `research.md` reports, per question: supported findings (repository, `path:line`,
 quoted text, link, revision), leads (files that state the signals but cannot
@@ -212,13 +189,12 @@ and committed demo receipts under `examples/receipts/`.
 .
 ├── src/            # TypeScript source (core engine, adapters, MCP server, schemas)
 │   ├── core/       # brief drafting/validation, probe compilation, run engine, claim ledger, report
-│   ├── adapters/   # evidence providers (Octocode bridge, mock, GitHub)
+│   ├── adapters/   # evidence providers (GitHub REST, gh CLI, DeepWiki, SQLite cache, mock)
 │   ├── mcp/        # MCP server exposing the research.* tools
 │   ├── cache/      # run cache
 │   └── eval/       # deterministic eval harness
-├── bridges/        # Octocode MCP bridge (stdio/SSE/HTTP transports)
 ├── tests/          # vitest suite (unit + golden snapshots) and fixtures
-├── scripts/        # bridge smoke test and wiring verification
+├── scripts/        # preflight doctor, boundary lint, and receipt generators
 ├── docs/           # RUNBOOK + design docs (00–12)
 ├── schemas/        # JSON schemas for feature specs and artifacts
 ├── templates/      # artifact templates
@@ -234,21 +210,21 @@ Start with a TypeScript/Node project exposing:
 - a CLI for local/manual iteration
 - a small library core
 - an MCP server after the first vertical slice works
-- file-based cache initially, SQLite later if needed
+- file-based run cache and SQLite evidence cache
 
-Do **not** rebuild Octocode primitives first. Treat Octocode as the evidence engine and build the orchestration/scoring/artifact layer on top.
+Keep core orchestration decoupled behind `EvidenceProvider` and layer scoring,
+claim verification, and artifact generation on top of the owned GitHub adapters.
 
 ## Acknowledgments
 
 Research Orchestrator stands on the shoulders of:
 
-- **[Octocode](https://github.com/bgauryy/octocode)** — the evidence engine
-  this tool is built around, and the project that shaped its architecture.
-  Studying Octocode's thin-interface/engine-split design and performance
-  characteristics drove the core decision: layer orchestration, scoring, and
-  artifact generation on top of a long-lived evidence provider — never
-  re-implement code search. Design notes in
-  [`docs/SOURCE_NOTES.md`](docs/SOURCE_NOTES.md).
+- **[Octocode](https://github.com/bgauryy/octocode)** — the project whose
+  thin-interface/engine-split design originally shaped this architecture.
+  Studying Octocode's workflow boundaries drove the decision to layer
+  orchestration, scoring, and artifact generation behind a clean
+  `EvidenceProvider` seam (now implemented directly by our owned GitHub REST
+  and `gh` CLI adapters). Design notes in [`docs/SOURCE_NOTES.md`](docs/SOURCE_NOTES.md).
 - **[DeepWiki](https://deepwiki.com/)** — optional repo-explanation
   enrichment. Useful when a repo wiki is indexed and fresh; never treated as
   proof — critical claims are always verified against exact source.

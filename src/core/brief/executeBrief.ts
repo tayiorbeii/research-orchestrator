@@ -1,4 +1,5 @@
 import type { EvidenceProvider, FileEvidence, FileReadRequest, NormalizedSearchResult, RepoSearchResult } from "../ports/EvidenceProvider.js";
+import { LEGACY_MIGRATED_PROVIDER, type LegacyProviderTagged, type RepoVisibilityState } from "../ports/ResearchRuntime.js";
 import { randomUUID } from "node:crypto";
 import { candidateShell } from "../ports/EvidenceProvider.js";
 import type { ResearchBrief, BriefFact } from "../../schemas/researchBrief.js";
@@ -26,6 +27,7 @@ export interface ExecuteBriefDeps {
   resumeLedger?: BudgetLedger;
   resumeRun?: ResearchRunV2;
   parentRunId?: string;
+  repoVisibility?: ReadonlyMap<string, RepoVisibilityState>;
 }
 
 function probeFailureKind(error: unknown): ProbeOutcome["failureKind"] {
@@ -44,8 +46,11 @@ const REINVESTMENT_ROUND_READS = 8;
 export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps): Promise<ResearchRunV2> {
   const validate = deps.validateBrief ?? validateBrief;
   const brief = validate(input).brief;
-  if (deps.resumeRun && (deps.resumeRun.providerName !== deps.provider.name || deps.resumeRun.evidencePolicyVersion !== RESEARCH_RUN_V2_EVIDENCE_POLICY_VERSION || deps.resumeRun.brief?.id !== brief.id)) {
-    throw new Error(`Resume requires the same brief identity, provider, and evidence policy as its parent (${deps.resumeRun.providerName ?? "unknown"} → ${deps.provider.name}).`);
+  const resumeProvider = deps.resumeRun
+    ? ((deps.resumeRun as LegacyProviderTagged)[LEGACY_MIGRATED_PROVIDER] ?? deps.resumeRun.providerName)
+    : undefined;
+  if (deps.resumeRun && (resumeProvider !== deps.provider.name || deps.resumeRun.evidencePolicyVersion !== RESEARCH_RUN_V2_EVIDENCE_POLICY_VERSION || deps.resumeRun.brief?.id !== brief.id)) {
+    throw new Error(`Resume requires the same brief identity, provider, and evidence policy as its parent (${resumeProvider ?? "unknown"} → ${deps.provider.name}).`);
   }
   const now = deps.now ?? (() => new Date());
   const createdAt = deps.deterministic ? DEFAULT_TIME : now().toISOString();
@@ -261,7 +266,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
   const targets = proofTargetsFromBrief(brief);
   for (const [index, candidate] of candidates.entries()) {
     if (index >= (deps.maxReposToProve ?? candidates.length)) continue;
-    const collected = await collectEvidence(readProvider, targets, candidate, deps.deterministic ? () => new Date(DEFAULT_TIME) : now, { allowedSourceKinds: brief.allowedSourceKinds });
+    const collected = await collectEvidence(readProvider, targets, candidate, deps.deterministic ? () => new Date(DEFAULT_TIME) : now, { allowedSourceKinds: brief.allowedSourceKinds, repoVisibility: deps.repoVisibility });
     observations.push(...collected.observations);
     anchors.push(...collected.anchors);
     warnings.push(...collected.warnings);
@@ -340,7 +345,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
       }
       const existing = observations.filter((observation) => observation.repo === repo).length;
       const collected = await collectEvidence(readProvider, targets, candidate, deps.deterministic ? () => new Date(DEFAULT_TIME) : now, {
-        allowedSourceKinds: brief.allowedSourceKinds, paths, observationOffset: existing, anchorOffset: anchors.filter((anchor) => anchor.repo === repo).length,
+        allowedSourceKinds: brief.allowedSourceKinds, paths, observationOffset: existing, anchorOffset: anchors.filter((anchor) => anchor.repo === repo).length, repoVisibility: deps.repoVisibility,
       });
       observations.push(...collected.observations);
       anchors.push(...collected.anchors);

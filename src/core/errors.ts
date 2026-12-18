@@ -6,6 +6,7 @@ export type ResearchErrorCode =
   | "access_denied"
   | "deepwiki_unavailable"
   | "invalid_brief"
+  | "invalid_mode"
   | "invalid_resume"
   | "invalid_request"
   | "invalid_submission"

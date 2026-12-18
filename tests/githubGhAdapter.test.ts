@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,6 +24,7 @@ import {
 import type { CacheStore, SearchCacheEntry } from "../src/core/ports/CacheStore.js";
 import { EvidenceProviderPort } from "../src/core/ports/EvidenceProvider.js";
 import type { QuotaCoordinator, QuotaResource, RateLimitHeaderUpdate } from "../src/core/ports/QuotaCoordinator.js";
+import { isCachedVisibilityResult, trackRepoVisibility } from "../src/core/ports/ResearchRuntime.js";
 import type { SearchProbe } from "../src/schemas/index.js";
 
 const REPO = "sample/project";
@@ -468,8 +470,9 @@ describe("commit-pinned trees and files", () => {
   const input = { repo: REPO, ref: COMMIT, path: "src/file name.ts" };
   const path = `${ROOT}/contents/src/file%20name.ts?ref=${COMMIT}`;
   const source = "one\nexport const signal = '☀';\nthree\n";
+  const blobSha = (bytes: Buffer) => createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
   const contentResponse = (bytes: Buffer) => json({
-    type: "file", size: bytes.length, sha: BLOB, encoding: "base64", content: bytes.toString("base64"),
+    type: "file", size: bytes.length, sha: blobSha(bytes), encoding: "base64", content: bytes.toString("base64"),
   });
 
   it("reads small base64 files at immutable, encoded paths", async () => {
@@ -483,8 +486,9 @@ describe("commit-pinned trees and files", () => {
 
   it("uses raw+json for a large file, preserving raw JSON media body bytes as source", async () => {
     const text = JSON.stringify({ source: "x".repeat(1024 * 1024) });
+    const rawSha = blobSha(Buffer.from(text));
     const { runner, run, endpoints } = fixture(
-      json({ type: "file", encoding: "none", size: text.length, sha: BLOB }),
+      json({ type: "file", encoding: "none", size: text.length, sha: rawSha }),
       frame(text, { "Content-Type": "application/json" }),
     );
     const evidence = await new GhGitHubEvidenceProvider({ runner }).getFile(input);
@@ -496,23 +500,25 @@ describe("commit-pinned trees and files", () => {
 
   it.each(["error", "short"])("falls back to the immutable blob endpoint on %s raw replies", async (mode) => {
     const text = "x".repeat(1024 * 1024 + 1);
+    const bigBlob = blobSha(Buffer.from(text));
     const { runner, run, endpoints } = fixture(
-      json({ type: "file", encoding: "none", size: text.length, sha: BLOB }),
+      json({ type: "file", encoding: "none", size: text.length, sha: bigBlob }),
       mode === "error" ? json({}, {}, "415 Unsupported Media Type", 1) : frame("short"),
       frame(text, { "Content-Type": "application/octet-stream" }),
     );
     expect(await new GhGitHubEvidenceProvider({ runner }).getFile({ ...input, maxBytes: 10 })).toMatchObject({
       readStatus: "partial", resolvedRevision: COMMIT, content: "x".repeat(10), byteLength: text.length,
     });
-    expect(endpoints()).toEqual([path, path, `${ROOT}/git/blobs/${BLOB}`]);
+    expect(endpoints()).toEqual([path, path, `${ROOT}/git/blobs/${bigBlob}`]);
     expect(run.mock.calls[2]?.[0]).toContain(RAW);
   });
 
   it("decodes JSON blob envelopes when the server supplies base64", async () => {
+    const srcBytes = Buffer.from(source);
     const { runner } = fixture(
-      json({ type: "file", encoding: "none", size: Buffer.byteLength(source), sha: BLOB }),
+      json({ type: "file", encoding: "none", size: srcBytes.length, sha: blobSha(srcBytes) }),
       frame("short"),
-      contentResponse(Buffer.from(source)),
+      contentResponse(srcBytes),
     );
     await expect(new GhGitHubEvidenceProvider({ runner }).getFile(input)).resolves.toMatchObject({ content: source });
   });
@@ -525,10 +531,12 @@ describe("commit-pinned trees and files", () => {
     );
     const provider = new GhGitHubEvidenceProvider({ runner });
     for (const byteLength of [size, undefined]) {
-      expect(await provider.getFile(input)).toMatchObject({
+      const read = await provider.getFile(input);
+      expect(read).toMatchObject({
         readStatus: "unavailable", unavailableReason: expect.stringContaining("100 MiB"),
-        byteLength, resolvedRevision: COMMIT,
+        byteLength,
       });
+      expect(read.resolvedRevision).toBeUndefined();
     }
     expect(run).toHaveBeenCalledTimes(2);
   });
@@ -581,6 +589,28 @@ describe("commit-pinned trees and files", () => {
     expect(sliceFile(bytes, { ...python, matchString: "absent" })).toMatchObject({ readStatus: "unavailable" });
     expect(sliceFile(Buffer.from("one\n"), input)).toMatchObject({ content: "one\n", startLine: 1, endLine: 1, readStatus: "complete" });
     expect(sliceFile(Buffer.from("one\n"), { ...input, startLine: 2, endLine: 2 })).toMatchObject({ readStatus: "unavailable" });
+  });
+
+  it("rejects dereferenced symlinks and missing/malformed blob SHAs in gh getFile, and rejects empty repo in searchIssues", async () => {
+    const targetBytes = Buffer.from("Minimum tool versions from symlink target\n");
+    const { runner, run } = fixture(
+      json({ type: "file", path: "Documentation/Changes", sha: BLOB, size: targetBytes.length, encoding: "base64", content: targetBytes.toString("base64") }),
+      json({ type: "file", path: "no-sha.txt", size: targetBytes.length, encoding: "base64", content: targetBytes.toString("base64") }),
+      json({ type: "file", path: "bad-sha.txt", sha: "invalid", size: targetBytes.length, encoding: "base64", content: targetBytes.toString("base64") }),
+    );
+    const provider = new GhGitHubEvidenceProvider({ runner });
+
+    for (const filePath of ["Documentation/Changes", "no-sha.txt", "bad-sha.txt"]) {
+      const result = await provider.getFile({ repo: REPO, ref: COMMIT, path: filePath });
+      expect(result.readStatus).toBe("unavailable");
+      expect(result.resolvedRevision).toBeUndefined();
+      expect(result.content).toBeUndefined();
+      expect(result.unavailableReason).toContain("blob SHA");
+    }
+
+    const callsBefore = run.mock.calls.length;
+    await expect(provider.searchIssues({ query: "bug", repo: "", maxResults: 5 })).rejects.toMatchObject({ code: "access_denied" });
+    expect(run.mock.calls.length).toBe(callsBefore);
   });
 });
 
@@ -708,6 +738,49 @@ describe("pull request GraphQL and REST routes", () => {
     await expect(new GhGitHubEvidenceProvider({ runner }).getPullRequest({ repo: REPO, number: 5 }))
       .rejects.toMatchObject({ code: "rate_limited", retryAfterMs: 8_000 });
     expect(run).toHaveBeenCalledOnce();
+  });
+
+  it("supports metadataTtlMs: 0 for live metadata checks and marks inner GhApi search cache hits", async () => {
+    const { runner, run } = fixture(
+      json({ full_name: REPO, owner: { login: "sample" }, name: "project", private: false, visibility: "public" }),
+      json({ full_name: REPO, owner: { login: "sample" }, name: "project", private: true, visibility: "private" }),
+    );
+    const liveOnly = new GhGitHubEvidenceProvider({ runner, metadataTtlMs: 0, mutableRefTtlMs: 60_000 });
+    expect((await liveOnly.getRepoMetadata({ repo: REPO })).visibility).toBe("public");
+    expect((await liveOnly.getRepoMetadata({ repo: REPO })).visibility).toBe("private");
+    expect(run).toHaveBeenCalledTimes(2);
+
+    const { cache } = makeCache();
+    const searchFixture = fixture(
+      json({ items: [{ repository: { full_name: REPO, private: false, visibility: "public" }, path: "src/index.ts" }] }),
+    );
+    let now = 0;
+    const inner = new GhGitHubEvidenceProvider({ runner: searchFixture.runner, cache, metadataTtlMs: 0, now: () => new Date(now) });
+    const dir = mkdtempSync(join(tmpdir(), "ro-gh-inner-cache-"));
+    try {
+      const db = openResearchDb({ rootDir: dir });
+      try {
+        const sqliteCache = new SqliteCacheStore(db, { now: () => now });
+        const sqliteQuota = new SqliteQuotaCoordinator(db, { now: () => now });
+        const outer = new CachedEvidenceProvider(inner, sqliteCache, sqliteQuota, { metadataTtlMs: 0 });
+
+        const liveRows = await outer.searchCode([probe("p1", "needle")]);
+        expect(isCachedVisibilityResult(liveRows[0])).toBe(false);
+
+        // New outer session with empty outer search cache hits inner GhApi search cache:
+        // returned rows must stay tagged cached and not authorize trackRepoVisibility.
+        const secondOuter = new CachedEvidenceProvider(inner, sqliteCache, sqliteQuota, { metadataTtlMs: 0 });
+        const tracked = trackRepoVisibility(secondOuter);
+        const innerCachedRows = await tracked.provider.searchCode([probe("p2", "needle")]);
+        expect(innerCachedRows).toHaveLength(1);
+        expect(isCachedVisibilityResult(innerCachedRows[0])).toBe(true);
+        expect(tracked.visibility.get(REPO)).toBeUndefined();
+      } finally {
+        db.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

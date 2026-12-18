@@ -1,6 +1,8 @@
+import { createHash } from "node:crypto";
 import { repoVisibility } from "../githubVisibility.js";
 import { Layer } from "effect";
 import { ResearchError } from "../../core/errors.js";
+import { isCachedVisibilityResult, markCachedVisibilityResult } from "../../core/ports/ResearchRuntime.js";
 import {
   EvidenceProviderPort,
   type EvidenceProvider,
@@ -75,6 +77,7 @@ interface GitHubContent {
   content?: string;
   sha?: string;
   size?: number;
+  target?: string | null;
   submodule_git_url?: string | null;
 }
 
@@ -84,6 +87,7 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
   private readonly pullRequests: GhPullRequests;
   private readonly maxTreeRequests: number;
   private readonly mutableRefTtlMs: number;
+  private readonly metadataTtlMs: number;
   private readonly metadata = new Map<string, TimedMemo<RepoMetadata>>();
   private readonly revisions = new Map<string, TimedMemo<RevisionResolution>>();
 
@@ -94,6 +98,7 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
     if (!Number.isSafeInteger(budget) || budget < 1) throw new Error("maxTreeRequests must be a positive integer.");
     this.maxTreeRequests = budget;
     this.mutableRefTtlMs = config.mutableRefTtlMs ?? 60_000;
+    this.metadataTtlMs = config.metadataTtlMs ?? this.mutableRefTtlMs;
   }
 
   get quotaCoordinator() {
@@ -142,7 +147,10 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
           }),
         },
       );
-      for (const hit of hits) results.push({ ...hit, probeId: probe.id });
+      for (const hit of hits) {
+        const row = { ...hit, probeId: probe.id };
+        results.push(isCachedVisibilityResult(hit) ? markCachedVisibilityResult(row) : row);
+      }
     }
     return results;
   }
@@ -166,7 +174,7 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
 
   async getRepoMetadata(input: RepoRef): Promise<RepoMetadata> {
     const endpoint = repositoryPath(input.repo);
-    return memoizeWithTtl(this.metadata, input.repo.toLowerCase(), this.mutableRefTtlMs, () => this.api.nowMs(), async () => {
+    return memoizeWithTtl(this.metadata, input.repo.toLowerCase(), this.metadataTtlMs, () => this.api.nowMs(), async () => {
       const data = await this.api.json<GitHubRepo>(endpoint);
       if (!data.full_name || !data.owner?.login || !data.name) {
         throw new ResearchError("incomplete_results", "GitHub returned incomplete repository metadata.");
@@ -177,7 +185,7 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
         url: data.html_url, archived: data.archived, stars: data.stargazers_count, pushedAt: data.pushed_at,
         ...(visibility ? { visibility } : {}),
       };
-    });
+    }, () => true, markCachedVisibilityResult);
   }
 
   async resolveRevision(input: RepoRef): Promise<RevisionResolution> {
@@ -234,8 +242,8 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
 
   async getFile(input: FileReadRequest): Promise<FileEvidence> {
     const base: FileEvidence = { provider: this.name, repo: input.repo, path: input.path, ref: input.ref };
-    const unavailable = (unavailableReason: string, byteLength?: number): FileEvidence => ({
-      ...base, readStatus: "unavailable", unavailableReason, byteLength,
+    const unavailable = (unavailableReason: string, byteLength?: number, extra?: Partial<FileEvidence>): FileEvidence => ({
+      ...base, ...extra, readStatus: "unavailable", unavailableReason, byteLength,
     });
     const pathParts = input.path.split("/");
     if (pathParts.some((part) => !part || part === "." || part === "..")) {
@@ -246,16 +254,17 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
     const root = repositoryPath(input.repo);
     const path = pathParts.map(encodeURIComponent).join("/");
     const endpoint = `${root}/contents/${path}?ref=${revision.sha}`;
-    base.resolvedRevision = revision.sha;
-    base.url = `https://${this.api.hostname}/${input.repo}/blob/${revision.sha}/${path}`;
+    const url = `https://${this.api.hostname}/${input.repo}/blob/${revision.sha}/${path}`;
 
     const frame = await this.api.request(endpoint, ["-H", "Accept: application/vnd.github.object+json"]);
-    if (reportsOversizedFile(frame)) return unavailable("The file exceeds GitHub's 100 MiB file read limit.");
+    if (reportsOversizedFile(frame)) {
+      return unavailable("The file exceeds GitHub's 100 MiB file read limit.");
+    }
     const data = jsonResponse<GitHubContent>(frame);
     if (data.size !== undefined && data.size > MAX_FILE_BYTES) {
       return unavailable("The file exceeds GitHub's 100 MiB file read limit.", data.size);
     }
-    if (Array.isArray(data) || data.submodule_git_url || data.type !== undefined && data.type !== "file"
+    if (Array.isArray(data) || data.submodule_git_url || data.target || data.type !== undefined && data.type !== "file"
         || !(data.content !== undefined || data.sha)) {
       return unavailable("GitHub did not return readable file metadata.");
     }
@@ -264,8 +273,18 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
       bytes = await this.readRawFile(endpoint, root, data);
     }
     if (!bytes) return unavailable("GitHub did not return the full file content.", data.size);
-    if (bytes.length > MAX_FILE_BYTES) return unavailable("The file exceeds GitHub's 100 MiB file read limit.", bytes.length);
-    return { ...base, ...sliceFile(bytes, input) };
+    if (bytes.length > MAX_FILE_BYTES) {
+      return unavailable("The file exceeds GitHub's 100 MiB file read limit.", bytes.length);
+    }
+    // GitHub Contents API dereferences symlinks to target bytes while keeping the
+    // symlink's path and type:"file"; require a matching committed git blob SHA
+    // before binding resolvedRevision or returning file content.
+    if (typeof data.sha !== "string" || !COMMIT_SHA.test(data.sha) || gitBlobSha(bytes) !== data.sha.toLowerCase()) {
+      return unavailable(
+        "GitHub returned file content without a matching committed git blob SHA (for example, a dereferenced symlink).",
+      );
+    }
+    return { ...base, resolvedRevision: revision.sha, url, ...sliceFile(bytes, input) };
   }
 
   private async readRawFile(endpoint: string, root: string, metadata: GitHubContent): Promise<Buffer | undefined> {
@@ -291,9 +310,9 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
 
   async searchIssues(input: IssueSearchQuery): Promise<IssueProposal[]> {
     const count = limitResults(input.maxResults, 30, 100);
+    if (input.repo !== undefined) repositoryPath(input.repo);
     if (count === 0) return [];
-    if (input.repo) repositoryPath(input.repo);
-    const query = [input.query.trim(), input.repo ? `repo:${input.repo}` : "", "is:issue"].filter(Boolean).join(" ");
+    const query = [input.query.trim(), input.repo !== undefined ? `repo:${input.repo}` : "", "is:issue"].filter(Boolean).join(" ");
     return this.api.search<GitHubIssue, IssueProposal>("search/issues", query, count, {
       isPublic: (item) => item.repository?.private === false,
       normalize: ({ items }) => (items ?? []).filter((issue) => !issue.pull_request).slice(0, count).map((issue) => normalizeIssue(issue, input.repo)),
@@ -339,6 +358,10 @@ function issueNumber(number: number): number {
 function quoteQualifier(value: string): string {
   const trimmed = value.trim();
   return /[\s"\\]/.test(trimmed) ? JSON.stringify(trimmed) : trimmed;
+}
+
+function gitBlobSha(bytes: Buffer): string {
+  return createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
 }
 
 function base64Content(data: GitHubContent): Buffer | undefined {
@@ -387,10 +410,13 @@ function memoizeWithTtl<T>(
   nowMs: () => number,
   fetch: () => Promise<T>,
   usable = (_result: T) => true,
+  onHit?: (result: T) => T,
 ): Promise<T> {
   const now = nowMs();
   const cached = cache.get(key);
-  if (cached && cached.expiresAt > now) return cached.promise;
+  if (cached && cached.expiresAt > now) {
+    return onHit ? cached.promise.then(onHit) : cached.promise;
+  }
   cache.delete(key);
   const entry: TimedMemo<T> = {
     expiresAt: now + ttlMs,

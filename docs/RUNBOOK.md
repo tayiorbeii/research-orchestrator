@@ -2,7 +2,7 @@
 
 End-to-end instructions for installing, building, running, testing, and operating
 the Research Orchestrator. Every command below is verified against the actual
-source (`src/cli.ts`, `package.json`, `bridges/`).
+source (`src/cli.ts`, `package.json`, `scripts/`).
 
 > **TL;DR** — after `npm install`, this works with **zero configuration** in mock
 > mode (deterministic, no network):
@@ -10,7 +10,8 @@ source (`src/cli.ts`, `package.json`, `bridges/`).
 > npm install
 > npx tsx src/cli.ts find \
 >   --goal "Next.js + Convex app with email magic links via Resend" \
->   --out .research/out
+>   --out .research/out \
+>   --mock
 > ```
 > Artifacts land in `.research/out/` (`research.md`, `plan.md`, `evidence.json`,
 > `implementation-checklist.md`).
@@ -58,8 +59,8 @@ runtime implementation question.
 | **TypeScript runner** | bundled (`tsx` devDep) | No global installs required. |
 
 **Optional**, only for live modes:
-- An **Octocode MCP server** reachable via stdio / SSE / HTTP (for `--mode octocode`).
-- GitHub authentication via `gh auth login` or `GITHUB_TOKEN`/`GH_TOKEN` (for live GitHub/Octocode modes).
+- GitHub authentication via `gh auth login` or `GITHUB_TOKEN`/`GH_TOKEN` (for live `github` and `gh` modes).
+- An optional `RESEARCH_DEEPWIKI_BRIDGE` module exporting `askQuestion(repo, question)` for DeepWiki enrichment.
 
 ---
 
@@ -101,27 +102,25 @@ to the checkout. For a built installation run `research-orchestrator doctor`.
 The script checks Node and whether the compiled CLI loads. If the build is
 missing, it prints a repair command for the checkout. It makes no repairs.
 
-Doctor reports only configured, placeholder or missing for the kit's `.env`.
-The unedited example contains usable stdio defaults. Environment overrides and
-existing gh authentication can make a live mode available even without a file.
-Doctor checks the effective GitHub credential with GET /user. It initializes
-the bundled bridge and lists tools without calling them. For npx it uses
-offline mode and declines installation, so an uncached server may need manual
-setup. Custom bridge modules are left unprobed. A handshake cannot guarantee
-search quota or repository access.
+Doctor reports only `configured`, `placeholder` or `missing` for the kit's `.env`.
+Environment overrides and existing `gh` authentication can make a live mode
+available even without a `.env` file. Doctor checks `gh` authentication and
+checks explicit `GITHUB_TOKEN`/`GH_TOKEN` credentials with `GET /user`. A check
+cannot guarantee search quota or repository access.
 
 Exit 0 gives a live recommendation and commands. Exit 1 from the checkout
 script means fix Node or the build. Exit 2 means verify manually. Never print,
 source or edit credentials to diagnose startup. Keep the caller's cwd for files.
-Only npx starts in the bridge directory so npm ignores caller package overrides.
 
 ### Interpreting results and switching providers
 
-Check `readiness.status` in plan output before running find. If Octocode cannot
-start, use the same ready brief with `--mode github` and a fresh output directory
-when permitted. Omit `--resume` when changing providers. The kit does not
-automatically switch providers or send a second batch of requests. If GitHub
-is unavailable, use authorized primary sources and report the limitation.
+Check `readiness.status` in plan output before running `find`. Live `find`
+defaults to `--mode github` (using `GhGitHubEvidenceProvider` when `gh` is
+authenticated, or `GitHubEvidenceProvider` over REST when `GITHUB_TOKEN`/`GH_TOKEN`
+is set). If GitHub credentials are absent, live modes fail closed with
+`provider_not_configured` and never fall back silently to mock. Omit `--resume`
+when changing providers (e.g. between `mock` and `github`). If GitHub is
+unavailable, use authorized primary sources and report the limitation.
 
 A partial 2/6 means two questions passed and some required questions remain open.
 Complete 5/6 is possible when one is optional. A transport warning can refer to
@@ -154,10 +153,10 @@ Turns a goal into grounded planning artifacts.
 | --- | --- | --- | --- |
 | `--goal <string>` | ✅ | — | Research goal in plain English. |
 | `--out <dir>` | ✅ | — | Output directory for artifacts (created if missing). |
-| `--mode <mode>` | — | `mock` | `mock` \| `octocode` \| `github`. |
+| `--mode <mode>` | — | `github` | `github` \| `gh` \| `mock`. |
 | `--mock` | — | — | Shorthand for `--mode mock` (deterministic, no network). |
 | `--max-candidates <n>` | — | `40` live, `25` mock | Cap how many candidate repos are collected. |
-| `--max-repos-to-prove <n>` | — | unset | Cap deep proof reads (limits Octocode calls / cost). |
+| `--max-repos-to-prove <n>` | — | unset | Cap deep proof reads (limits GitHub API calls / quota). |
 | `--deadline-minutes <n>` | — | 30 live / 1 mock | Wall-clock limit for the whole run. A full multi-question live run can take tens of minutes; raise it rather than letting reads stop with `run deadline reached`. |
 | `--budget <k=n,...>` | — | live: queryUnits 32, fileReads 150, 16/repo; mock: 16/48/12 | Operator budget overrides, e.g. `fileReads=120,fileReadsPerRepo=16,queryUnits=32`. Keys: `maxQuestions queryUnits reconnaissanceReads fileReads fileReadsPerRepo refinementRounds refinementProbes deadlineMs`. A brief itself cannot raise budgets (`budget_explicitly_raised`); these flags can. |
 | `--no-cache` | — | off | Skip reading/writing `.research-cache/`. |
@@ -299,9 +298,9 @@ npx tsx src/cli.ts            # no args also prints help (exits 1)
 
 | Mode | Network? | Config needed | What it does |
 | --- | --- | --- | --- |
-| **`mock`** (default) | ❌ none | none | Deterministic synthetic fixture evidence; it is not live repository research. **Start here for offline validation.** |
-| **`octocode`** | ✅ live | env vars (see §7) | Real `OctocodeEvidenceProvider` over the live bridge. Searches/proves against public repos. |
-| **`github`** | ✅ live | `gh auth login` or `GITHUB_TOKEN`/`GH_TOKEN` | Built-in GitHub REST provider. |
+| **`github`** (default) | ✅ live | `gh auth login` or `GITHUB_TOKEN`/`GH_TOKEN` | Uses `GhGitHubEvidenceProvider` when `gh` is authenticated, otherwise REST `GitHubEvidenceProvider`. |
+| **`gh`** | ✅ live | `gh auth login` | Forces `GhGitHubEvidenceProvider` via authenticated GitHub CLI. |
+| **`mock`** (`--mock`) | ❌ none | none | Deterministic synthetic fixture evidence; it is not live repository research. **Start here for offline validation.** |
 
 Mock mode is the only mode that works with zero configuration. Use it to verify
 your install, iterate on prompts/templates, and run the test suite. Every run
@@ -315,10 +314,11 @@ and artifact labels mock evidence as synthetic.
 # Dev (no build):
 npx tsx src/cli.ts find \
   --goal "Next.js + Convex app with email magic links via Resend" \
-  --out .research/mock-run
+  --out .research/mock-run \
+  --mock
 
 # Or with the npm helper:
-npm run cli -- find --goal "..." --out .research/mock-run
+npm run cli -- find --goal "..." --out .research/mock-run --mock
 ```
 
 Inspect the output:
@@ -338,84 +338,42 @@ lock down (see §9).
 
 ---
 
-## 7. Running in Octocode mode (live)
+## 7. Running in live GitHub mode
 
-This connects the orchestrator to a **real Octocode MCP server** through the
-live bridge module (`bridges/octocode-mcp.ts` → `dist/bridges/octocode-mcp.js`).
+Live research uses the owned GitHub evidence adapters (`GhGitHubEvidenceProvider`
+when `gh auth login` is configured, or `GitHubEvidenceProvider` over REST when
+`GITHUB_TOKEN`/`GH_TOKEN` is set). Both modes pin file reads to an immutable
+commit SHA and cache public responses in `.research-cache/store.sqlite`.
 
 ### 7.1 One-time setup
 
 ```bash
-# Build the core and bridge after installing dependencies
 npm run build
 bash scripts/doctor.sh
 ```
 
-For a new setup, the owner can use `.env.example` as a starting point.
-Preserve existing files. The CLI loads the kit file automatically. Sourcing
-it in the caller shell can make relative bridge paths resolve from the wrong
-directory. See §7.4 for the transport settings.
+Authenticate with `gh auth login` (recommended) or copy `.env.example` to `.env`
+and set `GITHUB_TOKEN` / `GH_TOKEN`. The CLI loads the kit `.env` automatically;
+explicit environment variables always win.
 
-The canonical current server package is `@octocodeai/mcp@latest` (the older
-`@octocode/mcp-server` name does not exist on npm). The server requires Node
-20 or newer.
-
-### 7.2 stdio transport (spawn the Octocode server as a subprocess)
+### 7.2 Running live `find`
 
 ```bash
-RESEARCH_OCTOCODE_BRIDGE=./dist/bridges/octocode-mcp.js \
-RESEARCH_OCTOCODE_COMMAND=npx \
-RESEARCH_OCTOCODE_ARGS='["-y","@octocodeai/mcp@latest"]' \
-  npx tsx src/cli.ts find \
-    --goal "Next.js + Convex app with email magic links via Resend" \
-    --out .research/live \
-    --mode octocode \
-    --max-repos-to-prove 3
+node dist/cli.js find \
+  --brief brief.json \
+  --out .research/live \
+  --mode github \
+  --max-repos-to-prove 3
 ```
 
-### 7.3 SSE / HTTP transport (server already running elsewhere)
-
-```bash
-RESEARCH_OCTOCODE_BRIDGE=./dist/bridges/octocode-mcp.js \
-RESEARCH_OCTOCODE_TRANSPORT=sse \
-RESEARCH_OCTOCODE_URL=http://localhost:3001/sse \
-RESEARCH_OCTOCODE_API_KEY="$OCTOCODE_API_KEY" \
-  npx tsx src/cli.ts find \
-    --goal "..." --out .research/live --mode octocode
-```
-
-### 7.4 Bridge configuration reference
-
-All settings are read from `process.env` at first call (lazy connect).
-
-| Variable | Values | Default | Notes |
-| --- | --- | --- | --- |
-| `RESEARCH_OCTOCODE_BRIDGE` | path to compiled module | — | **Required** for octocode mode. Point at `./dist/bridges/octocode-mcp.js`. |
-| `RESEARCH_OCTOCODE_TRANSPORT` | `stdio` \| `sse` \| `http` | `stdio` | |
-| `RESEARCH_OCTOCODE_COMMAND` | executable (stdio) | — | e.g. `npx`, `node`. |
-| `RESEARCH_OCTOCODE_ARGS` | JSON array `["-y","pkg"]` **or** space-split string | `[]` | |
-| `RESEARCH_OCTOCODE_CWD` | working dir (stdio) | bridge directory for npx, inherited otherwise | |
-| `RESEARCH_OCTOCODE_URL` | server URL (sse/http) | — | |
-| `RESEARCH_OCTOCODE_API_KEY` | bearer token | — | Sent as `Authorization: Bearer …`. |
-| `RESEARCH_OCTOCODE_MAX_RETRIES` | int ≥ 0 | `3` | Transient failures only. |
-| `RESEARCH_OCTOCODE_BASE_BACKOFF_MS` | int ≥ 0 | `500` | Jittered exponential backoff base. |
-| `RESEARCH_OCTOCODE_TIMEOUT_MS` | per-call ms | `60000` | |
-| `RESEARCH_OCTOCODE_CLIENT_NAME` | string | `research-orchestrator` | Advertised in the MCP handshake. |
-| `RESEARCH_OCTOCODE_DEBUG` | `1` / `true` | off | Emits bridge diagnostics to **stderr**. |
-
-> **Security:** `.env` is gitignored. `.env.example` contains **placeholders
-> only** — never put real tokens there. See `bridges/README.md` for the full
-> contract (lazy connect, transparent reconnect, result unwrapping, error
-> classification).
+Pass `--mode gh` to require the GitHub CLI adapter explicitly.
 
 ---
 
 ## 8. Building the project
 
 ```bash
-npm run build           # core (src/ -> dist/) AND bridges (-> dist/bridges/)
-npm run build:core      # src/ -> dist/ only
-npm run build:bridges   # bridges/ -> dist/bridges/ only
+npm run build           # compiles src/ -> dist/
 ```
 
 Output layout:
@@ -424,15 +382,11 @@ Output layout:
 dist/
 ├── cli.js               ← bin entry (research-orchestrator)
 ├── index.js             ← library entry (exports)
-├── adapters/ core/ ...  ← compiled core
-└── bridges/
-    └── octocode-mcp.js  ← live bridge module (loadable via env)
+└── adapters/ core/ ...  ← compiled core and adapters
 ```
 
 TypeScript config: `target: ES2022`, `module/moduleResolution: NodeNext`,
-`strict: true`, `declaration` + `sourceMap` on. The bridge has its own
-`bridges/tsconfig.json` (separate compile unit so it never enters the core
-library graph).
+`strict: true`, `declaration` + `sourceMap` on.
 
 Run the built CLI directly:
 
@@ -461,44 +415,30 @@ The suite runs unit + golden-snapshot tests across the core stages, including:
   output of `research.md` / `plan.md` / `evidence.json` /
   `implementation-checklist.md`. Update with `npx vitest -u` after intentional
   template changes.
-- **Bridge tests** (`octocodeBridge.test.ts`, 26 tests) — config parsing, result
-  unwrapping, retry classification, all three export shapes, and an in-process
-  MCP round-trip via `InMemoryTransport` (no subprocess/network).
+- **GitHub provider parity & seam tests** (`githubEvidenceProvider.test.ts`,
+  `githubGhAdapter.test.ts`, `revisionSeam.test.ts`) — verify REST and `gh`
+  adapter parity, pagination, SHA pinning, rate-limit handling, and error models.
 - Core unit tests: `claimLedger`, `briefReport`, `reinvestment`, `excerptPolicy`,
-  `revisionSeam`, `executeBrief`, `languageScope`, `normalizeFeatureSpec`,
-  `scoreCandidate`, `writeArtifacts`, `redact`, `schemas`, `pipeline`,
-  `octocodeProvider`, `hybridExplainer`.
+  `executeBrief`, `languageScope`, `normalizeFeatureSpec`, `scoreCandidate`,
+  `writeArtifacts`, `redact`, `schemas`, `pipeline`, `hybridExplainer`,
+  `legacyCacheCompat`.
 
 ---
 
-## 10. Verifying the bridge wiring (octocode mode)
+## 10. Preflight & architectural boundary checks
 
-Two scripts validate the live path. **Run `npm run build` first** (both load
-the compiled bridge from `dist/bridges/`).
-
-### 10.1 End-to-end wiring (no network needed)
+Two commands validate the built runtime and core boundary invariants without
+network calls:
 
 ```bash
-npx tsx scripts/verify-bridge-wiring.ts
+bash scripts/doctor.sh
+npm run lint:boundaries
 ```
 
-Loads the compiled bridge through the **production** env-var loader
-(`loadOctocodeToolCallerFromEnv`), wires it into the **real**
-`OctocodeEvidenceProvider`, and drives `searchCode` + `getFile` against an
-in-memory mock MCP server. Prints `✓ …` lines and exits 0. This proves the
-loader → bridge → adapter chain works without touching the network.
-
-### 10.2 Live smoke test (hits a real server)
-
-```bash
-npm run smoke:octocode
-# equivalent to:
-#   npx tsx scripts/smoke-octocode-bridge.ts
-```
-
-Requires the same `RESEARCH_OCTOCODE_*` env vars as §7. Makes one real
-`ghSearchCode` call and reports whether the response unwrapped into the
-shape the adapter expects. Exit 0 = plumbing OK; 1 = server unreachable.
+- `scripts/doctor.sh` verifies Node 24+, `node:sqlite`, the compiled CLI, and
+  GitHub authentication readiness.
+- `npm run lint:boundaries` verifies `src/core/` and `src/capability/` never
+  import adapter, MCP, CLI, or `node:sqlite` / `node:child_process` modules.
 
 ---
 
@@ -541,7 +481,8 @@ Add this to your client's server config (path must be absolute):
 }
 ```
 
-For octocode-backed runs, pass the bridge env on the server:
+For live GitHub runs with an explicit token, pass `GITHUB_TOKEN` (or omit
+`env` when `gh auth login` is configured):
 
 ```jsonc
 {
@@ -550,10 +491,7 @@ For octocode-backed runs, pass the bridge env on the server:
       "command": "node",
       "args": ["/abs/path/dist/cli.js", "mcp"],
       "env": {
-        "RESEARCH_OCTOCODE_BRIDGE": "/abs/path/dist/bridges/octocode-mcp.js",
-        "RESEARCH_OCTOCODE_TRANSPORT": "stdio",
-        "RESEARCH_OCTOCODE_COMMAND": "npx",
-        "RESEARCH_OCTOCODE_ARGS": "[\"-y\",\"@octocodeai/mcp@latest\"]"
+        "GITHUB_TOKEN": "your-github-token"
       }
     }
   }
@@ -563,10 +501,9 @@ For octocode-backed runs, pass the bridge env on the server:
 ### Connecting from Pi (pi-mcp-adapter)
 
 Add a server entry to `~/.pi/agent/mcp.json`. The CLI self-loads the kit's
-`.env` (kit root, next to `package.json`), so the bridge env comes along
-automatically — explicit `env` is only needed if you keep secrets elsewhere.
-Give it a generous `requestTimeoutMs`: a live octocode-backed stage call with
-proof reads can take minutes.
+`.env` (kit root, next to `package.json`) if present, or uses `gh auth login`
+from the environment. Give it a generous `requestTimeoutMs`: a live GitHub
+stage call with proof reads can take minutes.
 
 ```jsonc
 {
@@ -592,22 +529,11 @@ Notes:
 
 - Point `args[0]` at the kit checkout that has a current `dist/` build
   (`npm run build` inside the kit first).
-- `directTools` registers the exposed `research.*` tools —
-  `research.scoreRepos`, `research.explainRepoPattern`, and
-  `research.writePlanArtifact` — individually instead of behind the proxy, so
-  the agent can call them like native tools. Long live runs may still exceed a
-  host's request timeout; use the CLI when that applies.
-- If the bridge env is missing, octocode-backed calls fail with
-  `stdio transport requires RESEARCH_OCTOCODE_COMMAND` — the kit `.env`
-  supplies it; explicit `env` in this entry overrides it.
+- `directTools` registers the exposed `research.*` tools individually instead
+  of behind the proxy, so the agent can call them like native tools. Long live
+  runs may still exceed a host's request timeout; use the CLI when that applies.
 - Restart Pi (or reconnect the server) after editing `mcp.json`, then verify
-  with the MCP tool list: the server should expose `research.planResearch`,
-  `research.findImplementations`, `research.scoreRepos`,
-  `research.explainRepoPattern`, and `research.writePlanArtifact`.
-
-In Pi specifically, Octocode itself is CLI-only (`octocode-research` skill);
-do not expect `mcp:octocode/*` tools. Route GitHub evidence through the
-`research.*` tools above — the kit spawns its own Octocode bridge subprocess.
+  with the MCP tool list: the server exposes the 22 tools listed above.
 
 ---
 
@@ -638,10 +564,17 @@ you pass `--no-cache`. The `.research/` directory holds your `--out` outputs
 After `npm run build`, import the compiled library:
 
 ```ts
-import { runPipeline, runAnchors, executeBrief, validateBrief, writeArtifacts } from "./dist/index.js";
+import {
+  runPipeline,
+  runAnchors,
+  executeBrief,
+  validateBrief,
+  writeArtifacts,
+  GitHubEvidenceProvider,
+  GhGitHubEvidenceProvider,
+} from "./dist/index.js";
 import { MockEvidenceProvider } from "./dist/adapters/MockEvidenceProvider.js";
-// or for live:
-import { githubRevisionResolver, resolveOctocodeProvider } from "./dist/adapters/bridge.js";
+import { resolveManagedEvidenceProvider } from "./dist/surfaces/layers.js";
 
 const provider = new MockEvidenceProvider(); // deterministic
 
@@ -673,24 +606,19 @@ console.log(run.outcome, run.coverage.map((q) => `${q.questionId}:${q.status}`))
 A quotation fact with several signals needs them within 12 lines of one file; the
 run also issues one combined search for them. `evidence.json` records every
 observation, the claim per (fact, repository read) with its `fact` reference, and
-the exact `matchedSignal` on each anchor. For live Octocode runs pass
-`revisionResolver: githubRevisionResolver()` to `resolveOctocodeProvider` so reads
-are pinned to a commit SHA, as the CLI does.
+the exact `matchedSignal` on each anchor. Both `GitHubEvidenceProvider` (REST)
+and `GhGitHubEvidenceProvider` (GitHub CLI) resolve commit SHAs natively so reads
+bind to immutable revisions.
 
-For live Octocode, inject the bridge exactly as the CLI does:
-
-```ts
-import { resolveOctocodeProvider } from "./dist/adapters/bridge.js";
-// Reads RESEARCH_OCTOCODE_BRIDGE from process.env; throws a structured
-// provider_not_configured error if unset when requireConfigured: true.
-const provider = await resolveOctocodeProvider({ requireConfigured: true });
-```
-
-You can also inject a custom `OctocodeToolCaller` directly without env vars:
+For live GitHub runs, use `resolveManagedEvidenceProvider`:
 
 ```ts
-import { setOctocodeToolCaller } from "./dist/adapters/bridge.js";
-setOctocodeToolCaller(async (name, args) => myClient.call(name, args));
+const managed = await resolveManagedEvidenceProvider({ mode: "github" });
+try {
+  const liveRun = await executeBrief(brief, { provider: managed.provider });
+} finally {
+  await managed.close();
+}
 ```
 
 ---
@@ -699,33 +627,26 @@ setOctocodeToolCaller(async (name, args) => myClient.call(name, args));
 
 | Symptom | Cause / fix |
 | --- | --- |
-| `provider_not_configured` (octocode mode) | `RESEARCH_OCTOCODE_BRIDGE` is unset, or the path doesn't resolve to the compiled module. Run `npm run build`, then point the env at `./dist/bridges/octocode-mcp.js`. |
+| `provider_not_configured` (`github` / `gh` mode) | Neither `gh auth login` nor `GITHUB_TOKEN`/`GH_TOKEN` is configured. Run `gh auth login` or export a token, then run `bash scripts/doctor.sh`. |
 | `Cannot find module ... .js` in your own code | This is ESM + NodeNext. Every relative import needs the `.js` extension even when you write `.ts` sources. |
-| `unknown --mode 'foo'` | Mode must be `mock` \| `octocode` \| `github`. |
+| `unknown --mode 'foo'` | Mode must be `github` \| `gh` \| `mock`. |
 | `--goal is required` / `--out is required` | Both flags are mandatory for `find`. |
-| Bridge connects but returns `missingProof` | The adapter found candidates but no hard evidence. Loosen `--max-repos-to-prove`, broaden the goal, or check server logs. |
-| `dist/bridges/octocode-mcp.js` missing | Run `npm run build:bridges` (or full `npm run build`). The bridge is a separate compile unit. |
+| Live run returns `missingProof` | The adapter found candidates but no hard evidence. Loosen `--max-repos-to-prove`, raise `--budget`, or refine brief terms. |
 | Tests fail after editing a template | You changed golden output intentionally. Run `npx vitest -u` to refresh snapshots, then review the diff. |
-| Octocode fails to connect | Run doctor. Check the command, arguments and working directory. Use a fresh GitHub run if available. |
 | `gh repo clone` / push auth fails | Ensure `gh auth status` is logged in with `repo` scope (SSH or HTTPS). |
 
 ---
 
 ## 15. Environment-variable quick reference
 
-**Bridge (octocode mode)** — see §7.4 for the full table:
-`RESEARCH_OCTOCODE_BRIDGE`, `_TRANSPORT`, `_COMMAND`, `_ARGS`, `_CWD`, `_URL`,
-`_API_KEY`, `_MAX_RETRIES`, `_BASE_BACKOFF_MS`, `_TIMEOUT_MS`, `_CLIENT_NAME`,
-`_DEBUG`.
+- `GITHUB_TOKEN` / `GH_TOKEN`, or `gh auth login` — for live `github` and `gh` modes.
+- `RESEARCH_DEEPWIKI_BRIDGE` — optional module path exporting `askQuestion(repo, question)` for DeepWiki enrichment.
 
-**Other:**
-- `GITHUB_TOKEN` / `GH_TOKEN`, or `gh auth login` — for live GitHub/Octocode authentication. The stdio bridge forwards the CLI token to Octocode as `GH_TOKEN`.
-
-The CLI loads the kit's own `.env` automatically. Explicit environment
-variables take precedence. Use absolute paths for exported bridge variables.
+The CLI loads the kit's own `.env` automatically when present. Explicit
+environment variables always take precedence.
 
 ---
 
-*Verified against `src/cli.ts`, `package.json`, `bridges/`, and
-`scripts/`. If the CLI surface changes, regenerate this file from `npx tsx
-src/cli.ts --help` and the source.*
+*Verified against `src/cli.ts`, `package.json`, and `scripts/`. If the CLI
+surface changes, regenerate this file from `npx tsx src/cli.ts --help` and the
+source.*

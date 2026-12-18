@@ -13,6 +13,9 @@ export const writePlanArtifactInputSchema = mutableStruct({
   evidence: optional(mutableArray(EvidenceAnchorSchema)),
   outDir: Schema.NonEmptyString,
   formats: optional(mutableArray(Schema.Literals(["research_md", "plan_md", "evidence_json", "checklist_md"]))),
+  persistPrivateEvidence: optional(Schema.Boolean).annotate({
+    description: "Allow writing source excerpts from private or unconfirmed-visibility inline runs (default false).",
+  }),
   targetProject: optional(mutableStruct({
     stack: optional(mutableArray(Schema.String)),
     constraints: optional(mutableArray(Schema.String)),
@@ -42,9 +45,18 @@ export async function writePlanArtifact(input: unknown, runs: Pick<RunStore, "lo
     );
   }
 
+  const importedEvidence = parsed.evidence?.map((anchor) => {
+    const downgraded = downgradeImportedAnchor(anchor);
+    if (parsed.persistPrivateEvidence === true) return downgraded;
+    const { matchText: _omitted, ...rest } = downgraded;
+    return rest;
+  });
+
   const artifacts = await writeArtifacts(run, parsed.outDir, {
-    evidence: parsed.evidence?.map(downgradeImportedAnchor),
+    evidence: importedEvidence,
     formats: parsed.formats,
+    ...(parsed.researchRun ? { repoVisibility: new Map() } : {}),
+    ...(parsed.persistPrivateEvidence !== undefined ? { persistPrivateEvidence: parsed.persistPrivateEvidence } : {}),
   });
 
   const unresolvedQuestions = run.schemaVersion === 2 && run.brief

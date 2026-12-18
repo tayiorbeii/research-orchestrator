@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -35,6 +36,7 @@ async function fixture() {
   const log = join(cwd, "gh-requests.log");
   await mkdir(bin);
   await writeFile(join(bin, "gh"), `#!/usr/bin/env node
+const { createHash } = require("node:crypto");
 const { appendFileSync } = require("node:fs");
 const args = process.argv.slice(2);
 const endpoint = args[4]?.startsWith("/") ? args[4].slice(1) : args[4];
@@ -69,8 +71,20 @@ else if (endpoint === "repos/example/restricted") payload = { ...metadata, full_
 else if (endpoint === "repos/" + repo + "/commits/main" || endpoint === "repos/example/restricted/commits/main") { payload = sha; type = "text/plain"; }
 else if (endpoint.startsWith("repos/" + repo + "/git/trees/" + sha) || endpoint.startsWith("repos/example/restricted/git/trees/" + sha)) {
   payload = { tree: [{ path: "package.json", type: "blob", sha }], truncated: false };
-} else if (endpoint === "repos/" + repo + "/contents/package.json?ref=" + sha || endpoint === "repos/example/restricted/contents/package.json?ref=" + sha) {
-  payload = { type: "file", encoding: "base64", size: Buffer.byteLength(source), content: Buffer.from(source).toString("base64") };
+} else if (endpoint === "repos/" + repo + "/contents/package.json?ref=" + sha) {
+  const bytes = Buffer.from(source, "utf8");
+  const blobSha = createHash("sha1").update("blob " + bytes.length + "\\0").update(bytes).digest("hex");
+  payload = { type: "file", sha: blobSha, encoding: "base64", size: bytes.length, content: bytes.toString("base64") };
+} else if (endpoint === "repos/example/restricted/contents/package.json?ref=" + sha) {
+  const restrictedSource = '{\\n  "dependencies": { "example-library": "1.2.3" },\\n  "scripts": { "check": "echo ok && node ./scripts/internal-helper.mjs" }\\n}\\n';
+  const bytes = Buffer.from(restrictedSource, "utf8");
+  const blobSha = createHash("sha1").update("blob " + bytes.length + "\\0").update(bytes).digest("hex");
+  payload = { type: "file", sha: blobSha, encoding: "base64", size: bytes.length, content: bytes.toString("base64") };
+} else if (endpoint === "repos/example/restricted/contents/scripts/internal-helper.mjs?ref=" + sha) {
+  const helper = "export const restrictedHelper = true;\\n";
+  const bytes = Buffer.from(helper, "utf8");
+  const blobSha = createHash("sha1").update("blob " + bytes.length + "\\0").update(bytes).digest("hex");
+  payload = { type: "file", sha: blobSha, encoding: "base64", size: bytes.length, content: bytes.toString("base64") };
 }
 else if (endpoint === "graphql") {
   payload = { data: { repository: { pullRequest: {
@@ -297,7 +311,8 @@ describe("unified surfaces", () => {
       if (url.endsWith(`/repos/${repo}`)) {
         return Response.json({ full_name: repo, owner: { login: "example" }, name: "repository", private: false });
       }
-      return Response.json({ path: "package.json", encoding: "base64", content: Buffer.from(manifest).toString("base64") });
+      const blobSha = createHash("sha1").update(`blob ${Buffer.byteLength(manifest)}\0`).update(Buffer.from(manifest)).digest("hex");
+      return Response.json({ path: "package.json", sha: blobSha, encoding: "base64", content: Buffer.from(manifest).toString("base64") });
     };
     const input = { repo, path: "package.json", ref: sha };
     for (let invocation = 0; invocation < 2; invocation += 1) {
@@ -380,6 +395,30 @@ describe("unified surfaces", () => {
     expect(privRun.stdout).toContain("Run was not cached locally because repository visibility could not be confirmed as public.");
     await expect(access(join(work.cwd, ".research-cache", "runs"))).rejects.toMatchObject({ code: "ENOENT" });
     await expect(access(join(work.cwd, ".research-cache", "features"))).rejects.toMatchObject({ code: "ENOENT" });
+    const privEvidenceRaw = await readFile(join(work.cwd, "private-out", "evidence.json"), "utf8");
+    const privEvidence = JSON.parse(privEvidenceRaw) as {
+      observations: Array<{ excerpt?: string; redacted?: boolean }>;
+      assessments: Array<{ limitations: string[] }>;
+    };
+    expect(privEvidence.observations[0]?.excerpt).toBeUndefined();
+    expect(privEvidence.observations[0]?.redacted).toBe(true);
+    expect(privEvidence.assessments[0]?.limitations.join(" ")).toContain("omitted");
+    for (const artifact of ["evidence.json", "research.md", "plan.md", "implementation-checklist.md"]) {
+      const text = await readFile(join(work.cwd, "private-out", artifact), "utf8");
+      expect(text, artifact).not.toContain("1.2.3");
+      expect(text, artifact).not.toContain('"dependencies"');
+      expect(text, artifact).not.toContain("node ./scripts/internal-helper.mjs");
+    }
+    expect(privEvidenceRaw).toContain("source reference: example/restricted: details omitted for private or unconfirmed-visibility repository.");
+    expect(await readFile(join(work.cwd, "private-out", "research.md"), "utf8")).not.toContain("node ./scripts/internal-helper.mjs");
+
+    // Mode-omitted default `find` also protects private repository content from all written artifacts.
+    const defaultPrivRun = await invoke(work, ["find", "--brief", "private-brief.json", "--out", "private-default-out", "--budget", "queryUnits=0,refinementRounds=0"]);
+    expect(defaultPrivRun.code, defaultPrivRun.stderr + defaultPrivRun.stdout).toBe(0);
+    for (const artifact of ["evidence.json", "research.md", "plan.md", "implementation-checklist.md"]) {
+      const text = await readFile(join(work.cwd, "private-default-out", artifact), "utf8");
+      expect(text, artifact).not.toContain("1.2.3");
+    }
 
     // --no-cache also skips .research-cache on public find --input
     const uncached = await invoke(work, ["find", "--no-cache", "--cache-dir", "no-cache-dir", "--input", "-"], {

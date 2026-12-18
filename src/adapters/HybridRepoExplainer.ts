@@ -42,7 +42,7 @@ export interface HybridRepoExplainerConfig {
  * DeepWiki explains; its free-form answers remain unverified in Phase 1.
  * Read excerpts support only narrow source-statement claims. When the
  * enrichment explainer is unavailable or its index is stale, the flow falls
- * back to the Octocode-style exact-evidence explainer (docs/05, "Fallback
+ * back to the exact-evidence GitHub fallback explainer (docs/05, "Fallback
  * flow"). DeepWiki is never sole proof.
  */
 export class HybridRepoExplainer implements RepoExplainer {
@@ -63,7 +63,7 @@ export class HybridRepoExplainer implements RepoExplainer {
       );
     }
     // The exact-evidence fallback is always available.
-    return { provider: "octocode-fallback", available: true };
+    return { provider: "github-fallback", available: true };
   }
 
   async explain(input: ExplainInput): Promise<ExplainOutput> {
@@ -185,7 +185,7 @@ export class HybridRepoExplainer implements RepoExplainer {
       verified: false,
     }));
     return {
-      provider: this.config.provider.name === "mock" ? "mock" : "octocode-fallback",
+      provider: this.config.provider.name === "mock" ? "mock" : "github-fallback",
       repo,
       evidencePolicyVersion: EVIDENCE_POLICY_VERSION,
       answers,

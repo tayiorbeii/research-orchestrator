@@ -13,17 +13,17 @@
 
 ## M2: Real provider boundaries
 
-- Implement Octocode provider stub.
-- Implement GitHub provider stub.
-- Implement DeepWiki provider stub.
+- Define `EvidenceProvider` and `RepoExplainer` ports.
+- Implement owned GitHub provider adapters (`GhGitHubEvidenceProvider`, `GitHubEvidenceProvider`).
+- Implement DeepWiki provider adapter.
 - Add structured provider errors.
 - Add config loading.
 
-## M3: Octocode-backed discovery
+## M3: GitHub-backed discovery
 
-- Call Octocode for code search.
+- Call GitHub search APIs for code and repo discovery.
 - Normalize search results.
-- Read exact files.
+- Read exact SHA-pinned files.
 - Preserve evidence anchors.
 - Handle pagination and incomplete results.
 
@@ -32,7 +32,7 @@
 - Check DeepWiki availability.
 - Extract freshness metadata.
 - Capture available repo/wiki metadata.
-- Verify critical claims with Octocode.
+- Verify critical claims with exact GitHub source reads.
 
 ## M5: MCP exposure
 

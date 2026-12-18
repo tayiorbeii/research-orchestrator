@@ -44,7 +44,7 @@ find options:
   --resume <run-id>          Continue from a prior run; requires --brief
   --out <dir>                Output directory for artifacts (required)
   --mock                     Use the deterministic mock provider (no network)
-  --mode <mode>              mock | octocode | github | gh (default: mock)
+  --mode <mode>              github | gh | mock (default: github)
   --max-candidates <n>       Cap candidate repos (default: 40 live, 25 mock)
   --max-repos-to-prove <n>   Cap deep proof reads
   --deadline-minutes <n>     Wall-clock limit for the run (live default: 30; mock: 1)
@@ -65,7 +65,6 @@ artifacts options:
 
 environment:
   (the kit's own .env is auto-loaded from the kit root; explicit env vars win)
-  RESEARCH_OCTOCODE_BRIDGE   Module exporting an OctocodeToolCaller; enables --mode octocode
   RESEARCH_DEEPWIKI_BRIDGE   Module exporting askQuestion(repo, question); enables DeepWiki enrichment
   GITHUB_TOKEN/GH_TOKEN      Or gh auth login; enables live GitHub providers
 
@@ -162,9 +161,9 @@ export async function commandFind(flags: Map<string, string | boolean>, options:
   if (typeof resumeId === "string" && typeof briefPath !== "string") fail("--resume requires --brief");
   if (typeof out !== "string" || out.trim() === "") fail("--out is required");
 
-  const mode = flags.get("mock") === true ? "mock" : flags.get("mode") ?? "mock";
-  if (mode !== "mock" && mode !== "octocode" && mode !== "github" && mode !== "gh") {
-    fail(`unknown --mode '${mode}' (expected mock | octocode | github | gh)`);
+  const mode = flags.get("mock") === true ? "mock" : flags.get("mode") ?? "github";
+  if (mode !== "mock" && mode !== "github" && mode !== "gh") {
+    fail(`unknown --mode '${mode}' (expected mock | github | gh)`);
   }
   const budgetOverrides = budgetOverridesFromFlags(flags);
   const maxCandidates = intFlag(flags, "max-candidates");
@@ -190,7 +189,7 @@ export async function commandFind(flags: Map<string, string | boolean>, options:
     ? await loadFindParent(runs, resumeId, mode === "gh" ? "github" : mode, brief?.id)
     : undefined;
   const { resolveManagedEvidenceProvider } = await import("./layers.js");
-  const managed = await resolveManagedEvidenceProvider({ ...options, mode, pinRevisions: mode === "octocode" });
+  const managed = await resolveManagedEvidenceProvider({ ...options, mode });
   try {
     const run = await findImplementations({
       ...(brief ? { brief } : { goal: String(goal) }),
@@ -204,9 +203,6 @@ export async function commandFind(flags: Map<string, string | boolean>, options:
     process.stdout.write(`Research run ${run.runId} (${mode} mode${run.evidenceOrigin === "synthetic_mock" ? ", SYNTHETIC MOCK FIXTURE" : ""})\n`);
     process.stdout.write(`  status: ${status.status}${status.reasons.length ? ` (${status.reasons.join(", ")})` : ""}\n`);
     process.stdout.write(`  candidates: ${run.candidates.length}  selected: ${run.selectedRepos.length}  anchors: ${run.evidence.length}\n`);
-    if (mode === "octocode" && status.status !== "complete" && status.reasons.includes("provider_transport_failed")) {
-      process.stdout.write("  hint: An Octocode request failed. Check doctor. If unavailable, use the same brief with --mode github, a new --out directory and no --resume.\n");
-    }
     for (const warning of run.warnings) process.stdout.write(`  warning: ${warning}\n`);
     if (run.budgetLedger?.cancelled) {
       process.stdout.write(`  warning: run deadline (${describeBudgets(run.budgetLedger.limits).split(",")[0]}) reached before research finished; raise it with --deadline-minutes <n>, or continue with --resume ${run.runId} --brief <brief.json>\n`);

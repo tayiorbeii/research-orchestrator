@@ -5,7 +5,6 @@ import { spawnSync } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadKitEnv, kitRoot } from "../src/kitEnv.js";
 import { runDoctor } from "../src/doctor.js";
-import { probeOctocode } from "../bridges/octocode-mcp.js";
 
 const dirs: string[] = [];
 function scratch() {
@@ -49,13 +48,15 @@ describe("kit preflight", () => {
     copyFileSync(".env.example", join(dir, ".env.example"));
     copyFileSync(".env.example", file);
     expect(loadKitEnv(dir, env)).toBe("placeholder");
-    expect(env.RESEARCH_OCTOCODE_BRIDGE).toBe(join(dir, "dist/bridges/octocode-mcp.js"));
     writeFileSync(file, "GITHUB_TOKEN=replace-with-your-real-github-token\n");
     expect(loadKitEnv(dir, env)).toBe("placeholder");
     expect(env.GITHUB_TOKEN).toBeUndefined();
     writeFileSync(file, "GH_TOKEN='different'\n# GITHUB_TOKEN=placeholder\n");
     expect(loadKitEnv(dir, env)).toBe("configured");
     expect(env.GH_TOKEN).toBe("existing");
+    writeFileSync(file, "RESEARCH_DEEPWIKI_BRIDGE=./dist/deepwiki.js\n");
+    expect(loadKitEnv(dir, env)).toBe("configured");
+    expect(env.RESEARCH_DEEPWIKI_BRIDGE).toBe(join(dir, "dist/deepwiki.js"));
   });
 
   it("gives a repair command before dist exists and never installs", () => {
@@ -109,11 +110,11 @@ fi
     vi.stubEnv("PATH", fakeGh(0, 1));
     vi.stubEnv("GITHUB_TOKEN", undefined);
     vi.stubEnv("GH_TOKEN", undefined);
-    vi.stubEnv("RESEARCH_OCTOCODE_BRIDGE", undefined);
     expect(await runDoctor("missing")).toBe(false);
     const output = log.mock.calls.flat().join("\n");
     expect(output).toContain("gh CLI: installed (unauthenticated)");
     expect(output).toContain("Recommended mode: manual");
+    expect(output).not.toContain("Octocode:");
   });
 
   it.each([0, 1])("uses only the gh auth exit status when no token is configured (%i)", async (status) => {
@@ -121,7 +122,6 @@ fi
     vi.stubEnv("PATH", fakeGh(status));
     vi.stubEnv("GITHUB_TOKEN", undefined);
     vi.stubEnv("GH_TOKEN", undefined);
-    vi.stubEnv("RESEARCH_OCTOCODE_BRIDGE", undefined);
     const request = vi.fn();
     vi.stubGlobal("fetch", request);
 
@@ -133,6 +133,7 @@ fi
       ? "gh CLI: ready (2.99.0)"
       : "gh CLI: installed (unauthenticated)");
     expect(output).toContain(`Recommended mode: ${status === 0 ? "github" : "manual"}`);
+    expect(output).not.toContain("Octocode:");
     expect(output).not.toContain("sentinel");
   });
 
@@ -142,16 +143,15 @@ fi
     vi.stubEnv("GITHUB_TOKEN", undefined);
     vi.stubEnv("GH_TOKEN", undefined);
     expect(await runDoctor("missing")).toBe(false);
-    expect(log.mock.calls.flat().join("\n")).toContain("gh CLI: not found");
+    const output = log.mock.calls.flat().join("\n");
+    expect(output).toContain("gh CLI: not found");
+    expect(output).not.toContain("Octocode:");
   });
 
   it.each([200, 401, 503])("checks GitHub with the effective credential and redacts errors (%i)", async status => {
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
     vi.stubEnv("PATH", fakeGh(0));
     vi.stubEnv("GITHUB_TOKEN", "sentinel-secret");
-    vi.stubEnv("RESEARCH_OCTOCODE_BRIDGE", "/missing/sentinel-path");
-    vi.stubEnv("RESEARCH_OCTOCODE_TRANSPORT", "stdio");
-    vi.stubEnv("RESEARCH_OCTOCODE_COMMAND", "npx");
     const request = vi.fn(async () => new Response('{"login":"sentinel-account"}', { status }));
     vi.stubGlobal("fetch", request);
     expect(await runDoctor("configured")).toBe(status === 200);
@@ -160,44 +160,12 @@ fi
     }));
     const output = log.mock.calls.flat().join("\n");
     expect(output).not.toContain("sentinel");
+    expect(output).not.toContain("Octocode:");
     expect(output).toContain(`Recommended mode: ${status === 200 ? "github" : "manual"}`);
     if (status === 200) {
-      expect(output).toContain("bridge module missing");
       expect(output).toContain("plan --request req.json --out brief.json");
       expect(output).toContain("find --brief brief.json --out docs/research/github --mode github");
     } else expect(output).not.toContain("find --brief");
-  });
-
-  it("names a missing command before attempting any MCP connection", async () => {
-    const log = vi.spyOn(console, "log").mockImplementation(() => {});
-    vi.stubEnv("PATH", "");
-    vi.stubEnv("GITHUB_TOKEN", "fake");
-    vi.stubGlobal("fetch", async () => new Response("{}"));
-    vi.stubEnv("RESEARCH_OCTOCODE_BRIDGE", join(kitRoot, "dist/bridges/octocode-mcp.js"));
-    vi.stubEnv("RESEARCH_OCTOCODE_TRANSPORT", "stdio");
-    vi.stubEnv("RESEARCH_OCTOCODE_COMMAND", "");
-    await runDoctor("missing");
-    expect(log.mock.calls.flat().join("\n")).toContain("RESEARCH_OCTOCODE_COMMAND missing");
-  });
-
-  it.each([true, false])("checks tools/list without a search (all tools present: %s)", async complete => {
-    const server = `
-      const input = require("node:readline").createInterface({ input: process.stdin });
-      input.on("line", line => {
-        const { method, id, params } = JSON.parse(line);
-        if (id === undefined) return;
-        if (!["initialize", "tools/list"].includes(method)) process.exit(1);
-        const names = ${JSON.stringify(complete ? ["ghSearchCode", "ghGetFileContent"] : ["ghSearchCode"])};
-        const result = method === "initialize"
-          ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "test", version: "1" } }
-          : { tools: names.map(name => ({ name, inputSchema: { type: "object" } })) };
-        console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
-      });`;
-    expect(await probeOctocode({
-      RESEARCH_OCTOCODE_COMMAND: process.execPath,
-      RESEARCH_OCTOCODE_ARGS: JSON.stringify(["-e", server]),
-      GH_TOKEN: "fake",
-    })).toBe(complete);
   });
 
   it("evaluates gh CLI against the same GITHUB_TOKEN env override that gh executions inherit", async () => {
@@ -219,5 +187,6 @@ esac
     const output = log.mock.calls.flat().join("\n");
     expect(output).toContain("gh CLI: installed (unauthenticated)");
     expect(output).toContain("GitHub auth: access_denied");
+    expect(output).not.toContain("Octocode:");
   });
 });

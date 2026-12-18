@@ -6,7 +6,6 @@ import { createGhRunner, hasGhAuth } from "../adapters/github-gh/ghRunner.js";
 import { GitHubEvidenceProvider } from "../adapters/GitHubEvidenceProvider.js";
 import type { GitHubEvidenceProviderConfig } from "../adapters/GitHubEvidenceProvider.js";
 import { MockEvidenceProvider } from "../adapters/MockEvidenceProvider.js";
-import { githubRevisionResolver, resolveOctocodeProvider } from "../adapters/bridge.js";
 import { FileResearchCache } from "../cache/FileResearchCache.js";
 import { providerNotConfigured, ResearchError } from "../core/errors.js";
 import { CacheStorePort, type CacheStore } from "../core/ports/CacheStore.js";
@@ -52,14 +51,14 @@ export function sqliteLayer(options: Pick<LiveLayerOptions, "cacheDir"> = {}) {
 
 export function evidenceProviderEffect(input: EvidenceOptions & LiveLayerOptions = {}): Effect.Effect<EvidenceProvider, unknown, Scope.Scope> {
   return Effect.gen(function* () {
-    const mode = input.mode ?? "mock";
+    const mode = input.mode ?? "github";
     if (mode === "mock") return new MockEvidenceProvider();
-    if (mode === "octocode" || mode === "hybrid") {
-      const rest = getRestProvider(input);
-      return yield* asEffect(() => resolveOctocodeProvider({
-        requireConfigured: true,
-        ...(input.pinRevisions ? { revisionResolver: githubRevisionResolver(rest.configured ? { github: rest } : {}) } : {}),
-      }));
+    if (mode !== "github" && mode !== "gh") {
+      return yield* Effect.fail(new ResearchError(
+        "invalid_mode",
+        `Unsupported evidence provider mode '${String(mode)}' (expected mock | github | gh).`,
+        { recoverable: false, suggestedAction: "Pass mode 'github', 'gh', or 'mock'." },
+      ));
     }
 
     const runner = createGhRunner();
@@ -71,15 +70,15 @@ export function evidenceProviderEffect(input: EvidenceOptions & LiveLayerOptions
     if (!hasGh && !hasTokenEnv && !input.fetchImpl) {
       return yield* Effect.fail(providerNotConfigured("GitHub", "Run `gh auth login` or set GITHUB_TOKEN/GH_TOKEN, then retry."));
     }
-    if (input.noCache) return hasGh ? new GhGitHubEvidenceProvider({ runner }) : getRestProvider(input);
+    if (input.noCache) return hasGh ? new GhGitHubEvidenceProvider({ runner, metadataTtlMs: 0 }) : getRestProvider(input);
 
     const { cache, quota } = yield* Effect.mapError(
       Layer.build(sqliteLayer(input)).pipe(Effect.map((context) => Context.get(context, SqliteServices))),
       () => new ResearchError("incomplete_results", "The SQLite evidence cache could not be opened.", { recoverable: false }),
     );
-    const provider = hasGh ? new GhGitHubEvidenceProvider({ runner, cache, quota }) : getRestProvider(input, quota);
+    const provider = hasGh ? new GhGitHubEvidenceProvider({ runner, cache, quota, metadataTtlMs: 0 }) : getRestProvider(input, quota);
     const { CachedEvidenceProvider } = yield* asEffect(() => import("../adapters/sqlite-store/index.js"));
-    return new CachedEvidenceProvider(provider, cache, quota);
+    return new CachedEvidenceProvider(provider, cache, quota, { metadataTtlMs: 0 });
   });
 }
 
