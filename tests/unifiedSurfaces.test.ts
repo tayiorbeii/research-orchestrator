@@ -1,0 +1,325 @@
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { promisify } from "node:util";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { resolveManagedEvidenceProvider } from "../src/surfaces/layers.js";
+import { HybridRepoExplainer } from "../src/adapters/HybridRepoExplainer.js";
+import { normalizeFeatureSpec } from "../src/core/normalizeFeatureSpec.js";
+import type { EvidenceProvider, RepoExplainer } from "../src/core/ports/EvidenceProvider.js";
+import type { EvidenceAnchor } from "../src/schemas/index.js";
+import type { ResearchBrief } from "../src/schemas/researchBrief.js";
+
+const cli = resolve("dist/cli.js");
+const sha = "a".repeat(40);
+const repo = "example/repository";
+const manifest = '{\n  "dependencies": { "example-library": "1.2.3" }\n}\n';
+const dirs: string[] = [];
+
+beforeAll(async () => {
+  if (await access(cli).then(() => true, () => false)) return;
+  await promisify(execFile)(process.execPath, [resolve("node_modules/typescript/bin/tsc"), "-p", "tsconfig.json"]);
+}, 120_000);
+
+afterEach(async () => {
+  await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+async function fixture() {
+  const cwd = await mkdtemp(join(tmpdir(), "research-unified-"));
+  dirs.push(cwd);
+  const bin = join(cwd, "bin");
+  const log = join(cwd, "gh-requests.log");
+  await mkdir(bin);
+  await writeFile(join(bin, "gh"), `#!/usr/bin/env node
+const { appendFileSync } = require("node:fs");
+const args = process.argv.slice(2);
+const endpoint = args[4]?.startsWith("/") ? args[4].slice(1) : args[4];
+appendFileSync(${JSON.stringify(log)}, JSON.stringify(args[0] === "api" ? endpoint : args.join(" ")) + "\\n");
+if (args[0] === "auth") process.exit(0);
+if (args[0] !== "api") process.exit(1);
+
+const sha = ${JSON.stringify(sha)};
+const repo = ${JSON.stringify(repo)};
+const source = ${JSON.stringify(manifest)};
+const metadata = { full_name: repo, name: "repository", owner: { login: "example" }, default_branch: "main", private: false };
+let payload;
+let type = "application/json";
+let status = 200;
+
+if (endpoint.startsWith("search/code")) payload = { total_count: 1, items: [{ repository: metadata, path: "package.json" }] };
+else if (endpoint.startsWith("search/repositories")) payload = { total_count: 1, items: [metadata] };
+else if (endpoint === "repos/" + repo) payload = metadata;
+else if (endpoint === "repos/example/restricted") payload = { ...metadata, full_name: "example/restricted", name: "restricted", private: true };
+else if (endpoint === "repos/" + repo + "/commits/main") { payload = sha; type = "text/plain"; }
+else if (endpoint.startsWith("repos/" + repo + "/git/trees/" + sha)) payload = { tree: [{ path: "package.json", type: "blob", sha }], truncated: false };
+else if (endpoint === "repos/" + repo + "/contents/package.json?ref=" + sha) {
+  payload = { type: "file", encoding: "base64", size: Buffer.byteLength(source), content: Buffer.from(source).toString("base64") };
+}
+else if (endpoint === "graphql") {
+  payload = { data: { repository: { pullRequest: {
+    number: 7, title: "Add a dependency", url: "https://github.com/example/repository/pull/7", body: "Example change", state: "OPEN", changedFiles: 1,
+    baseRefName: "main", headRefName: "example-change", baseRefOid: sha, headRefOid: "b".repeat(40),
+    files: { totalCount: 1, nodes: [{ path: "package.json", changeType: "MODIFIED", additions: 1, deletions: 0 }], pageInfo: { hasNextPage: false } },
+  } } } };
+}
+else { status = 404; payload = { message: "Unknown fixture endpoint" }; }
+process.stdout.write("HTTP/2 " + status + "\\r\\nContent-Type: " + type + "\\r\\n\\r\\n" + (type === "application/json" ? JSON.stringify(payload) : payload));
+`, { mode: 0o755 });
+  const env = {
+    ...process.env,
+    PATH: `${dirname(process.execPath)}:${bin}:${process.env.PATH ?? ""}`,
+    GITHUB_TOKEN: "",
+    GH_TOKEN: "",
+  };
+  return { cwd, env, log };
+}
+
+async function invoke(work: Awaited<ReturnType<typeof fixture>>, args: string[], input?: unknown) {
+  const child = spawn(process.execPath, [cli, ...args], { cwd: work.cwd, env: work.env });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8").on("data", (data: string) => { stdout += data; });
+  child.stderr.setEncoding("utf8").on("data", (data: string) => { stderr += data; });
+  child.stdin.end(input === undefined ? undefined : JSON.stringify(input));
+  const [code] = await once(child, "close");
+  return { code, stdout, stderr };
+}
+
+type RpcReply = {
+  jsonrpc: "2.0";
+  id?: number;
+  result?: {
+    serverInfo?: { name: string };
+    tools?: Array<{ name: string; inputSchema: { type: string; additionalProperties: boolean } }>;
+    content?: Array<{ type: string; text: string }>;
+    isError?: boolean;
+  };
+  error?: { code: number; message: string };
+};
+
+describe("unified surfaces", () => {
+  it("serves strictly closed tool schemas and real requests over clean stdio", async () => {
+    const work = await fixture();
+    const child = spawn(process.execPath, [cli, "mcp"], { cwd: work.cwd, env: work.env });
+    const closed = once(child, "close");
+    const lines = createInterface({ input: child.stdout });
+    const responses = lines[Symbol.asyncIterator]();
+    let stderr = "";
+    child.stderr.setEncoding("utf8").on("data", (data: string) => { stderr += data; });
+    const frames: RpcReply[] = [];
+    const send = (method: string, params?: object, id?: number) => {
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params, id }) + "\n");
+    };
+    const receive = async (id: number) => {
+      for (;;) {
+        const { value, done } = await responses.next();
+        if (done) throw new Error(`MCP exited before response ${id}: ${stderr}`);
+        const frame = JSON.parse(value) as RpcReply;
+        expect(frame.jsonrpc).toBe("2.0");
+        frames.push(frame);
+        if (frame.id === id) return frame;
+      }
+    };
+
+    try {
+      send("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "integration-test", version: "1.0.0" } }, 1);
+      expect((await receive(1)).result?.serverInfo?.name).toBe("research-orchestrator");
+      send("notifications/initialized");
+      send("tools/list", {}, 2);
+      const tools = (await receive(2)).result?.tools ?? [];
+      expect(tools.map(({ name }) => name)).toEqual(expect.arrayContaining([
+        "research.planResearch", "research.findImplementations", "research.scoreRepos", "research.explainRepoPattern",
+        "research.writePlanArtifact", "research.plan", "research.find", "research.artifacts",
+        "gh.searchCode", "gh.searchRepos", "gh.getFile", "gh.getTree", "gh.getPr",
+        "repo.explain", "repo.callGraph", "cache.clear", "system.doctor", "system.eval", "system.schema",
+      ]));
+      expect(tools).toHaveLength(19);
+      for (const tool of tools) expect(tool.inputSchema).toMatchObject({ type: "object", additionalProperties: false });
+
+      send("tools/call", { name: "research.plan", arguments: { goal: "Find examples of a package declaration." } }, 3);
+      const plan = await receive(3);
+      expect(plan.result?.isError).not.toBe(true);
+      expect(JSON.parse(plan.result?.content?.[0]?.text ?? "{}")).toMatchObject({ researchPerformed: false });
+
+      send("tools/call", { name: "gh.getFile", arguments: { repo, path: "package.json", unexpected: true } }, 4);
+      expect((await receive(4)).error).toMatchObject({ code: -32602, message: expect.stringContaining("unexpected") });
+
+      send("tools/call", { name: "research.planResearch", arguments: { goal: 123 } }, 5);
+      expect((await receive(5)).error).toMatchObject({ code: -32602, message: expect.stringContaining("Expected string") });
+      send("tools/call", { name: "research.planResearch", arguments: { goal: "Find examples of a package declaration." } }, 6);
+      const legacy = await receive(6);
+      expect(JSON.parse(legacy.result?.content?.[0]?.text ?? "{}")).toMatchObject({ researchPerformed: false });
+
+      send("tools/call", { name: "gh.getFile", arguments: { repo, path: "package.json", ref: sha } }, 7);
+      expect(JSON.parse((await receive(7)).result?.content?.[0]?.text ?? "{}")).toMatchObject({ resolvedRevision: sha, content: manifest });
+      child.stdin.end();
+      for (;;) {
+        const { done, value } = await responses.next();
+        if (done) break;
+        expect(JSON.parse(value)).toMatchObject({ jsonrpc: "2.0" });
+      }
+      expect(await closed).toEqual([0, null]);
+      expect(stderr).toContain("MCP server listening on stdio");
+      expect(frames.filter(({ id }) => id !== undefined)).toHaveLength(7);
+    } finally {
+      child.kill();
+    }
+  }, 30_000);
+
+  it("reuses a public pinned blob across separate GitHub find and resume processes", async () => {
+    const work = await fixture();
+    const brief: ResearchBrief = {
+      id: "example-dependency", revision: 1, goal: "Find a repository declaring example-library.",
+      questions: [{
+        id: "q1", statement: "Does the repository declare example-library?", required: true,
+        intentHints: ["library_usage"], answerScope: "one example",
+        obligations: [{ facts: [{ kind: "dependency", packageName: "example-library", file: "package.json" }], combine: "all", scope: "same_repository" }],
+      }],
+      mechanisms: [],
+      vocabulary: [{ id: "v1", text: "example-library", questionIds: ["q1"], kind: "package", origin: "user_supplied", status: "observed", sourceRefs: ["operator-request"] }],
+      seeds: [{ repo, origin: "user_supplied", paths: ["package.json"] }],
+      allowedSourceKinds: ["repository_file"],
+      readiness: { status: "ready" }, lookupOutcomes: [],
+      budgets: {
+        maxQuestions: 2, queryUnits: 0, reconnaissanceReads: 0, fileReads: 8,
+        fileReadsPerRepo: 6, refinementRounds: 0, refinementProbes: 0, deadlineMs: 60_000,
+      },
+    };
+    await writeFile(join(work.cwd, "brief.json"), JSON.stringify(brief));
+    const args = ["find", "--brief", "brief.json", "--budget", "queryUnits=0,refinementRounds=0"];
+    const first = await invoke(work, [...args, "--mode", "github", "--out", "first"]);
+    expect(first.code, first.stderr + first.stdout + await readFile(work.log, "utf8")).toBe(0);
+    const id = first.stdout.match(/Research run (\S+)/)?.[1];
+    expect(id).toBeTruthy();
+    const db = join(work.cwd, ".research-cache", "store.sqlite");
+    await access(db);
+    const reads = async () => (await readFile(work.log, "utf8")).split("\n").filter((line) => line.includes("/contents/package.json?ref=" + sha));
+    expect(await reads()).toHaveLength(1);
+
+    const resumed = await invoke(work, [...args, "--mode", "github", "--resume", id!, "--out", "second"]);
+    expect(resumed.code, resumed.stderr + resumed.stdout).toBe(0);
+    expect(resumed.stdout).toContain("status: complete");
+    expect(await reads()).toHaveLength(1);
+    const childId = resumed.stdout.match(/Research run (\S+)/)?.[1];
+    const saved = JSON.parse(await readFile(join(work.cwd, ".research-cache", "runs", childId + ".json"), "utf8"));
+    expect(saved).toMatchObject({ parentRunId: id, providerName: "github", outcome: { status: "complete" } });
+    expect(saved.observations).toEqual(expect.arrayContaining([expect.objectContaining({ resolvedRevision: sha, path: "package.json" })]));
+
+    const alias = await invoke(work, [...args, "--mode", "gh", "--resume", id!, "--out", "gh-resume"]);
+    expect(alias.code, alias.stderr + alias.stdout).toBe(0);
+    expect(await reads()).toHaveLength(1);
+
+    const bypassed = await invoke(work, [...args, "--mode", "github", "--no-cache", "--resume", id!, "--out", "uncached"]);
+    expect(bypassed.code, bypassed.stderr + bypassed.stdout).toBe(0);
+    expect(await reads()).toHaveLength(2);
+  }, 30_000);
+
+  it("projects GitHub, repository, cache, and schema commands across flags and JSON input", async () => {
+    const work = await fixture();
+    const read = async (args: string[], input?: unknown) => {
+      const result = await invoke(work, args, input);
+      expect(result.code, args.join(" ") + "\n" + result.stderr).toBe(0);
+      return JSON.parse(result.stdout);
+    };
+    const source = join(work.cwd, "source");
+    await mkdir(source);
+    await writeFile(join(source, "index.ts"), "function callee() { return 1; }\nexport function caller() { return callee(); }\n");
+
+    expect(await read(["schema", "--view", "summary"])).toMatchObject({ capabilities: expect.arrayContaining([expect.objectContaining({ name: "gh.getFile" })]) });
+    expect(await read(["schema", "--input", "-"], { view: "full" })).toMatchObject({
+      capabilities: expect.arrayContaining([expect.objectContaining({ name: "repo.callGraph", input: expect.objectContaining({ additionalProperties: false }) })]),
+    });
+    expect(await read(["gh", "search-code", "--query", "library", "--limit", "1"])).toMatchObject({ results: [{ repo, path: "package.json" }] });
+    expect(await read(["gh", "search-repos", "--query", "example", "--max-results", "1"])).toMatchObject({ results: [{ repo }] });
+    expect(await read(["gh", "file", "--input", "-"], { repo, path: "package.json", ref: sha })).toMatchObject({ content: manifest, resolvedRevision: sha });
+    expect(await read(["gh", "file", "--repo", repo, "--path", "package.json", "--ref", sha, "--start-line", "2", "--end-line", "2", "--view", "slice"]))
+      .toMatchObject({ startLine: 2, content: '  "dependencies": { "example-library": "1.2.3" }' });
+    expect(await read(["gh", "tree", "--repo", repo, "--ref", sha])).toMatchObject({ paths: ["package.json"], sha });
+    expect(await read(["gh", "pr", "--repo", repo, "--number", "7"])).toMatchObject({ number: 7, files: [{ path: "package.json" }] });
+    expect(await read(["repo", "call-graph", "--path", source])).toMatchObject({
+      edges: expect.arrayContaining([expect.objectContaining({ caller: expect.objectContaining({ path: "index.ts", name: "caller" }), callee: expect.objectContaining({ path: "index.ts", name: "callee" }) })]),
+    });
+    const privateRepo = await invoke(work, ["repo", "explain", "--repo", "example/restricted", "--question", "Where is the entry point?"]);
+    expect(privateRepo.code).toBe(1);
+    expect(privateRepo.stderr).toContain("access_denied");
+
+    await writeFile(join(work.cwd, "clear.json"), JSON.stringify({ includeQuota: true }));
+    expect(await read(["cache", "clear", "--cache-dir", "custom-cache", "--input", "clear.json"])).toMatchObject({ cleared: true, includeQuota: true });
+    await access(join(work.cwd, "custom-cache", "store.sqlite"));
+    const invalid = await invoke(work, ["schema", "--input", "-"], { unexpected: true });
+    expect(invalid.code).toBe(1);
+    expect(invalid.stderr).toContain("unexpected");
+  }, 40_000);
+
+  it("uses injected REST fetch and retains pinned public hits across managed providers", async () => {
+    const { cwd } = await fixture();
+    const cacheDir = join(cwd, "rest-cache");
+    const requests: string[] = [];
+    const fetchImpl: typeof fetch = async (request) => {
+      const url = String(request);
+      requests.push(url);
+      if (url.endsWith(`/repos/${repo}`)) {
+        return Response.json({ full_name: repo, owner: { login: "example" }, name: "repository", private: false });
+      }
+      return Response.json({ path: "package.json", encoding: "base64", content: Buffer.from(manifest).toString("base64") });
+    };
+    const input = { repo, path: "package.json", ref: sha };
+    for (let invocation = 0; invocation < 2; invocation += 1) {
+      const { provider, close } = await resolveManagedEvidenceProvider({ mode: "github", cacheDir, fetchImpl });
+      try {
+        await provider.getRepoMetadata({ repo });
+        expect(await provider.getFile(input)).toMatchObject({ resolvedRevision: sha, content: manifest });
+      } finally {
+        await close();
+      }
+    }
+    expect(requests.filter((url) => url.includes("/contents/"))).toHaveLength(1);
+  });
+
+  it("verifies exact pinned quotes independently of enrichment prose", async () => {
+    const path = "src/example.ts";
+    const quotation = 'export const exampleMode = "enabled";';
+    const evidence: EvidenceAnchor = {
+      id: "source-quote", provider: "github", repo, path, role: "behavior_proof",
+      proofLevel: "partial", ref: sha, startLine: 1, endLine: 1, matchText: quotation,
+    };
+    const imports: EvidenceAnchor[] = [
+      evidence,
+      { ...evidence, id: "wrong-text", matchText: "another statement", proofLevel: "proved", supportMethod: "exact_source_quotation" },
+      { ...evidence, id: "mutable-ref", ref: "main" },
+      { ...evidence, id: "unquoted", matchText: undefined },
+    ];
+    const provider = {
+      name: "github",
+      getFile: async (input) => ({
+        ...input, provider: "github", resolvedRevision: sha, readStatus: "complete", content: quotation + "\n",
+      }),
+    } as EvidenceProvider;
+    const explainer: RepoExplainer = {
+      canExplain: async () => ({ provider: "deepwiki", available: true }),
+      explain: async () => ({
+        provider: "deepwiki", repo, warnings: [], anchors: imports,
+        answers: [{ question: "What is enabled?", answer: "The setting is said to enable an unrelated feature.", confidence: 1, verified: true, evidence: imports }],
+      }),
+    };
+    const feature = normalizeFeatureSpec("Research the exampleMode configuration", {
+      goalKind: "research", proofRequirements: [{ key: "behavior_proof", description: "Inspect exampleMode", signals: ["exampleMode"], required: true }],
+    });
+    const result = await new HybridRepoExplainer({
+      provider, explainer,
+      resolveCandidate: async () => ({ owner: "example", name: "repository", repo, matchedPaths: [path], discoveredBy: [], candidateSignals: [] }),
+    }).explain({ repo: { repo, ref: sha }, feature, questions: ["What is enabled?"] });
+    const answer = result.answers[0]!;
+    expect(answer.verified).toBe(false);
+    expect(answer.confidence).toBeLessThanOrEqual(0.5);
+    expect(answer.evidence[0]).toMatchObject({ verified: true, proofLevel: "proved", supportMethod: "exact_source_quotation" });
+    for (const rejected of answer.evidence.slice(1)) {
+      expect(rejected).toMatchObject({ verified: false, proofLevel: "partial", supportMethod: undefined });
+    }
+    expect(result.anchors).toEqual(expect.arrayContaining([expect.objectContaining({ id: "source-quote", verified: true })]));
+  });
+});

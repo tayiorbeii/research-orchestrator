@@ -1,4 +1,6 @@
-import { execFileSync } from "node:child_process";
+import { repoVisibility } from "./githubVisibility.js";
+import { sliceFile } from "./github-gh/fileSlicer.js";
+import { isFullCommitSha } from "../core/citations/verifyCitations.js";
 import type {
   EvidenceProvider,
   FileEvidence,
@@ -23,7 +25,7 @@ export interface GitHubEvidenceProviderConfig {
   baseUrl?: string;
   /** Injectable fetch for tests. */
   fetchImpl?: typeof fetch;
-  /** Injectable gh token lookup for tests; defaults to `gh auth token`. */
+  /** Optional credential lookup for callers that supply their own credential store. */
   getGhToken?: () => string | undefined;
 }
 
@@ -51,19 +53,21 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
   private readonly token: string | undefined;
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly hasInjectedFetch: boolean;
 
   constructor(config: GitHubEvidenceProviderConfig = {}) {
     this.token =
       config.token?.trim() ||
       process.env.GITHUB_TOKEN?.trim() ||
       process.env.GH_TOKEN?.trim() ||
-      (config.getGhToken ?? getGhCliToken)();
+      config.getGhToken?.();
     this.baseUrl = config.baseUrl ?? "https://api.github.com";
     this.fetchImpl = config.fetchImpl ?? fetch;
+    this.hasInjectedFetch = config.fetchImpl !== undefined;
   }
 
   get configured(): boolean {
-    return Boolean(this.token);
+    return Boolean(this.token) || this.hasInjectedFetch;
   }
 
   /** Check the same credential used by live requests. Never return account data. */
@@ -78,7 +82,7 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
   private async request<T>(path: string, accept?: string, signal?: AbortSignal): Promise<T> {
     this.assertConfigured();
     const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
-      signal,
+      signal: signal ?? AbortSignal.timeout(30_000),
       headers: {
         Authorization: `Bearer ${this.token}`,
         Accept: accept ?? "application/vnd.github+json",
@@ -106,19 +110,23 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
     return (await response.json()) as T;
   }
 
-  async searchCode(probes: SearchProbe[]): Promise<NormalizedSearchResult[]> {
+  async searchCode(probes: SearchProbe[], options?: { limit?: number }): Promise<NormalizedSearchResult[]> {
     this.assertConfigured();
     const results: NormalizedSearchResult[] = [];
     for (const probe of probes) {
       if (probe.kind === "repo_search") continue;
       const q = encodeURIComponent(toGitHubQuery(probe.query));
       const data = await this.request<{
-        items?: Array<{ repository?: { full_name?: string }; path?: string }>;
+        items?: Array<{ repository?: { full_name?: string; private?: boolean; visibility?: string }; path?: string }>;
         incomplete_results?: boolean;
-      }>(`/search/code?q=${q}&per_page=10`);
+      }>(`/search/code?q=${q}&per_page=${Math.min(options?.limit ?? 10, 100)}`);
       for (const item of data.items ?? []) {
         if (!item.repository?.full_name || !item.path) continue;
-        results.push({ repo: item.repository.full_name, path: item.path, probeId: probe.id, truncated: data.incomplete_results === true });
+        const visibility = repoVisibility(item.repository);
+        results.push({
+          repo: item.repository.full_name, path: item.path, probeId: probe.id, truncated: data.incomplete_results === true,
+          ...(visibility ? { visibility } : {}),
+        });
       }
     }
     return results;
@@ -133,16 +141,18 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
         stargazers_count?: number;
         archived?: boolean;
         pushed_at?: string;
+        private?: boolean;
+        visibility?: string;
       }>;
     }>(`/search/repositories?q=${encodeURIComponent(query.query)}&per_page=${query.maxResults ?? 10}`);
-    return (data.items ?? []).map((item) => ({
-      repo: item.full_name,
-      url: item.html_url,
-      description: item.description,
-      stars: item.stargazers_count,
-      archived: item.archived,
-      pushedAt: item.pushed_at,
-    }));
+    return (data.items ?? []).map((item) => {
+      const visibility = repoVisibility(item);
+      return {
+        repo: item.full_name, url: item.html_url, description: item.description,
+        stars: item.stargazers_count, archived: item.archived, pushedAt: item.pushed_at,
+        ...(visibility ? { visibility } : {}),
+      };
+    });
   }
 
   async searchIssues(input: IssueSearchQuery): Promise<IssueProposal[]> {
@@ -168,7 +178,10 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
       archived?: boolean;
       stargazers_count?: number;
       pushed_at?: string;
+      private?: boolean;
+      visibility?: string;
     }>(`/repos/${repo.repo}`);
+    const visibility = repoVisibility(data);
     return {
       repo: data.full_name,
       owner: data.owner.login,
@@ -178,6 +191,7 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
       archived: data.archived,
       stars: data.stargazers_count,
       pushedAt: data.pushed_at,
+      ...(visibility ? { visibility } : {}),
     };
   }
 
@@ -194,16 +208,24 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
 
   async getFile(input: FileReadRequest): Promise<FileEvidence> {
     try {
-      const data = await this.request<{ path?: string; content?: string; encoding?: string }>(
+      const data = await this.request<{ path?: string; content?: string; encoding?: string; size?: number; type?: string }>(
         `/repos/${input.repo}/contents/${encodeURIComponent(input.path).replace(/%2F/g, "/")}${
           input.ref ? `?ref=${encodeURIComponent(input.ref)}` : ""
         }`,
       );
-      const content =
-        data.content && data.encoding === "base64"
-          ? Buffer.from(data.content, "base64").toString("utf8")
-          : undefined;
-      return { provider: "github", repo: input.repo, path: data.path ?? input.path, ref: input.ref, content };
+      const path = data.path ?? input.path;
+      const base: FileEvidence = { provider: "github", repo: input.repo, path, ref: input.ref };
+      if (typeof data.content !== "string" || data.encoding !== "base64" || (data.type && data.type !== "file")) {
+        return { ...base, readStatus: "unavailable", unavailableReason: "GitHub did not return readable file content." };
+      }
+      const bytes = Buffer.from(data.content, "base64");
+      if (data.size !== undefined && bytes.length !== data.size) {
+        return { ...base, readStatus: "unavailable", unavailableReason: "GitHub did not return the full file content." };
+      }
+      return {
+        ...base, ...sliceFile(bytes, input),
+        ...(path === input.path && isFullCommitSha(input.ref) ? { resolvedRevision: input.ref.toLowerCase() } : {}),
+      };
     } catch (error) {
       if (error instanceof ResearchError && error.code === "provider_not_configured") throw error;
       return {
@@ -233,19 +255,6 @@ function normalizeIssue(issue: GitHubIssue): IssueProposal {
 }
 
 /** Convert probe syntax ("a" "b" path:foo) to GitHub code-search qualifiers. */
-function getGhCliToken(): string | undefined {
-  try {
-    const token = execFileSync("gh", ["auth", "token", "--hostname", "github.com"], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-      timeout: 5_000,
-    }).trim();
-    return token || undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 export function toGitHubQuery(query: string): string {
   return query
     .replace(/path:(\S+)/g, "path:$1")

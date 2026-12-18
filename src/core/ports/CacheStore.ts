@@ -33,6 +33,7 @@ export interface SearchCachePutOptions {
 
 export interface CacheClearOptions {
   readonly repo?: string;
+  readonly includeQuota?: boolean;
 }
 
 export interface CacheStore {

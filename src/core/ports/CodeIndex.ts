@@ -50,7 +50,7 @@ export interface CodeIndex {
 }
 
 export interface RepoMaterializer {
-  materialize(repo: RepoRef): Effect.Effect<MaterializedRepo, Error, Scope.Scope>;
+  materialize(repo: RepoRef & { localPath?: string }): Effect.Effect<MaterializedRepo, Error, Scope.Scope>;
 }
 
 export const CodeIndexPort = Context.Reference<CodeIndex | null>(

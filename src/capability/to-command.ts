@@ -25,6 +25,7 @@ import type {
 export interface ToCommandOptions<Output> {
   readonly name?: string | undefined;
   readonly promptForApproval?: boolean | undefined;
+  readonly flagName?: ((field: string) => string) | undefined;
   readonly positional?: readonly string[] | undefined;
   readonly render?: ((output: Output) => string) | undefined;
 }
@@ -247,7 +248,7 @@ export const toCommand = <C extends AnyCapability>(
   for (const [name, field] of Object.entries(contract.input.fields)) {
     config[name] = positional.has(name)
       ? argumentFor(name, field)
-      : flagFor(name, field);
+      : flagFor(options?.flagName?.(name) ?? name, field);
   }
 
   if (render !== undefined) {

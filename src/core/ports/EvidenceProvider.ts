@@ -186,7 +186,7 @@ export interface LocalRepoRef {
 export interface EvidenceProvider {
   readonly name: EvidenceProviderName;
   searchCapabilities(): ProviderSearchCapabilities;
-  searchCode(probes: SearchProbe[]): Promise<NormalizedSearchResult[]>;
+  searchCode(probes: SearchProbe[], options?: { limit?: number }): Promise<NormalizedSearchResult[]>;
   searchRepos(query: RepoSearchQuery): Promise<RepoSearchResult[]>;
   getRepoMetadata(repo: RepoRef): Promise<RepoMetadata>;
   resolveRevision?(input: RepoRef): Promise<RevisionResolution>;
@@ -223,11 +223,14 @@ export interface ExplainInput {
   repo: RepoRef;
   feature: FeatureSpec;
   questions: string[];
+  allowPrivate?: boolean;
   freshnessPolicy?: {
     maxAgeDays?: number;
     requireCommitCheck?: boolean;
   };
 }
+
+export type CitationEvidenceAnchor = EvidenceAnchor & { verified?: boolean; mismatchReason?: string };
 
 export interface ExplainOutput {
   provider: "deepwiki" | "octocode-fallback" | "hybrid" | "mock";
@@ -237,7 +240,7 @@ export interface ExplainOutput {
   freshness?: CapabilityResult;
   warnings: string[];
   /** Exact evidence anchors collected while verifying (hybrid/fallback flows). */
-  anchors?: EvidenceAnchor[];
+  anchors?: CitationEvidenceAnchor[];
   observations?: SourceObservation[];
 }
 

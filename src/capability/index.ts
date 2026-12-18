@@ -10,3 +10,4 @@ export * from "./input-json-schema.js";
 export * from "./to-command.js";
 export { toToolkit, type ToolkitProjection, type ToolOf, type ToolsOf } from "./to-toolkit.js";
 export * from "./wire-failure.js";
+export { decodeToolInput } from "./tool-input-schema.js";

@@ -1,5 +1,5 @@
 import type { CandidateRepo, EvidenceAnchor, FeatureSpec, ProofRequirement } from "../schemas/index.js";
-import type { EvidenceProvider } from "./ports/EvidenceProvider.js";
+import type { EvidenceProvider, FileEvidence, FileReadRequest } from "./ports/EvidenceProvider.js";
 import { EVIDENCE_POLICY_VERSION } from "./evidencePolicy.js";
 import { createHash } from "node:crypto";
 import type { SourceObservation } from "../schemas/researchContracts.js";
@@ -55,6 +55,7 @@ export interface CollectEvidenceOptions {
   paths?: readonly string[];
   /** Ids continue after observations/anchors already recorded for this repository. */
   observationOffset?: number;
+  onFileRead?: (file: FileEvidence, request: FileReadRequest) => void;
   anchorOffset?: number;
 }
 
@@ -89,9 +90,9 @@ export async function collectEvidence(
     budget: { total: readBudget, perRepo: readBudget },
   });
   const pathsToRead: SourceRead[] = [...initialSelection.reads];
-  let pinnedRevision: string | undefined;
+  let pinnedRevision = /^[a-f0-9]{40}$/i.test(candidate.defaultBranch ?? "") ? candidate.defaultBranch : undefined;
   let revisionLimitation: string | undefined;
-  if (pathsToRead.some((read) => !/^issues\/\d+$/.test(read.path)) && provider.searchCapabilities?.().revisionPinning && provider.resolveRevision) {
+  if (!pinnedRevision && pathsToRead.some((read) => !/^issues\/\d+$/.test(read.path)) && provider.searchCapabilities?.().revisionPinning && provider.resolveRevision) {
     // The resolver decides what it can pin: a missing default branch (search
     // metadata rarely carries one) is its problem to look up or to report.
     try {
@@ -162,7 +163,9 @@ export async function collectEvidence(
     let fileProvider = provider.name;
     let file: Awaited<ReturnType<EvidenceProvider["getFile"]>> | undefined;
     try {
-      file = await provider.getFile({ repo: candidate.repo, path, ref: requestedRef });
+      const request = { repo: candidate.repo, path, ref: requestedRef };
+      file = await provider.getFile(request);
+      options.onFileRead?.(file, request);
       fileProvider = file.provider;
       if (file.unavailableReason || file.readStatus === "unavailable") {
         observations.push(observation(candidate, path, file, file.content, "unavailable", nextSequence(), now, pinnedRevision));

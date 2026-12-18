@@ -6,6 +6,7 @@ import type {
 } from "../schemas/index.js";
 import type {
   CapabilityResult,
+  CitationEvidenceAnchor,
   EvidenceProvider,
   ExplainInput,
   ExplainOutput,
@@ -16,6 +17,7 @@ import { candidateShell } from "./EvidenceProvider.js";
 import { collectEvidence } from "../core/collectEvidence.js";
 import { downgradeImportedAnchor, EVIDENCE_POLICY_VERSION } from "../core/evidencePolicy.js";
 import { applyFreshnessPolicy } from "./DeepWikiExplainer.js";
+import { createProviderFileSnapshot, isFullCommitSha, verifyAnchorsAgainstSnapshots, type VerifiedFileSnapshot } from "../core/citations/verifyCitations.js";
 import { selectSourceReads } from "../core/sourceSelection.js";
 
 export interface HybridRepoExplainerConfig {
@@ -68,13 +70,34 @@ export class HybridRepoExplainer implements RepoExplainer {
     const warnings: string[] = [];
     const repo = input.repo.repo;
 
-    const candidate = await this.buildCandidate(input.repo, input.feature);
-    const { anchors, observations, warnings: evidenceWarnings } = await collectEvidence(
+    const resolved = await this.buildCandidate(input.repo, input.feature);
+    const candidate = input.repo.ref ? { ...resolved, defaultBranch: input.repo.ref } : resolved;
+    const snapshots: VerifiedFileSnapshot[] = [];
+    const { anchors: collected, observations, warnings: evidenceWarnings } = await collectEvidence(
       this.config.provider,
       input.feature,
       candidate,
       this.now,
+      {
+        onFileRead(file, request) {
+          if (!isFullCommitSha(request.ref) || file.resolvedRevision?.toLowerCase() !== request.ref.toLowerCase() ||
+              file.repo !== request.repo || file.path !== request.path || (file.startLine ?? 1) !== 1 ||
+              (file.offsetStart ?? 0) !== 0 || file.truncationNotice) return;
+          const snapshot = createProviderFileSnapshot(file);
+          if (snapshot) snapshots.push(snapshot);
+        },
+      },
     );
+    const checked = verifyAnchorsAgainstSnapshots(collected, snapshots).verifiedAnchors;
+    const anchors = checked.map((anchor, index) => {
+      // Synthetic fixture excerpts remain visible as quotations in legacy mock reports.
+      const original = collected[index]!;
+      return original.provider === "mock" && !anchor.verified
+        ? { ...anchor, supportMethod: original.supportMethod }
+        : anchor;
+    });
+    const candidateAnchors = candidate.candidateSignals.flatMap((signal) => signal.evidence ?? []);
+    anchors.push(...verifyAnchorsAgainstSnapshots(candidateAnchors, snapshots).verifiedAnchors);
     warnings.push(...evidenceWarnings);
 
     if (!this.config.explainer) {
@@ -110,8 +133,9 @@ export class HybridRepoExplainer implements RepoExplainer {
       return this.fallback(input, anchors, observations, warnings, capability);
     }
 
+    anchors.push(...verifyAnchorsAgainstSnapshots(enriched.anchors ?? [], snapshots).verifiedAnchors);
     const answers = enriched.answers.map((answer) =>
-      verifyAnswerAgainstAnchors(answer, input.feature, anchors),
+      verifyAnswerAgainstAnchors(answer, input.feature, anchors, snapshots),
     );
     const verifiedCount = answers.filter((a) => a.verified).length;
     warnings.push(...enriched.warnings.filter((w) => !w.includes("unverified enrichment")));
@@ -228,14 +252,15 @@ export class HybridRepoExplainer implements RepoExplainer {
  */
 export function verifyAnswerAgainstAnchors(
   answer: RepoQuestionAnswer,
-  spec: FeatureSpec,
-  anchors: EvidenceAnchor[],
-): RepoQuestionAnswer {
-  void spec;
-  void anchors;
+  _spec: FeatureSpec,
+  _anchors: EvidenceAnchor[],
+  snapshots?: readonly VerifiedFileSnapshot[],
+): RepoQuestionAnswer & { evidence: CitationEvidenceAnchor[] } {
   return {
     ...answer,
-    evidence: answer.evidence.map(downgradeImportedAnchor),
+    evidence: snapshots
+      ? verifyAnchorsAgainstSnapshots(answer.evidence, snapshots).verifiedAnchors
+      : answer.evidence.map(downgradeImportedAnchor),
     verified: false,
     confidence: Math.min(answer.confidence, 0.5),
   };

@@ -88,9 +88,10 @@ export class CachedEvidenceProvider implements EvidenceProvider {
     return this.provider.searchCapabilities();
   }
 
-  searchCode(probes: SearchProbe[]) {
-    return this.cacheSearch("code_search", probes, probes.map(({ query }) => query),
-      () => this.provider.searchCode(probes), Math.max(1, probes.length),
+  searchCode(probes: SearchProbe[], options?: { limit?: number }) {
+    const key = options?.limit === undefined ? probes : { probes, limit: options.limit };
+    return this.cacheSearch("code_search", key, probes.map(({ query }) => query),
+      () => this.provider.searchCode(probes, options), Math.max(1, probes.length),
       (rows) => rows.map(({ raw, ...result }) => result));
   }
 

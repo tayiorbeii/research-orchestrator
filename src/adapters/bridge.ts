@@ -1,3 +1,5 @@
+import { GhGitHubEvidenceProvider } from "./github-gh/GhGitHubEvidenceProvider.js";
+import { createGhRunner, hasGhAuth } from "./github-gh/ghRunner.js";
 import { isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -177,18 +179,20 @@ export async function resolveOctocodeProvider(
   return provider;
 }
 
-/**
- * Revision pinning for Octocode runs, composed from the GitHub REST provider.
- * The token lookup (env or `gh auth token`) happens on first use, and an
- * unconfigured GitHub provider answers with an unavailable reason rather than
- * throwing, so a run without a token still proceeds — on a moving ref, which
- * every assessment then says so.
- */
+/** Resolve pinned revisions through configured GitHub evidence when Octocode has no revision data. */
 export function githubRevisionResolver(config: { github?: GitHubEvidenceProvider } = {}): (input: RepoRef) => Promise<RevisionResolution> {
-  let github: GitHubEvidenceProvider | undefined = config.github;
+  const resolve = async () => {
+    const rest = config.github ?? new GitHubEvidenceProvider();
+    if (rest.configured) return rest;
+    if (config.github) return undefined;
+    const runner = createGhRunner();
+    return await hasGhAuth(runner, true) ? new GhGitHubEvidenceProvider({ runner }) : undefined;
+  };
+  let provider: ReturnType<typeof resolve> | undefined;
   return async (input) => {
-    github ??= new GitHubEvidenceProvider();
-    if (!github.configured) return { unavailableReason: "No GitHub token is available to pin the revision (run `gh auth login` or set GITHUB_TOKEN)." };
+    provider ??= resolve();
+    const github = await provider;
+    if (!github) return { unavailableReason: "No GitHub token or authenticated GitHub CLI is available to pin the revision (run `gh auth login` or set GITHUB_TOKEN)." };
     let ref = input.ref;
     if (!ref) {
       // Search metadata seldom names the default branch; one metadata call does.

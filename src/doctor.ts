@@ -52,25 +52,25 @@ function checkGhCli(): { status: string; authenticated: boolean } {
   };
 }
 
-export async function runDoctor(file: ReturnType<typeof loadKitEnv>): Promise<boolean> {
-  console.log(`Node ${process.versions.node} | dist/cli.js loaded | .env: ${file}`);
+export async function inspectDoctor(file: ReturnType<typeof loadKitEnv>, log: (line: string) => void): Promise<boolean> {
+  log(`Node ${process.versions.node} | dist/cli.js loaded | .env: ${file}`);
   if (Number(process.versions.node.split(".")[0]) < 24) {
-    console.log("Node 24+ required.");
+    log("Node 24+ required.");
     return false;
   }
   try {
     await import("node:sqlite");
-    console.log("SQLite: node:sqlite ready");
+    log("SQLite: node:sqlite ready");
   } catch (error) {
-    console.log(`SQLite: node:sqlite unavailable (${error instanceof Error ? error.message : "import failed"})`);
+    log(`SQLite: node:sqlite unavailable (${error instanceof Error ? error.message : "import failed"})`);
     return false;
   }
 
   const gh = checkGhCli();
-  console.log(`gh CLI: ${gh.status}`);
+  log(`gh CLI: ${gh.status}`);
   let auth = "missing (gh auth or GITHUB_TOKEN/GH_TOKEN required)";
   if (process.env.GITHUB_TOKEN?.trim() || process.env.GH_TOKEN?.trim()) {
-    const github = new GitHubEvidenceProvider();
+    const github = new GitHubEvidenceProvider({ getGhToken: () => undefined });
     try {
       await github.checkAuth();
       auth = "ready";
@@ -82,13 +82,17 @@ export async function runDoctor(file: ReturnType<typeof loadKitEnv>): Promise<bo
   }
   const bridge = auth === "ready" ? await checkOctocode() : "skipped (GitHub auth unavailable)";
   const mode = bridge === "ready" ? "octocode" : auth === "ready" ? "github" : "manual";
-  console.log(`GitHub auth: ${auth}\nOctocode: ${bridge}\nRecommended mode: ${mode}`);
+  log(`GitHub auth: ${auth}\nOctocode: ${bridge}\nRecommended mode: ${mode}`);
   if (mode === "manual") {
-    console.log("Next: verify at primary sources manually. No live query is ready. Mock output is synthetic.");
+    log("Next: verify at primary sources manually. No live query is ready. Mock output is synthetic.");
     return false;
   }
   const cli = "node '" + resolve(kitRoot, "dist/cli.js").replaceAll("'", "'\\''") + "'";
-  console.log(`Next (after writing req.json): ${cli} plan --request req.json --out brief.json`);
-  console.log(`Only when ready: ${cli} find --brief brief.json --out docs/research/${mode} --mode ${mode}`);
+  log(`Next (after writing req.json): ${cli} plan --request req.json --out brief.json`);
+  log(`Only when ready: ${cli} find --brief brief.json --out docs/research/${mode} --mode ${mode}`);
   return true;
+}
+
+export function runDoctor(file: ReturnType<typeof loadKitEnv>): Promise<boolean> {
+  return inspectDoctor(file, (line) => console.log(line));
 }

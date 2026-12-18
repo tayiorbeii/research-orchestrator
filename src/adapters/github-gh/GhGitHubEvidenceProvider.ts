@@ -1,3 +1,4 @@
+import { repoVisibility } from "../githubVisibility.js";
 import { Layer } from "effect";
 import { ResearchError } from "../../core/errors.js";
 import {
@@ -116,12 +117,12 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
     };
   }
 
-  async searchCode(probes: SearchProbe[]): Promise<NormalizedSearchResult[]> {
+  async searchCode(probes: SearchProbe[], options?: { limit?: number }): Promise<NormalizedSearchResult[]> {
     const results: NormalizedSearchResult[] = [];
     for (const probe of probes) {
       if (probe.kind === "repo_search") continue;
       const hits = await this.api.search<CodeHit, Omit<NormalizedSearchResult, "probeId">>(
-        "search/code", probe.query.trim(), 30, {
+        "search/code", probe.query.trim(), limitResults(options?.limit, 30), {
           resource: "code_search",
           accept: TEXT_MATCH,
           isPublic: (item) => isPublicRepo(item.repository),
@@ -356,14 +357,6 @@ function decodeBlob(frame: HttpFrame, sha: string): Buffer {
     }
   }
   return frame.body;
-}
-
-function repoVisibility(repo?: { private?: boolean; visibility?: string }): "public" | "private" | "internal" | undefined {
-  if (!repo) return undefined;
-  if (repo.visibility === "internal") return "internal";
-  if (repo.private === true || repo.visibility === "private") return "private";
-  if (repo.private === false && (repo.visibility === undefined || repo.visibility === "public")) return "public";
-  return undefined;
 }
 
 function isPublicRepo(repo?: { private?: boolean; visibility?: string }): boolean {

@@ -31,7 +31,6 @@ export interface SqliteCacheStoreOptions extends ResearchDbOptions {
 
 export interface SqliteCacheClearOptions extends CacheClearOptions {
   readonly includeValidators?: boolean;
-  readonly includeQuota?: boolean;
 }
 
 export interface SqliteSearchOptions extends SearchCachePutOptions {
@@ -202,6 +201,7 @@ export class SqliteCacheStore implements CacheStore {
     return sqliteEffect(() => {
       const { db } = this.handle;
       withImmediateTransaction(db, () => {
+        if (options.includeQuota) db.exec("DELETE FROM quota_buckets");
         if (options.repo !== undefined) {
           const repo = redactCacheText(options.repo);
           db.prepare("DELETE FROM public_blobs WHERE repo = ?").run(repo);
@@ -210,7 +210,6 @@ export class SqliteCacheStore implements CacheStore {
         }
         db.exec("DELETE FROM search_cache; DELETE FROM public_blobs");
         if (options.includeValidators !== false) db.exec("DELETE FROM http_validators");
-        if (options.includeQuota) db.exec("DELETE FROM quota_buckets");
       });
       for (const digest of this.casDigests()) this.removeOrphan(digest);
       if (options.repo === undefined) db.exec("PRAGMA wal_checkpoint(TRUNCATE)");

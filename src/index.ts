@@ -65,3 +65,5 @@ export { explainRepoPattern } from "./mcp/tools/explainRepoPattern.js";
 export { writePlanArtifact } from "./mcp/tools/writePlanArtifact.js";
 export { runEval, completenessScore } from "./eval/runEval.js";
 export { BENCHMARK_TASKS } from "./eval/benchmarkTasks.js";
+export * from "./core/contracts/index.js";
+export * from "./surfaces/index.js";

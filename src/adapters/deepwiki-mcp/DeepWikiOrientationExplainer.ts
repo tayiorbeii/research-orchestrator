@@ -97,14 +97,14 @@ function excerptForQuestion(question: string, sections: ReturnType<typeof wikiSe
 export class DeepWikiOrientationExplainer implements RepoExplainer {
   constructor(private readonly options: DeepWikiOrientationOptions = {}) {}
 
-  private clientFor(repo: DeepWikiRepoRef): { client: DeepWikiMcpClient; args: DeepWikiCallToolArgs } {
+  private clientFor(repo: DeepWikiRepoRef, allowPrivate = this.options.allowPrivate): { client: DeepWikiMcpClient; args: DeepWikiCallToolArgs } {
     let checked: Promise<DeepWikiRepoVisibility> | undefined;
     const getVisibility = this.options.getVisibility;
     return {
       client: new DeepWikiMcpClient({
         endpoint: this.options.endpoint,
         timeoutMs: this.options.timeoutMs,
-        allowPrivate: this.options.allowPrivate,
+        allowPrivate,
         getVisibility: getVisibility
           ? (repoName) => {
               checked ??= Promise.resolve(getVisibility(repoName === repo.repo ? repo : { repo: repoName }));
@@ -134,7 +134,7 @@ export class DeepWikiOrientationExplainer implements RepoExplainer {
   }
 
   async explain(input: ExplainInput & { repo: DeepWikiRepoRef }): Promise<DeepWikiOrientationOutput> {
-    const { client, args } = this.clientFor(input.repo);
+    const { client, args } = this.clientFor(input.repo, input.allowPrivate);
     try {
       const structure = textBlocks(await client.callTool("read_wiki_structure", args));
       const contents = textBlocks(await client.callTool("read_wiki_contents", args));

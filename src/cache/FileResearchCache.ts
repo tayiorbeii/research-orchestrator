@@ -10,6 +10,9 @@ import {
   downgradeImportedAnchor,
   downgradeImportedScore,
 } from "../core/evidencePolicy.js";
+import { ResearchCacheReadError } from "../core/ports/ResearchRuntime.js";
+
+export { ResearchCacheReadError } from "../core/ports/ResearchRuntime.js";
 
 /**
  * File-based research-run cache (docs/01_architecture.md §9).
@@ -170,13 +173,6 @@ export class FileResearchCache {
 
   async clear(): Promise<void> {
     await rm(this.rootDir, { recursive: true, force: true });
-  }
-}
-
-export class ResearchCacheReadError extends Error {
-  constructor(readonly code: "not_found" | "corrupt_json" | "unknown_schema_version", message: string) {
-    super(message);
-    this.name = "ResearchCacheReadError";
   }
 }
 
