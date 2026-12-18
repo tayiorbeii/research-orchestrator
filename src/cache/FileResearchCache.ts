@@ -231,16 +231,19 @@ export class FileResearchCache {
             evidencePolicyVersion: currentExplanation
               ? explanation.evidencePolicyVersion
               : LEGACY_EVIDENCE_POLICY_VERSION,
-            answers: explanation.answers.map((answer) => ({
-              ...answer,
-              verified: false,
-              confidence: currentExplanation ? answer.confidence : Math.min(answer.confidence, 0.5),
-              evidence: answer.evidence.map((anchor) =>
-                currentExplanation && anchor.evidencePolicyVersion === EVIDENCE_POLICY_VERSION
-                  ? anchor
-                  : downgradeImportedAnchor(anchor),
-              ),
-            })),
+            answers: explanation.answers.map((answer) => {
+              const { confidence, ...rest } = answer;
+              return {
+                ...rest,
+                verified: false,
+                ...(confidence !== undefined ? { confidence: currentExplanation ? confidence : Math.min(confidence, 0.5) } : {}),
+                evidence: answer.evidence.map((anchor) =>
+                  currentExplanation && anchor.evidencePolicyVersion === EVIDENCE_POLICY_VERSION
+                    ? anchor
+                    : downgradeImportedAnchor(anchor),
+                ),
+              };
+            }),
             implementationMap: {
               ...explanation.implementationMap,
               files: explanation.implementationMap.files.map((file) => ({

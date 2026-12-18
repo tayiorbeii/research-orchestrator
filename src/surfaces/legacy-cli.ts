@@ -65,7 +65,6 @@ artifacts options:
 
 environment:
   (the kit's own .env is auto-loaded from the kit root; explicit env vars win)
-  RESEARCH_DEEPWIKI_BRIDGE   Module exporting askQuestion(repo, question); enables DeepWiki enrichment
   GITHUB_TOKEN/GH_TOKEN      Or gh auth login; enables live GitHub providers
 
 Examples:

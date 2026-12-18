@@ -3,17 +3,21 @@ import { ResearchError } from "../../core/errors.js";
 const PROTOCOL_VERSION = "2025-03-26";
 
 export type DeepWikiReadTool = "read_wiki_structure" | "read_wiki_contents";
+export type DeepWikiQuestionTool = "ask_question" | "ask_wiki_question";
+export type DeepWikiTool = DeepWikiReadTool | DeepWikiQuestionTool;
 export type DeepWikiRepoVisibility = "public" | "private" | "unknown";
 
 export interface DeepWikiMcpClientOptions {
   endpoint?: string;
   timeoutMs?: number;
+  questionTimeoutMs?: number;
   allowPrivate?: boolean;
   getVisibility?: (repoName: string) => DeepWikiRepoVisibility | Promise<DeepWikiRepoVisibility>;
 }
 
 export interface DeepWikiCallToolArgs {
   repoName: string;
+  question?: string;
   visibility?: DeepWikiRepoVisibility;
   private?: boolean;
 }
@@ -26,6 +30,42 @@ class DeepWikiHttpError extends ResearchError {
   constructor(readonly status: number, method: string) {
     super("deepwiki_unavailable", `DeepWiki MCP HTTP ${status} for ${method}.`);
   }
+}
+
+class DeepWikiUnsupportedToolError extends ResearchError {
+  constructor(message: string) {
+    super("deepwiki_unavailable", message);
+  }
+}
+
+function isQuestionTool(name: string): name is DeepWikiQuestionTool {
+  return name === "ask_question" || name === "ask_wiki_question";
+}
+
+function isAllowedTool(name: string): name is DeepWikiTool {
+  return name === "read_wiki_structure" || name === "read_wiki_contents" || isQuestionTool(name);
+}
+
+function isUnknownToolMessage(text: string): boolean {
+  return /\b(?:unknown tool|unsupported tool|no such tool|method not found|tool(?:\s+['"`]?[\w-]+['"`]?)?\s+(?:not found|is not supported|not supported|does not exist))\b/i.test(
+    text,
+  );
+}
+
+function errorTextFromToolResult(result: Record<string, unknown>): string {
+  const parts: string[] = [];
+  if (Array.isArray(result.content)) {
+    for (const item of result.content) {
+      if (isRecord(item) && item.type === "text" && typeof item.text === "string" && item.text.trim()) {
+        parts.push(item.text);
+      }
+    }
+  }
+  if (typeof result.message === "string" && result.message.trim()) parts.push(result.message);
+  if (isRecord(result.structuredContent) && typeof result.structuredContent.error === "string" && result.structuredContent.error.trim()) {
+    parts.push(result.structuredContent.error);
+  }
+  return parts.join(" ");
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -81,6 +121,7 @@ async function readSse(response: Response, id: number): Promise<Record<string, u
 export class DeepWikiMcpClient {
   private readonly endpoint: string;
   private readonly timeoutMs: number;
+  private readonly questionTimeoutMs: number;
   private readonly allowPrivate: boolean;
   private readonly getVisibility?: (repoName: string) => DeepWikiRepoVisibility | Promise<DeepWikiRepoVisibility>;
   private nextId = 0;
@@ -91,6 +132,7 @@ export class DeepWikiMcpClient {
   constructor(options: DeepWikiMcpClientOptions = {}) {
     this.endpoint = options.endpoint ?? "https://mcp.deepwiki.com/mcp";
     this.timeoutMs = options.timeoutMs ?? 15_000;
+    this.questionTimeoutMs = options.questionTimeoutMs ?? (options.timeoutMs !== undefined ? options.timeoutMs : 60_000);
     this.allowPrivate = options.allowPrivate ?? false;
     this.getVisibility = options.getVisibility;
   }
@@ -125,7 +167,7 @@ export class DeepWikiMcpClient {
     );
   }
 
-  private async post(method: string, params?: object, notification = false): Promise<unknown> {
+  private async post(method: string, params?: object, notification = false, timeoutMs = this.timeoutMs): Promise<unknown> {
     const id = notification ? undefined : ++this.nextId;
     try {
       const response = await fetch(this.endpoint, {
@@ -133,7 +175,7 @@ export class DeepWikiMcpClient {
         redirect: "error",
         headers: this.headers(),
         body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
-        signal: AbortSignal.timeout(this.timeoutMs),
+        signal: AbortSignal.timeout(timeoutMs),
       });
       if (!response.ok) {
         void response.body?.cancel().catch(() => undefined);
@@ -156,8 +198,14 @@ export class DeepWikiMcpClient {
       const reply = findReply(rawReply, id);
       if (!reply) throw unavailable(`DeepWiki MCP returned no matching reply for ${method}.`);
       if (Object.hasOwn(reply, "error")) {
-        const code = isRecord(reply.error) && typeof reply.error.code === "number" ? ` ${reply.error.code}` : "";
-        throw unavailable(`DeepWiki MCP JSON-RPC error${code} for ${method}.`);
+        const errCode = isRecord(reply.error) && typeof reply.error.code === "number" ? reply.error.code : undefined;
+        const errMessage = isRecord(reply.error) && typeof reply.error.message === "string" ? reply.error.message : "";
+        const codeSuffix = errCode !== undefined ? ` ${errCode}` : "";
+        const message = `DeepWiki MCP JSON-RPC error${codeSuffix} for ${method}.`;
+        if (errCode === -32601 || (errCode === -32602 && isUnknownToolMessage(errMessage))) {
+          throw new DeepWikiUnsupportedToolError(message);
+        }
+        throw unavailable(message);
       }
       return reply.result;
     } catch (error) {
@@ -195,18 +243,24 @@ export class DeepWikiMcpClient {
     return this.initialization;
   }
 
-  async callTool(name: DeepWikiReadTool, args: DeepWikiCallToolArgs): Promise<unknown> {
-    if (name !== "read_wiki_structure" && name !== "read_wiki_contents") {
-      throw new ResearchError("access_denied", "DeepWiki MCP permits only wiki structure and contents reads.");
+  async callTool(name: DeepWikiTool, args: DeepWikiCallToolArgs): Promise<unknown> {
+    if (!isAllowedTool(name)) {
+      throw new ResearchError("access_denied", "DeepWiki MCP permits only wiki reads and question tools.");
     }
     if (this.closing) throw unavailable("DeepWiki MCP client is closed.");
     await this.checkRepoAccess(args);
+    const questionTool = isQuestionTool(name);
+    if (questionTool && (typeof args.question !== "string" || args.question.trim().length === 0)) {
+      throw new ResearchError("invalid_request", `DeepWiki MCP tool ${name} requires a non-empty question.`, { recoverable: false });
+    }
     await this.ensureInitialized();
     const session = this.sessionId;
-    const params = { name, arguments: { repoName: args.repoName } };
+    const wireArgs = questionTool ? { repoName: args.repoName, question: args.question! } : { repoName: args.repoName };
+    const params = { name, arguments: wireArgs };
+    const callTimeoutMs = questionTool ? this.questionTimeoutMs : this.timeoutMs;
     let result: unknown;
     try {
-      result = await this.post("tools/call", params);
+      result = await this.post("tools/call", params, false, callTimeoutMs);
     } catch (error) {
       if (!session || this.closing || !(error instanceof DeepWikiHttpError) || error.status !== 404) throw error;
       if (this.sessionId === session) {
@@ -215,12 +269,32 @@ export class DeepWikiMcpClient {
       } else {
         await this.ensureInitialized();
       }
-      result = await this.post("tools/call", params);
+      result = await this.post("tools/call", params, false, callTimeoutMs);
     }
     if (isRecord(result) && result.isError === true) {
-      throw unavailable(`DeepWiki MCP tool ${name} reported an error.`);
+      const message = `DeepWiki MCP tool ${name} reported an error.`;
+      if (isUnknownToolMessage(errorTextFromToolResult(result))) {
+        throw new DeepWikiUnsupportedToolError(message);
+      }
+      throw unavailable(message);
     }
     return result;
+  }
+
+  /**
+   * Ask a repository question via DeepWiki MCP. Prefers `ask_question` and
+   * falls back to `ask_wiki_question` only when the server reports that the
+   * tool is unsupported or not found.
+   */
+  async askQuestion(args: DeepWikiCallToolArgs & { question: string }): Promise<unknown> {
+    try {
+      return await this.callTool("ask_question", args);
+    } catch (error) {
+      if (error instanceof DeepWikiUnsupportedToolError) {
+        return await this.callTool("ask_wiki_question", args);
+      }
+      throw error;
+    }
   }
 
   close(): Promise<void> {

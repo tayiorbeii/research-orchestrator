@@ -5,8 +5,8 @@ import { extractPattern } from "../../core/extractPattern.js";
 import { scoreCandidate } from "../../core/scoreCandidate.js";
 import { MockEvidenceProvider } from "../../adapters/MockEvidenceProvider.js";
 import { HybridRepoExplainer } from "../../adapters/HybridRepoExplainer.js";
-import { candidateShell, type ExplainOutput } from "../../adapters/EvidenceProvider.js";
-import { resolveDeepWikiExplainer } from "../../adapters/bridge.js";
+import { candidateShell, type ExplainOutput, type RepoExplainer } from "../../adapters/EvidenceProvider.js";
+import { DeepWikiOrientationExplainer } from "../../adapters/deepwiki-mcp/index.js";
 import { EVIDENCE_POLICY_VERSION, RESEARCH_RUN_V2_EVIDENCE_POLICY_VERSION } from "../../core/evidencePolicy.js";
 import { FileResearchCache } from "../../cache/FileResearchCache.js";
 import { inferRepoVisibility, trackRepoVisibility } from "../../core/ports/ResearchRuntime.js";
@@ -29,13 +29,17 @@ export const explainRepoPatternInputSchema = mutableStruct({
 });
 export type ExplainRepoPatternInput = Schema.Schema.Type<typeof explainRepoPatternInputSchema>;
 
+export interface ExplainRepoPatternOptions extends LiveLayerOptions {
+  deepwikiExplainer?: RepoExplainer;
+}
+
 /**
  * research.explainRepoPattern — answer implementation questions for selected
- * repos through the hybrid flow (docs/05): DeepWiki enrichment (when a bridge
- * is configured), while every free-form answer remains unverified. Read
+ * repos through the hybrid flow (docs/05): DeepWiki MCP orientation for
+ * confirmed public repos, while every free-form answer remains unverified. Read
  * excerpts support only narrow statements about what a source says.
  */
-export async function explainRepoPattern(input: unknown, options: LiveLayerOptions = {}) {
+export async function explainRepoPattern(input: unknown, options: ExplainRepoPatternOptions = {}) {
   const parsed = decodeStrictSync(explainRepoPatternInputSchema, input);
   const warnings: string[] = [];
   const explanations: RepoPatternExplanation[] = [];
@@ -50,33 +54,28 @@ export async function explainRepoPattern(input: unknown, options: LiveLayerOptio
     const rawProvider = managed.provider;
     const { provider, visibility } = trackRepoVisibility(rawProvider);
 
-    const deepwiki = await resolveDeepWikiExplainer({
-      config: {
-        getVisibility: async (ref) => {
-          try {
-            const meta = await provider.getRepoMetadata({ repo: ref.repo });
-            return inferRepoVisibility(meta);
-          } catch {
-            return "unknown";
-          }
-        },
-      },
-    });
-    const wantDeepWiki = parsed.preferDeepWiki ?? deepwiki.configured;
-    if (parsed.preferDeepWiki && !deepwiki.configured) {
-      warnings.push(
-        "DeepWiki bridge not configured; using the exact-evidence fallback. " +
-          "Set RESEARCH_DEEPWIKI_BRIDGE or call setDeepWikiAskQuestion() to enable enrichment.",
-      );
-    }
-    const useDeepWiki = wantDeepWiki && deepwiki.configured;
+    const useDeepWiki = parsed.preferDeepWiki !== false && (Boolean(options.deepwikiExplainer) || mode !== "mock");
+    const deepwiki: RepoExplainer | undefined = useDeepWiki
+      ? (options.deepwikiExplainer ??
+        new DeepWikiOrientationExplainer({
+          getVisibility: async (ref) => {
+            try {
+              const meta = await provider.getRepoMetadata({ repo: ref.repo });
+              const inferred = inferRepoVisibility(meta);
+              return inferred === "internal" ? "private" : inferred;
+            } catch {
+              return "unknown";
+            }
+          },
+        }))
+      : undefined;
 
     const mockCandidates =
       rawProvider instanceof MockEvidenceProvider ? await rawProvider.getCandidates() : [];
 
     const hybrid = new HybridRepoExplainer({
       provider,
-      explainer: useDeepWiki ? deepwiki : undefined,
+      explainer: deepwiki,
       fallbackWhenStale: parsed.fallbackToExactEvidence !== false,
       maxAgeDays: parsed.freshnessPolicy?.maxAgeDays,
       maxFiles: parsed.maxFiles,
@@ -124,7 +123,14 @@ export async function explainRepoPattern(input: unknown, options: LiveLayerOptio
                 },
               }
             : {}),
-          answers: out.answers.map((answer) => ({ ...answer, verified: false, confidence: Math.min(answer.confidence, 0.5) })),
+          answers: out.answers.map((answer) => {
+            const { confidence, ...rest } = answer;
+            return {
+              ...rest,
+              verified: false,
+              ...(confidence !== undefined ? { confidence: Math.min(confidence, 0.5) } : {}),
+            };
+          }),
           implementationMap: pattern.implementationMap,
           warnings: scored.missingProof.map((message) => `missingProof: ${message}`),
         };

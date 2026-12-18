@@ -107,7 +107,7 @@
             "type": "array",
             "items": {
               "type": "object",
-              "required": ["question", "answer", "evidence", "confidence", "verified"],
+              "required": ["question", "answer", "evidence", "verified"],
               "properties": {
                 "question": { "type": "string" },
                 "answer": { "type": "string" },

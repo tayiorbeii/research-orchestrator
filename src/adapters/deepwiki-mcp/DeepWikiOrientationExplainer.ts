@@ -1,6 +1,6 @@
 import { Layer } from "effect";
 import { ResearchError } from "../../core/errors.js";
-import type { RepoRef } from "../../core/ports/EvidenceProvider.js";
+import type { CitationEvidenceAnchor, RepoRef } from "../../core/ports/EvidenceProvider.js";
 import {
   RepoExplainerPort,
   type CapabilityResult,
@@ -8,6 +8,7 @@ import {
   type ExplainOutput,
   type RepoExplainer,
 } from "../../core/ports/RepoExplainer.js";
+import type { RepoQuestionAnswer } from "../../schemas/index.js";
 import {
   DeepWikiMcpClient,
   type DeepWikiCallToolArgs,
@@ -23,27 +24,152 @@ export interface DeepWikiOrientationOptions extends Omit<DeepWikiMcpClientOption
   now?: () => Date;
 }
 
-export type DeepWikiOrientationOutput = ExplainOutput & {
-  answers: Array<ExplainOutput["answers"][number] & { retrievedAt: string }>;
+export type DeepWikiContext = {
+  available: boolean;
+  structureSummary?: string;
+  excerpt?: string;
+};
+
+export type DeepWikiEvidenceStatus = "attached" | "none";
+
+export type DeepWikiOrientationAnswer = Omit<RepoQuestionAnswer, "confidence" | "evidence"> & {
+  source: "deepwiki";
+  evidence: CitationEvidenceAnchor[];
+  evidenceStatus: DeepWikiEvidenceStatus;
+  evidenceNote: string;
+  verified: false;
+  retrievedAt: string;
+  confidence?: never;
+};
+
+export type DeepWikiOrientationOutput = Omit<ExplainOutput, "answers" | "freshness"> & {
+  provider: "deepwiki";
+  source: "deepwiki";
+  verified: false;
+  wikiContext: DeepWikiContext;
+  evidenceStatus: DeepWikiEvidenceStatus;
+  evidenceNote: string;
+  verificationGuidance: string;
+  answers: DeepWikiOrientationAnswer[];
   freshness: CapabilityResult & { retrievedAt: string; indexedCommit: undefined };
 };
 
 const STOP_WORDS = new Set(
   "a an and are can does do for how i in is it of or the this to what when where which with you".split(" "),
 );
-const ORIENTATION_WARNING = "DeepWiki provides unverified orientation. Check excerpts against pinned source before using them as evidence.";
+const NO_EVIDENCE_NOTE = "DeepWiki returned no structured source evidence for this answer.";
+const VERIFICATION_GUIDANCE =
+  "Verify DeepWiki claims against pinned GitHub source anchors using gh.searchCode, gh.getTree, and gh.getFile at a 40-character commit SHA, or run research.find with a structured brief.";
+const MAX_STRUCTURE_SUMMARY_CHARS = 1200;
+
+function orientationWarning(evidenceStatus: DeepWikiEvidenceStatus): string {
+  const evidenceSummary =
+    evidenceStatus === "attached"
+      ? "DeepWiki returned candidate citations only (unverified)."
+      : "DeepWiki returned no structured source evidence.";
+  return `DeepWiki orientation is DeepWiki-sourced and unverified. ${evidenceSummary} ${VERIFICATION_GUIDANCE}`;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
 
 function terms(text: string): Set<string> {
   return new Set(text.toLowerCase().match(/[\p{L}\p{N}_]+/gu)?.filter((word) => !STOP_WORDS.has(word)));
 }
 
-function textBlocks(result: unknown): string[] {
-  if (typeof result !== "object" || result === null || !("content" in result) || !Array.isArray(result.content)) {
-    return [];
+function extractToolTexts(result: unknown): string[] {
+  if (!isRecord(result)) return [];
+  const structured = result.structuredContent;
+  if (typeof structured === "string" && structured.trim()) return [structured];
+  if (isRecord(structured)) {
+    for (const key of ["result", "answer", "text"] as const) {
+      const candidate = structured[key];
+      if (typeof candidate === "string" && candidate.trim()) return [candidate];
+    }
   }
+  if (!Array.isArray(result.content)) return [];
   return result.content.flatMap((item: unknown) =>
-    typeof item === "object" && item !== null && "type" in item && item.type === "text" &&
-    "text" in item && typeof item.text === "string" && item.text.trim() ? [item.text] : []);
+    isRecord(item) && item.type === "text" && typeof item.text === "string" && item.text.trim()
+      ? [item.text]
+      : [],
+  );
+}
+
+function isValidRelativeRepoPath(rawPath: string): boolean {
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.startsWith("/") || trimmed.includes("\\")) return false;
+  return trimmed.split("/").every((part) => part !== "" && part !== "." && part !== "..");
+}
+
+function isValidRepoSlug(rawRepo: string): boolean {
+  return /^[\w.-]+\/[\w.-]+$/.test(rawRepo) && !rawRepo.split("/").some((part) => part === "." || part === "..");
+}
+
+function firstNonEmptyString(...values: unknown[]): string | undefined {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return undefined;
+}
+
+function extractStructuredCitations(
+  result: unknown,
+  defaultRepo: string,
+  questionIndex: number,
+): CitationEvidenceAnchor[] {
+  if (!isRecord(result)) return [];
+  const containers: Record<string, unknown>[] = [];
+  if (isRecord(result.structuredContent)) containers.push(result.structuredContent);
+  containers.push(result);
+
+  const anchors: CitationEvidenceAnchor[] = [];
+  const seen = new Set<string>();
+  for (const container of containers) {
+    for (const key of ["citations", "evidence", "sources"] as const) {
+      const list = container[key];
+      if (!Array.isArray(list)) continue;
+      for (const entry of list) {
+        if (!isRecord(entry)) continue;
+        const rawPath = firstNonEmptyString(entry.path, entry.filePath, entry.file);
+        if (!rawPath || !isValidRelativeRepoPath(rawPath)) continue;
+        const rawRepo = firstNonEmptyString(entry.repo);
+        const repo = rawRepo && isValidRepoSlug(rawRepo) ? rawRepo : defaultRepo;
+        const ref = firstNonEmptyString(entry.ref, entry.commit, entry.sha);
+        const rawStart = entry.startLine ?? entry.line;
+        const startLine = typeof rawStart === "number" && Number.isInteger(rawStart) && rawStart >= 1 ? rawStart : undefined;
+        const rawEnd = entry.endLine;
+        const endLine =
+          typeof rawEnd === "number" && Number.isInteger(rawEnd) && rawEnd >= (startLine ?? 1)
+            ? rawEnd
+            : undefined;
+        const matchText = firstNonEmptyString(entry.matchText, entry.excerpt, entry.quote, entry.snippet);
+        const rawUrl = firstNonEmptyString(entry.url);
+        const url = rawUrl && /^https?:\/\//i.test(rawUrl) ? rawUrl : undefined;
+        const role = firstNonEmptyString(entry.role) ?? "orientation_citation";
+
+        const dedupKey = `${repo}|${ref ?? ""}|${rawPath}|${startLine ?? ""}|${endLine ?? ""}|${matchText ?? ""}|${url ?? ""}`;
+        if (seen.has(dedupKey)) continue;
+        seen.add(dedupKey);
+
+        anchors.push({
+          id: `deepwiki_citation_q${questionIndex + 1}_${anchors.length + 1}`,
+          provider: "deepwiki",
+          repo,
+          ...(ref ? { ref } : {}),
+          path: rawPath,
+          ...(startLine !== undefined ? { startLine } : {}),
+          ...(endLine !== undefined ? { endLine } : {}),
+          ...(matchText ? { matchText } : {}),
+          ...(url ? { url } : {}),
+          role,
+          proofLevel: "candidate",
+          verified: false,
+        });
+      }
+    }
+  }
+  return anchors;
 }
 
 function wikiSections(blocks: string[]): Array<{ heading: string; text: string }> {
@@ -104,6 +230,7 @@ export class DeepWikiOrientationExplainer implements RepoExplainer {
       client: new DeepWikiMcpClient({
         endpoint: this.options.endpoint,
         timeoutMs: this.options.timeoutMs,
+        questionTimeoutMs: this.options.questionTimeoutMs,
         allowPrivate,
         getVisibility: getVisibility
           ? (repoName) => {
@@ -116,11 +243,28 @@ export class DeepWikiOrientationExplainer implements RepoExplainer {
     };
   }
 
+  private async readContextBestEffort(
+    client: DeepWikiMcpClient,
+    tool: "read_wiki_structure" | "read_wiki_contents",
+    args: DeepWikiCallToolArgs,
+    warnings: string[],
+  ): Promise<string[]> {
+    try {
+      return extractToolTexts(await client.callTool(tool, args));
+    } catch (error) {
+      if (error instanceof ResearchError && error.code === "deepwiki_unavailable") {
+        warnings.push(`DeepWiki ${tool} failed (${error.message}); continuing without that context.`);
+        return [];
+      }
+      throw error;
+    }
+  }
+
   async canExplain(repo: DeepWikiRepoRef): Promise<CapabilityResult> {
     try {
       const { client, args } = this.clientFor(repo);
       try {
-        const structure = textBlocks(await client.callTool("read_wiki_structure", args));
+        const structure = extractToolTexts(await client.callTool("read_wiki_structure", args));
         return structure.length
           ? { provider: "deepwiki", available: true, indexed: true }
           : { provider: "deepwiki", available: false, indexed: false, reason: "DeepWiki returned no wiki structure." };
@@ -136,33 +280,82 @@ export class DeepWikiOrientationExplainer implements RepoExplainer {
   async explain(input: ExplainInput & { repo: DeepWikiRepoRef }): Promise<DeepWikiOrientationOutput> {
     const { client, args } = this.clientFor(input.repo, input.allowPrivate);
     try {
-      const structure = textBlocks(await client.callTool("read_wiki_structure", args));
-      const contents = textBlocks(await client.callTool("read_wiki_contents", args));
+      const contextWarnings: string[] = [];
+      const structure = await this.readContextBestEffort(client, "read_wiki_structure", args, contextWarnings);
+      const contents = await this.readContextBestEffort(client, "read_wiki_contents", args, contextWarnings);
       const sections = wikiSections([...contents, ...structure]);
+      const rawStructure = structure.join("\n\n").trim();
+      const structureSummary = rawStructure
+        ? rawStructure.length > MAX_STRUCTURE_SUMMARY_CHARS
+          ? `${rawStructure.slice(0, MAX_STRUCTURE_SUMMARY_CHARS - 1)}…`
+          : rawStructure
+        : undefined;
+      const contextExcerpt = input.questions.length > 0
+        ? excerptForQuestion(input.questions.join(" "), sections)
+        : undefined;
+      const wikiContext: DeepWikiContext = {
+        available: sections.length > 0,
+        ...(structureSummary ? { structureSummary } : {}),
+        ...(contextExcerpt ? { excerpt: contextExcerpt } : {}),
+      };
+
       const retrievedAt = (this.options.now?.() ?? new Date()).toISOString();
       const stale = input.freshnessPolicy?.requireCommitCheck === true;
-      const warnings = [ORIENTATION_WARNING];
-      if (stale) warnings.push("DeepWiki supplied no indexed commit for the requested freshness check.");
-      const answers = input.questions.map((question) => {
-        const excerpt = excerptForQuestion(question, sections);
-        return {
+      const answers: DeepWikiOrientationAnswer[] = [];
+      let answeredCount = 0;
+
+      for (const [index, question] of input.questions.entries()) {
+        const raw = await client.askQuestion({ ...args, question });
+        const answerTexts = extractToolTexts(raw);
+        const answerText = answerTexts.join("\n\n").trim();
+        if (answerText) answeredCount += 1;
+        else contextWarnings.push(`DeepWiki returned no answer text for question ${index + 1}.`);
+
+        const evidence = extractStructuredCitations(raw, input.repo.repo, index);
+        const answerEvidenceStatus: DeepWikiEvidenceStatus = evidence.length > 0 ? "attached" : "none";
+        const answerEvidenceNote =
+          evidence.length > 0
+            ? `DeepWiki attached ${evidence.length} unverified candidate citation(s); verify against pinned GitHub source before relying on them.`
+            : NO_EVIDENCE_NOTE;
+
+        answers.push({
           question,
-          answer: excerpt ?? "No matching DeepWiki excerpt was found.",
-          confidence: excerpt ? 0.5 : 0,
-          evidence: [],
+          answer: answerText || "DeepWiki returned no answer text for this question.",
+          source: "deepwiki",
+          evidence,
+          evidenceStatus: answerEvidenceStatus,
+          evidenceNote: answerEvidenceNote,
           verified: false,
           retrievedAt,
-        };
-      });
+        });
+      }
+
+      const allEvidence = answers.flatMap((answer) => answer.evidence);
+      const evidenceStatus: DeepWikiEvidenceStatus = allEvidence.length > 0 ? "attached" : "none";
+      const evidenceNote =
+        allEvidence.length > 0
+          ? `DeepWiki attached ${allEvidence.length} unverified candidate citation(s); verify against pinned GitHub source before relying on them.`
+          : NO_EVIDENCE_NOTE;
+      const warnings = [orientationWarning(evidenceStatus), ...contextWarnings];
+      if (stale) warnings.push("DeepWiki supplied no indexed commit for the requested freshness check.");
+
+      const indexed = sections.length > 0 || answeredCount > 0;
       return {
         provider: "deepwiki",
+        source: "deepwiki",
         repo: input.repo.repo,
+        verified: false,
+        wikiContext,
+        evidenceStatus,
+        evidenceNote,
+        verificationGuidance: VERIFICATION_GUIDANCE,
         answers,
         warnings,
+        ...(allEvidence.length > 0 ? { anchors: allEvidence } : {}),
         freshness: {
           provider: "deepwiki",
-          available: sections.length > 0,
-          indexed: sections.length > 0,
+          available: indexed,
+          indexed,
           ...(stale ? { stale } : {}),
           indexedCommit: undefined,
           retrievedAt,

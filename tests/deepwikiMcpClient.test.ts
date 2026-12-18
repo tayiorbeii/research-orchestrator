@@ -1,11 +1,14 @@
 import { createServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { Effect } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   DeepWikiMcpClient,
   DeepWikiOrientationExplainer,
-  type DeepWikiReadTool,
+  makeDeepWikiOrientationLayer,
+  type DeepWikiTool,
 } from "../src/adapters/deepwiki-mcp/index.js";
+import { explainCapability } from "../src/core/contracts/evidence.js";
 import type { ExplainInput } from "../src/core/ports/RepoExplainer.js";
 
 interface Request {
@@ -14,7 +17,7 @@ interface Request {
   protocol: string | string[] | undefined;
   accept: string | undefined;
   contentType: string | undefined;
-  body?: { id?: number; method: string; params?: { name: string; arguments: { repoName: string } } };
+  body?: { id?: number; method: string; params?: { name: string; arguments: { repoName: string; question?: string } } };
 }
 
 const closeServers: Array<() => Promise<void>> = [];
@@ -33,16 +36,19 @@ async function mcpServer(handler: (request: Request, response: ServerResponse) =
       protocol: incoming.headers["mcp-protocol-version"],
       accept: incoming.headers.accept,
       contentType: incoming.headers["content-type"],
-      body: body ? JSON.parse(body) as Request["body"] : undefined,
+      body: body ? (JSON.parse(body) as Request["body"]) : undefined,
     };
     requests.push(request);
     handler(request, response);
   });
   await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
-  closeServers.push(() => new Promise((done, reject) => {
-    server.close((error) => error ? reject(error) : done());
-    server.closeAllConnections();
-  }));
+  closeServers.push(
+    () =>
+      new Promise((done, reject) => {
+        server.close((error) => (error ? reject(error) : done()));
+        server.closeAllConnections();
+      }),
+  );
   const endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`;
   return { endpoint, requests };
 }
@@ -80,13 +86,21 @@ describe("DeepWikiMcpClient", () => {
       .resolves.toEqual([payload("read_wiki_structure"), payload("read_wiki_contents")]);
     await Promise.all([client.close(), client.close()]);
     expect(requests.map(({ method, body }) => body?.method ?? method)).toEqual([
-      "initialize", "notifications/initialized", "tools/call", "tools/call", "DELETE",
+      "initialize",
+      "notifications/initialized",
+      "tools/call",
+      "tools/call",
+      "DELETE",
     ]);
     expect(requests.map(({ body }) => body?.id)).toEqual([1, undefined, 2, 3, undefined]);
     expect(requests[0]?.session).toBeUndefined();
     expect(requests.slice(1).every(({ session }) => session === "session-one")).toBe(true);
-    expect(requests.every(({ protocol, accept, contentType }) => protocol === "2025-03-26" &&
-      accept === "application/json, text/event-stream" && contentType === "application/json")).toBe(true);
+    expect(
+      requests.every(
+        ({ protocol, accept, contentType }) =>
+          protocol === "2025-03-26" && accept === "application/json, text/event-stream" && contentType === "application/json",
+      ),
+    ).toBe(true);
   });
 
   it("returns the matching SSE response while the stateless stream remains open", async () => {
@@ -118,7 +132,13 @@ describe("DeepWikiMcpClient", () => {
     await expect(client.callTool("read_wiki_structure", args)).resolves.toEqual(payload("new session"));
     await client.close();
     expect(requests.map(({ session }) => session)).toEqual([
-      undefined, "session-1", "session-1", undefined, "session-2", "session-2", "session-2",
+      undefined,
+      "session-1",
+      "session-1",
+      undefined,
+      "session-2",
+      "session-2",
+      "session-2",
     ]);
   });
 
@@ -144,15 +164,134 @@ describe("DeepWikiMcpClient", () => {
     await client.close();
   });
 
-  it.each(["ask_wiki_question", "unknown"])("refuses %s and unconfirmed or private repos before network access", async (name) => {
+  it("refuses unknown tools, invalid questions, and unconfirmed or private repos before network access", async () => {
     const { endpoint, requests } = await mcpServer(() => {});
     const client = new DeepWikiMcpClient({ endpoint });
-    await expect(client.callTool(name as DeepWikiReadTool, args)).rejects.toMatchObject({ code: "access_denied" });
+    for (const tool of ["unknown", "write_wiki"]) {
+      await expect(client.callTool(tool as DeepWikiTool, args)).rejects.toMatchObject({ code: "access_denied" });
+    }
+    for (const tool of ["ask_question", "ask_wiki_question"] as const) {
+      await expect(client.callTool(tool, args)).rejects.toMatchObject({ code: "invalid_request" });
+      await expect(client.callTool(tool, { ...args, question: "   " })).rejects.toMatchObject({ code: "invalid_request" });
+    }
+    await expect(client.askQuestion({ ...args, question: "" })).rejects.toMatchObject({ code: "invalid_request" });
+
     await expect(client.callTool("read_wiki_contents", { repoName: "example/reader" })).rejects.toMatchObject({ code: "access_denied" });
-    await expect(client.callTool("read_wiki_contents", { repoName: "example/reader", visibility: "private" })).rejects.toMatchObject({ code: "access_denied" });
+    await expect(client.callTool("read_wiki_contents", { repoName: "example/reader", visibility: "private" })).rejects.toMatchObject({
+      code: "access_denied",
+    });
+    await expect(client.askQuestion({ repoName: "example/reader", question: "How?" })).rejects.toMatchObject({
+      code: "access_denied",
+    });
+    await expect(
+      client.askQuestion({ repoName: "example/reader", visibility: "private", question: "How?" }),
+    ).rejects.toMatchObject({ code: "access_denied" });
+
     const unknownAuthority = new DeepWikiMcpClient({ endpoint, getVisibility: () => "unknown" });
     await expect(unknownAuthority.callTool("read_wiki_contents", args)).rejects.toMatchObject({ code: "access_denied" });
+    await expect(unknownAuthority.askQuestion({ ...args, question: "How?" })).rejects.toMatchObject({ code: "access_denied" });
     expect(requests).toEqual([]);
+  });
+
+  it("calls ask_question with repoName and question on the wire without falling back on success", async () => {
+    const { endpoint, requests } = await mcpServer((request, response) => {
+      if (initialize(request, response)) return;
+      json(response, {
+        jsonrpc: "2.0",
+        id: request.body?.id,
+        result: {
+          content: [{ type: "text", text: "Analyzes text with registered recognizers." }],
+          structuredContent: { result: "Analyzes text with registered recognizers." },
+        },
+      });
+    });
+    const client = new DeepWikiMcpClient({ endpoint });
+    const res = await client.askQuestion({ ...args, question: "How does it work?" });
+    await client.close();
+    expect(res).toMatchObject({ structuredContent: { result: "Analyzes text with registered recognizers." } });
+    expect(requests.filter(({ body }) => body?.method === "tools/call").map(({ body }) => body?.params)).toEqual([
+      { name: "ask_question", arguments: { repoName: "example/reader", question: "How does it work?" } },
+    ]);
+  });
+
+  it("falls back from ask_question to ask_wiki_question only on unsupported-tool errors", async () => {
+    const { endpoint, requests } = await mcpServer((request, response) => {
+      if (initialize(request, response)) return;
+      const tool = request.body?.params?.name;
+      if (tool === "ask_question") {
+        json(response, { jsonrpc: "2.0", id: request.body?.id, error: { code: -32601, message: "Method not found" } });
+      } else {
+        json(response, { jsonrpc: "2.0", id: request.body?.id, result: payload("fallback answer") });
+      }
+    });
+    const client = new DeepWikiMcpClient({ endpoint });
+    await expect(client.askQuestion({ ...args, question: "Where?" })).resolves.toEqual(payload("fallback answer"));
+    await client.close();
+    expect(requests.filter(({ body }) => body?.method === "tools/call").map(({ body }) => body?.params?.name)).toEqual([
+      "ask_question",
+      "ask_wiki_question",
+    ]);
+
+    const unknownToolResultServer = await mcpServer((request, response) => {
+      if (initialize(request, response)) return;
+      if (request.body?.params?.name === "ask_question") {
+        json(response, {
+          jsonrpc: "2.0",
+          id: request.body?.id,
+          result: { isError: true, content: [{ type: "text", text: "Unknown tool: ask_question" }] },
+        });
+      } else {
+        json(response, { jsonrpc: "2.0", id: request.body?.id, result: payload("fallback from isError") });
+      }
+    });
+    const client2 = new DeepWikiMcpClient({ endpoint: unknownToolResultServer.endpoint });
+    await expect(client2.askQuestion({ ...args, question: "Where?" })).resolves.toEqual(payload("fallback from isError"));
+    await client2.close();
+  });
+
+  it("does not fall back from ask_question on HTTP 429, JSON-RPC -32603, or generic tool errors", async () => {
+    const { endpoint, requests } = await mcpServer((request, response) => {
+      if (initialize(request, response)) return;
+      if (request.body?.params?.arguments.question === "rate") response.writeHead(429).end();
+      else if (request.body?.params?.arguments.question === "rpc") {
+        json(response, { jsonrpc: "2.0", id: request.body?.id, error: { code: -32603, message: "internal failure" } });
+      } else {
+        json(response, {
+          jsonrpc: "2.0",
+          id: request.body?.id,
+          result: { isError: true, content: [{ type: "text", text: "Repository not found" }] },
+        });
+      }
+    });
+    const client = new DeepWikiMcpClient({ endpoint });
+    await expect(client.askQuestion({ ...args, question: "rate" })).rejects.toMatchObject({ code: "deepwiki_unavailable" });
+    await expect(client.askQuestion({ ...args, question: "rpc" })).rejects.toMatchObject({ code: "deepwiki_unavailable" });
+    await expect(client.askQuestion({ ...args, question: "repo" })).rejects.toMatchObject({ code: "deepwiki_unavailable" });
+    await client.close();
+    expect(requests.filter(({ body }) => body?.method === "tools/call").map(({ body }) => body?.params?.name)).toEqual([
+      "ask_question",
+      "ask_question",
+      "ask_question",
+    ]);
+  });
+
+  it("respects questionTimeoutMs defaulting to timeoutMs and overriding timeoutMs for ask_question", async () => {
+    const { endpoint } = await mcpServer((request, response) => {
+      if (initialize(request, response)) return;
+      setTimeout(() => {
+        json(response, { jsonrpc: "2.0", id: request.body?.id, result: payload("slow answer") });
+      }, 220);
+    });
+
+    const tightClient = new DeepWikiMcpClient({ endpoint, timeoutMs: 120 });
+    await expect(tightClient.askQuestion({ ...args, question: "Slow?" })).rejects.toMatchObject({
+      code: "deepwiki_unavailable",
+    });
+    await tightClient.close();
+
+    const patientClient = new DeepWikiMcpClient({ endpoint, timeoutMs: 120, questionTimeoutMs: 2_000 });
+    await expect(patientClient.askQuestion({ ...args, question: "Slow?" })).resolves.toEqual(payload("slow answer"));
+    await patientClient.close();
   });
 
   it("matches replies in SSE batch arrays and clears rejected initialization promises", async () => {
@@ -167,10 +306,12 @@ describe("DeepWikiMcpClient", () => {
       }
       if (initialize(request, response)) return;
       response.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8" });
-      response.write(`data: ${JSON.stringify([
-        { jsonrpc: "2.0", id: 999, result: {} },
-        { jsonrpc: "2.0", id: request.body?.id, result: payload("batched sse") },
-      ])}\n\n`);
+      response.write(
+        `data: ${JSON.stringify([
+          { jsonrpc: "2.0", id: 999, result: {} },
+          { jsonrpc: "2.0", id: request.body?.id, result: payload("batched sse") },
+        ])}\n\n`,
+      );
     });
     const client = new DeepWikiMcpClient({ endpoint, timeoutMs: 2_000 });
     await expect(client.callTool("read_wiki_structure", args)).rejects.toMatchObject({ code: "deepwiki_unavailable" });
@@ -184,31 +325,211 @@ describe("DeepWikiMcpClient", () => {
 });
 
 describe("DeepWikiOrientationExplainer", () => {
-  it("selects lexical excerpts and records retrieval time without an indexed SHA", async () => {
+  it("answers via ask_question, includes wikiContext, omits confidence, and labels unverified guidance", async () => {
     const { endpoint, requests } = await mcpServer((request, response) => {
       if (initialize(request, response)) return;
       const structure = "Overview\n========\n\n- Cache eviction\n- Deployment";
-      const contents = "# Deployment\n\nProcesses run on a single host.\n\n## Cache eviction\n\nCache eviction removes expired entries.";
-      json(response, { jsonrpc: "2.0", id: request.body?.id, result: payload(
-        request.body?.params?.name === "read_wiki_structure" ? structure : contents,
-      ) });
+      const contents =
+        "# Deployment\n\nProcesses run on a single host.\n\n## Cache eviction\n\nCache eviction removes expired entries.";
+      const name = request.body?.params?.name;
+      if (name === "read_wiki_structure") {
+        json(response, { jsonrpc: "2.0", id: request.body?.id, result: payload(structure) });
+      } else if (name === "read_wiki_contents") {
+        json(response, { jsonrpc: "2.0", id: request.body?.id, result: payload(contents) });
+      } else {
+        const question = request.body?.params?.arguments.question;
+        json(response, {
+          jsonrpc: "2.0",
+          id: request.body?.id,
+          result: {
+            content: [{ type: "text", text: `Live ask_question answer for: ${question}` }],
+            structuredContent: { result: `Live ask_question answer for: ${question}` },
+          },
+        });
+      }
     });
     const retrievedAt = "2026-01-01T00:00:00.000Z";
     const explainer = new DeepWikiOrientationExplainer({ endpoint, now: () => new Date(retrievedAt) });
     const result = await explainer.explain({
       repo: { repo: args.repoName, visibility: "public" },
-      questions: ["How does cache eviction work?", "Who inspects the aqueduct?"],
+      questions: ["How does cache eviction work?", "How is deployment wired?"],
       feature: {} as ExplainInput["feature"],
       freshnessPolicy: { requireCommitCheck: true },
     });
-    expect(result).toMatchObject({ provider: "deepwiki", freshness: { retrievedAt, stale: true, indexedCommit: undefined } });
-    expect(result.warnings.join(" ")).toContain("orientation");
-    expect(result.answers[0]).toMatchObject({ verified: false, retrievedAt, answer: expect.stringContaining("removes expired entries") });
-    expect(result.answers[1]?.confidence).toBe(0);
-    expect(result.answers.every(({ verified, confidence }) => !verified && confidence <= 0.5)).toBe(true);
+
+    expect(result).toMatchObject({
+      provider: "deepwiki",
+      source: "deepwiki",
+      verified: false,
+      evidenceStatus: "none",
+      evidenceNote: "DeepWiki returned no structured source evidence for this answer.",
+      wikiContext: {
+        available: true,
+        structureSummary: expect.stringContaining("Cache eviction"),
+        excerpt: expect.stringContaining("removes expired entries"),
+      },
+      freshness: { retrievedAt, stale: true, indexedCommit: undefined, available: true, indexed: true },
+    });
+    expect(result.verificationGuidance).toContain("gh.searchCode");
+    expect(result.verificationGuidance).toContain("gh.getFile");
+    expect(result.verificationGuidance).toContain("40-character commit SHA");
+    expect(result.warnings[0]).toContain("DeepWiki-sourced");
+    expect(result.warnings[0]).toContain("unverified");
+    expect(result.warnings[0]).toContain("orientation");
+    expect(result.warnings[0]).toContain("no structured source evidence");
+
+    expect(result.answers).toHaveLength(2);
+    for (const answer of result.answers) {
+      expect(answer).toMatchObject({
+        source: "deepwiki",
+        verified: false,
+        retrievedAt,
+        evidence: [],
+        evidenceStatus: "none",
+        evidenceNote: "DeepWiki returned no structured source evidence for this answer.",
+      });
+      expect(answer.answer).toContain("Live ask_question answer for:");
+      expect("confidence" in answer).toBe(false);
+    }
+
     expect(requests.filter(({ body }) => body?.method === "tools/call").map(({ body }) => body?.params)).toEqual([
-      { name: "read_wiki_structure", arguments: wireArgs }, { name: "read_wiki_contents", arguments: wireArgs },
+      { name: "read_wiki_structure", arguments: wireArgs },
+      { name: "read_wiki_contents", arguments: wireArgs },
+      { name: "ask_question", arguments: { repoName: args.repoName, question: "How does cache eviction work?" } },
+      { name: "ask_question", arguments: { repoName: args.repoName, question: "How is deployment wired?" } },
     ]);
+  });
+
+  it("attaches structured citations as unverified candidate anchors without trusting upstream proof flags", async () => {
+    const { endpoint } = await mcpServer((request, response) => {
+      if (initialize(request, response)) return;
+      const name = request.body?.params?.name;
+      if (name === "read_wiki_structure" || name === "read_wiki_contents") {
+        json(response, { jsonrpc: "2.0", id: request.body?.id, result: payload("Overview") });
+        return;
+      }
+      json(response, {
+        jsonrpc: "2.0",
+        id: request.body?.id,
+        result: {
+          content: [{ type: "text", text: "Uses AnalyzerEngine.analyze()" }],
+          structuredContent: {
+            result: "Uses AnalyzerEngine.analyze()",
+            citations: [
+              {
+                path: "src/analyzer.py",
+                startLine: 10,
+                endLine: 15,
+                matchText: "def analyze(self):",
+                proofLevel: "proved",
+                verified: true,
+              },
+              { path: "../outside/secret.py" },
+            ],
+          },
+        },
+      });
+    });
+
+    const explainer = new DeepWikiOrientationExplainer({ endpoint });
+    const result = await explainer.explain({
+      repo: { repo: args.repoName, visibility: "public" },
+      questions: ["How does analyze work?"],
+      feature: {} as ExplainInput["feature"],
+    });
+
+    expect(result.evidenceStatus).toBe("attached");
+    expect(result.answers[0]?.evidenceStatus).toBe("attached");
+    expect(result.answers[0]?.evidence).toEqual([
+      {
+        id: "deepwiki_citation_q1_1",
+        provider: "deepwiki",
+        repo: args.repoName,
+        path: "src/analyzer.py",
+        startLine: 10,
+        endLine: 15,
+        matchText: "def analyze(self):",
+        role: "orientation_citation",
+        proofLevel: "candidate",
+        verified: false,
+      },
+    ]);
+    expect(result.anchors).toEqual(result.answers[0]?.evidence);
+    expect("confidence" in result.answers[0]!).toBe(false);
+  });
+
+  it("treats wiki context reads as best-effort on deepwiki_unavailable while still answering questions", async () => {
+    const { endpoint, requests } = await mcpServer((request, response) => {
+      if (initialize(request, response)) return;
+      const name = request.body?.params?.name;
+      if (name === "read_wiki_structure" || name === "read_wiki_contents") {
+        response.writeHead(500).end();
+        return;
+      }
+      json(response, {
+        jsonrpc: "2.0",
+        id: request.body?.id,
+        result: { structuredContent: { result: "Direct answer without wiki context." } },
+      });
+    });
+
+    const explainer = new DeepWikiOrientationExplainer({ endpoint });
+    const result = await explainer.explain({
+      repo: { repo: args.repoName, visibility: "public" },
+      questions: ["How does it work?"],
+      feature: {} as ExplainInput["feature"],
+    });
+
+    expect(result.wikiContext).toEqual({ available: false });
+    expect(result.answers[0]?.answer).toBe("Direct answer without wiki context.");
+    expect("confidence" in result.answers[0]!).toBe(false);
+    expect(result.warnings.some((warning) => warning.includes("read_wiki_structure failed"))).toBe(true);
+    expect(result.warnings.some((warning) => warning.includes("read_wiki_contents failed"))).toBe(true);
+    expect(requests.filter(({ body }) => body?.method === "tools/call").map(({ body }) => body?.params?.name)).toEqual([
+      "read_wiki_structure",
+      "read_wiki_contents",
+      "ask_question",
+    ]);
+  });
+
+  it("projects repo.explain capability output with DeepWiki source fields and omitted confidence", async () => {
+    const { endpoint } = await mcpServer((request, response) => {
+      if (initialize(request, response)) return;
+      const name = request.body?.params?.name;
+      if (name === "read_wiki_structure") {
+        json(response, { jsonrpc: "2.0", id: request.body?.id, result: payload("- Engine") });
+      } else if (name === "read_wiki_contents") {
+        json(response, { jsonrpc: "2.0", id: request.body?.id, result: payload("# Engine\n\nLoads recognizers.") });
+      } else {
+        json(response, {
+          jsonrpc: "2.0",
+          id: request.body?.id,
+          result: payload("Engine selects matching recognizers."),
+        });
+      }
+    });
+
+    const layer = makeDeepWikiOrientationLayer({
+      endpoint,
+      getVisibility: () => "public",
+    });
+    const output = (await Effect.runPromise(
+      explainCapability.handler({ repo: args.repoName, question: "How does Engine select recognizers?" }).pipe(
+        Effect.provide(layer),
+      ),
+    )) as Record<string, unknown> & { answers: Array<Record<string, unknown>> };
+
+    expect(output).toMatchObject({
+      provider: "deepwiki",
+      source: "deepwiki",
+      verified: false,
+      evidenceStatus: "none",
+      evidenceNote: "DeepWiki returned no structured source evidence for this answer.",
+      wikiContext: { available: true },
+    });
+    expect(output.verificationGuidance).toEqual(expect.stringContaining("gh.getFile"));
+    expect(output.answers[0]?.answer).toBe("Engine selects matching recognizers.");
+    expect("confidence" in output.answers[0]!).toBe(false);
   });
 
   it("skips private and unclassified repositories before network access, including authoritative unknown", async () => {
@@ -216,18 +537,23 @@ describe("DeepWikiOrientationExplainer", () => {
     const explainer = new DeepWikiOrientationExplainer({ endpoint, getVisibility: () => "private" });
     const repo = { repo: args.repoName, private: true };
     await expect(explainer.canExplain(repo)).resolves.toMatchObject({ available: false });
-    await expect(explainer.canExplain({ repo: args.repoName, visibility: "public" }))
-      .resolves.toMatchObject({ available: false });
-    await expect(explainer.explain({ repo, questions: [], feature: {} as ExplainInput["feature"] }))
-      .rejects.toMatchObject({ code: "access_denied" });
+    await expect(explainer.canExplain({ repo: args.repoName, visibility: "public" })).resolves.toMatchObject({
+      available: false,
+    });
+    await expect(
+      explainer.explain({ repo, questions: [], feature: {} as ExplainInput["feature"] }),
+    ).rejects.toMatchObject({ code: "access_denied" });
     const unknownAuthority = new DeepWikiOrientationExplainer({ endpoint, getVisibility: () => "unknown" });
-    await expect(unknownAuthority.explain({
-      repo: { repo: args.repoName, visibility: "public" },
-      questions: [],
-      feature: {} as ExplainInput["feature"],
-    })).rejects.toMatchObject({ code: "access_denied" });
-    await expect(new DeepWikiOrientationExplainer({ endpoint }).canExplain({ repo: args.repoName }))
-      .resolves.toMatchObject({ available: false });
+    await expect(
+      unknownAuthority.explain({
+        repo: { repo: args.repoName, visibility: "public" },
+        questions: [],
+        feature: {} as ExplainInput["feature"],
+      }),
+    ).rejects.toMatchObject({ code: "access_denied" });
+    await expect(new DeepWikiOrientationExplainer({ endpoint }).canExplain({ repo: args.repoName })).resolves.toMatchObject({
+      available: false,
+    });
     expect(requests).toEqual([]);
   });
 });

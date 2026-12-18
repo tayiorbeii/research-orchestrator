@@ -84,7 +84,8 @@ export const getIssueContract = defineContract("gh.getIssue", {
   failure, annotations: readOnly,
 });
 export const explainContract = defineContract("repo.explain", {
-  description: "Get DeepWiki orientation for a repository question. Answers include their evidence status.",
+  description:
+    "Get DeepWiki-sourced unverified orientation for a repository question via ask_question, with evidence status and GitHub source verification guidance.",
   input: Schema.Struct({ repo, question: Schema.NonEmptyString, ref, allowPrivate: optional(Schema.Boolean) }),
   output: openObject, failure, annotations: readOnly,
 });

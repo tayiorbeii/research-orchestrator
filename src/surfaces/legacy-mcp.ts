@@ -52,7 +52,7 @@ export function legacyTools(options: LiveLayerOptions = {}) {
   register(
     tools,
     "research.explainRepoPattern",
-    "Answer implementation questions for one or more selected repositories, with evidence anchors. DeepWiki enrichment is used only when configured and never as sole proof.",
+    "Answer implementation questions for one or more selected repositories, with evidence anchors. Uses DeepWiki MCP orientation for confirmed public repos and never as sole proof.",
     explainRepoPatternInputSchema,
     explainRepoPatternInputSchema,
     (input) => explainRepoPattern(input, options),

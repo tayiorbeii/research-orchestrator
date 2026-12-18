@@ -32,7 +32,7 @@ export const RepoQuestionAnswerSchema = mutableStruct({
   question: Schema.String,
   answer: Schema.String,
   evidence: mutableArray(EvidenceAnchorSchema),
-  confidence: Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 })),
+  confidence: optional(Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 }))),
   verified: Schema.Boolean,
 });
 export type RepoQuestionAnswer = Schema.Schema.Type<typeof RepoQuestionAnswerSchema>;

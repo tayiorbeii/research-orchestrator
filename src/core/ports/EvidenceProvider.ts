@@ -234,8 +234,14 @@ export type CitationEvidenceAnchor = EvidenceAnchor & { verified?: boolean; mism
 
 export interface ExplainOutput {
   provider: "deepwiki" | "github-fallback" | "hybrid" | "mock";
+  source?: "deepwiki" | "github_fallback" | "hybrid" | "mock";
   repo: string;
+  verified?: boolean;
   evidencePolicyVersion?: "phase1_exact_quotation_v1" | "phase2_claim_evidence_v2" | "legacy_unvalidated";
+  wikiContext?: { available: boolean; structureSummary?: string; excerpt?: string };
+  evidenceStatus?: "attached" | "none";
+  evidenceNote?: string;
+  verificationGuidance?: string;
   answers: RepoQuestionAnswer[];
   freshness?: CapabilityResult;
   warnings: string[];

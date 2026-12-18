@@ -38,20 +38,28 @@ export {
   type HybridRepoExplainerConfig,
 } from "./adapters/HybridRepoExplainer.js";
 export {
-  setDeepWikiAskQuestion,
-  getDeepWikiAskQuestion,
-  loadDeepWikiAskQuestionFromEnv,
-  resolveDeepWikiExplainer,
-  DEEPWIKI_BRIDGE_ENV,
-  type DeepWikiAskQuestion,
-  type ResolveDeepWikiExplainerOptions,
-} from "./adapters/bridge.js";
+  DeepWikiMcpClient,
+  DeepWikiOrientationExplainer,
+  makeDeepWikiOrientationLayer,
+  type DeepWikiCallToolArgs,
+  type DeepWikiContext,
+  type DeepWikiEvidenceStatus,
+  type DeepWikiMcpClientOptions,
+  type DeepWikiOrientationAnswer,
+  type DeepWikiOrientationOptions,
+  type DeepWikiOrientationOutput,
+  type DeepWikiQuestionTool,
+  type DeepWikiReadTool,
+  type DeepWikiRepoRef,
+  type DeepWikiRepoVisibility,
+  type DeepWikiTool,
+} from "./adapters/deepwiki-mcp/index.js";
 export { FileResearchCache } from "./cache/FileResearchCache.js";
 export { createServer } from "./mcp/server.js";
 export { findImplementations } from "./mcp/tools/findImplementations.js";
 export { planResearch } from "./mcp/tools/planResearch.js";
 export { scoreRepos } from "./mcp/tools/scoreRepos.js";
-export { explainRepoPattern } from "./mcp/tools/explainRepoPattern.js";
+export { explainRepoPattern, type ExplainRepoPatternOptions } from "./mcp/tools/explainRepoPattern.js";
 export { writePlanArtifact } from "./mcp/tools/writePlanArtifact.js";
 export { runEval, completenessScore } from "./eval/runEval.js";
 export { BENCHMARK_TASKS } from "./eval/benchmarkTasks.js";

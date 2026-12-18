@@ -256,12 +256,13 @@ export function verifyAnswerAgainstAnchors(
   _anchors: EvidenceAnchor[],
   snapshots?: readonly VerifiedFileSnapshot[],
 ): RepoQuestionAnswer & { evidence: CitationEvidenceAnchor[] } {
+  const { confidence, ...rest } = answer;
   return {
-    ...answer,
+    ...rest,
     evidence: snapshots
       ? verifyAnchorsAgainstSnapshots(answer.evidence, snapshots).verifiedAnchors
       : answer.evidence.map(downgradeImportedAnchor),
     verified: false,
-    confidence: Math.min(answer.confidence, 0.5),
+    ...(confidence !== undefined ? { confidence: Math.min(confidence, 0.5) } : {}),
   };
 }

@@ -1,15 +1,17 @@
+import { createServer, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DeepWikiExplainer,
   applyFreshnessPolicy,
 } from "../src/adapters/DeepWikiExplainer.js";
+import { DeepWikiOrientationExplainer } from "../src/adapters/deepwiki-mcp/index.js";
 import {
   HybridRepoExplainer,
   verifyAnswerAgainstAnchors,
 } from "../src/adapters/HybridRepoExplainer.js";
 import { MockEvidenceProvider } from "../src/adapters/MockEvidenceProvider.js";
 import type { EvidenceProvider } from "../src/adapters/EvidenceProvider.js";
-import { setDeepWikiAskQuestion } from "../src/adapters/bridge.js";
 import { collectEvidence } from "../src/core/collectEvidence.js";
 import { normalizeFeatureSpec } from "../src/core/normalizeFeatureSpec.js";
 import { explainRepoPattern } from "../src/mcp/tools/explainRepoPattern.js";
@@ -62,10 +64,12 @@ function fakeFetch(status: number, lastModified?: string): typeof fetch {
 const answerWithSignals = async (_repo: string, question: string) =>
   `For "${question}": the repo wires convexAuth with the Resend provider in convex/auth.ts.`;
 
-afterEach(() => {
-  setDeepWikiAskQuestion(undefined);
+const closeServers: Array<() => Promise<void>> = [];
+
+afterEach(async () => {
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
+  await Promise.all(closeServers.splice(0).map((close) => close()));
 });
 
 describe("DeepWiki freshness metadata (docs/05)", () => {
@@ -299,7 +303,8 @@ describe("HybridRepoExplainer (DeepWiki explains, exact evidence verifies)", () 
     expect(verified!.verified).toBe(false);
     expect(verified!.evidence).toEqual([]);
     expect(out.anchors?.some((a) => a.supportMethod === "exact_source_quotation")).toBe(true);
-    expect(verified!.confidence).toBeLessThanOrEqual(0.5);
+    expect(verified!.confidence).toBeUndefined();
+    expect("confidence" in verified!).toBe(false);
 
     // Claims that no proved anchor backs stay unverified — never guessed.
     expect(unverified!.verified).toBe(false);
@@ -383,10 +388,29 @@ describe("HybridRepoExplainer (DeepWiki explains, exact evidence verifies)", () 
     );
     expect(verified.verified).toBe(false);
   });
+
+  it("verifyAnswerAgainstAnchors omits undefined confidence and clamps defined confidence", () => {
+    const omitted = verifyAnswerAgainstAnchors(
+      { question: "q", answer: "a", evidence: [], verified: false },
+      spec,
+      [],
+    );
+    expect(omitted.confidence).toBeUndefined();
+    expect("confidence" in omitted).toBe(false);
+
+    const clamped = verifyAnswerAgainstAnchors(
+      { question: "q", answer: "a", evidence: [], confidence: 0.9, verified: false },
+      spec,
+      [],
+    );
+    expect(clamped.confidence).toBe(0.5);
+  });
 });
 
 describe("research.explainRepoPattern (hybrid MCP tool)", () => {
-  it("uses the exact-evidence flow in mock mode without a DeepWiki bridge", async () => {
+  it("stays offline on the exact-evidence flow in mock mode without bridge warnings", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
     const output = await explainRepoPattern({
       featureSpec: spec,
       repos: [REPO],
@@ -398,7 +422,10 @@ describe("research.explainRepoPattern (hybrid MCP tool)", () => {
     expect(explanation.answers.every((a) => !a.verified)).toBe(true);
     expect(explanation.evidencePolicyVersion).toBe("phase1_exact_quotation_v1");
     expect(explanation.implementationMap.files).toEqual([]);
-    expect(output.warnings.some((w) => w.includes("DeepWiki bridge not configured"))).toBe(true);
+    expect(output.warnings.some((w) => w.includes("RESEARCH_DEEPWIKI_BRIDGE") || w.includes("DeepWiki bridge not configured"))).toBe(
+      false,
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("fails fast with a structured error in github mode when unauthenticated", async () => {
@@ -456,8 +483,6 @@ describe("research.explainRepoPattern (hybrid MCP tool)", () => {
   it("gates explainRepoPattern DeepWiki calls via provider metadata", async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
-    const askMock = vi.fn(answerWithSignals);
-    setDeepWikiAskQuestion(askMock);
     const sha = "a".repeat(40);
     const fetchImpl: typeof fetch = async (input) => {
       const url = String(input);
@@ -480,13 +505,111 @@ describe("research.explainRepoPattern (hybrid MCP tool)", () => {
     };
     const output = await explainRepoPattern({
       featureSpec: spec,
-      repos: ["private/secret"],
+      repos: ["private/secret", "unknown/missing"],
       mode: "github",
       preferDeepWiki: true,
     }, { noCache: true, fetchImpl });
-    expect(output.explanations).toHaveLength(1);
+    expect(output.explanations).toHaveLength(2);
     expect(output.explanations[0]!.source).toBe("github_fallback");
-    expect(askMock).not.toHaveBeenCalled();
+    expect(output.explanations[1]!.source).toBe("github_fallback");
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("routes explainRepoPattern through DeepWikiOrientationExplainer for confirmed public repos", async () => {
+    const mcpCalls: Array<{ name: string; arguments: Record<string, unknown> }> = [];
+    const server = createServer(async (incoming, response: ServerResponse) => {
+      let body = "";
+      for await (const chunk of incoming) body += chunk.toString();
+      const parsed = body ? (JSON.parse(body) as { id?: number; method: string; params?: { name: string; arguments: Record<string, unknown> } }) : undefined;
+      if (parsed?.method === "initialize") {
+        response.writeHead(200, { "Content-Type": "application/json" }).end(
+          JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: { protocolVersion: "2025-03-26" } }),
+        );
+        return;
+      }
+      if (parsed?.method === "notifications/initialized") {
+        response.writeHead(202).end();
+        return;
+      }
+      if (incoming.method === "DELETE") {
+        response.writeHead(200).end();
+        return;
+      }
+      if (parsed?.params) {
+        mcpCalls.push(parsed.params);
+        const text =
+          parsed.params.name === "ask_question"
+            ? "Auth is configured in src/auth.ts."
+            : "# Overview\n\nAuth lives in src/auth.ts.";
+        response.writeHead(200, { "Content-Type": "application/json" }).end(
+          JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: { content: [{ type: "text", text }] } }),
+        );
+      }
+    });
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    closeServers.push(
+      () =>
+        new Promise((done, reject) => {
+          server.close((error) => (error ? reject(error) : done()));
+          server.closeAllConnections();
+        }),
+    );
+    const endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`;
+
+    const sha = "b".repeat(40);
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/repos/example/public-repo")) {
+        return Response.json({
+          full_name: "example/public-repo",
+          owner: { login: "example" },
+          name: "public-repo",
+          default_branch: "main",
+          private: false,
+          visibility: "public",
+        });
+      }
+      if (url.endsWith("/repos/example/public-repo/commits/main")) {
+        return new Response(sha, { status: 200 });
+      }
+      if (url.includes("/repos/example/public-repo/git/trees/")) {
+        return Response.json({ tree: [], truncated: false });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const output = await explainRepoPattern(
+      {
+        featureSpec: spec,
+        repos: ["example/public-repo"],
+        questions: ["How is auth wired?"],
+        mode: "github",
+        preferDeepWiki: true,
+      },
+      {
+        noCache: true,
+        fetchImpl,
+        deepwikiExplainer: new DeepWikiOrientationExplainer({
+          endpoint,
+          getVisibility: () => "public",
+        }),
+      },
+    );
+
+    expect(output.explanations).toHaveLength(1);
+    const explanation = output.explanations[0]!;
+    expect(explanation.source).toBe("hybrid");
+    expect(explanation.answers[0]).toMatchObject({
+      question: "How is auth wired?",
+      answer: "Auth is configured in src/auth.ts.",
+      verified: false,
+    });
+    expect(explanation.answers[0]?.confidence).toBeUndefined();
+    expect("confidence" in explanation.answers[0]!).toBe(false);
+    expect(mcpCalls).toEqual(
+      expect.arrayContaining([
+        { name: "ask_question", arguments: { repoName: "example/public-repo", question: "How is auth wired?" } },
+      ]),
+    );
   });
 });

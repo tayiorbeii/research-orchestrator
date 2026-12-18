@@ -1,5 +1,5 @@
 import { Schema } from "effect";
-import { Integer, JsNumber, mutableArray, mutableStruct, optional } from "../../schemas/schemaHelpers.js";
+import { Integer, mutableArray, mutableStruct, optional } from "../../schemas/schemaHelpers.js";
 import { executeBrief } from "../brief/executeBrief.js";
 import { draftBriefFromGoal } from "../brief/draftBriefFromGoal.js";
 import { validateBrief } from "../brief/validateBrief.js";
@@ -37,11 +37,6 @@ export const findImplementationsBaseInputSchema = mutableStruct({
   outDir: optional(Schema.NonEmptyString),
   noCache: optional(Schema.Boolean),
   pinRevisions: optional(Schema.Boolean).annotate({ description: "GitHub mode pins every repository observation to a commit SHA automatically; retained as an optional compatibility flag." }),
-  deepwiki: optional(mutableStruct({
-    enabled: optional(Schema.Boolean),
-    maxAgeDays: optional(JsNumber),
-    fallbackToExactEvidence: optional(Schema.Boolean),
-  })),
 });
 
 export const findImplementationsInputSchema = findImplementationsBaseInputSchema.check(

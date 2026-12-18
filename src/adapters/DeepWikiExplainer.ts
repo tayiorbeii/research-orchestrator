@@ -204,7 +204,6 @@ export class DeepWikiExplainer implements RepoExplainer {
         question,
         answer,
         evidence: [],
-        confidence: 0.5,
         // DeepWiki answers are enrichment, never proof, until verified
         // against exact source anchors.
         verified: false,

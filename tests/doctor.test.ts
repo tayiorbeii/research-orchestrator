@@ -54,9 +54,6 @@ describe("kit preflight", () => {
     writeFileSync(file, "GH_TOKEN='different'\n# GITHUB_TOKEN=placeholder\n");
     expect(loadKitEnv(dir, env)).toBe("configured");
     expect(env.GH_TOKEN).toBe("existing");
-    writeFileSync(file, "RESEARCH_DEEPWIKI_BRIDGE=./dist/deepwiki.js\n");
-    expect(loadKitEnv(dir, env)).toBe("configured");
-    expect(env.RESEARCH_DEEPWIKI_BRIDGE).toBe(join(dir, "dist/deepwiki.js"));
   });
 
   it("gives a repair command before dist exists and never installs", () => {

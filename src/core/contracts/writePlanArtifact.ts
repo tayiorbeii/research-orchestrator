@@ -118,12 +118,15 @@ function downgradeExplanation(explanation: ResearchRun["explanations"][number]):
   return {
     ...explanation,
     evidencePolicyVersion: LEGACY_EVIDENCE_POLICY_VERSION,
-    answers: explanation.answers.map((answer) => ({
-      ...answer,
-      verified: false,
-      confidence: Math.min(answer.confidence, 0.5),
-      evidence: answer.evidence.map(downgradeImportedAnchor),
-    })),
+    answers: explanation.answers.map((answer) => {
+      const { confidence, ...rest } = answer;
+      return {
+        ...rest,
+        verified: false,
+        ...(confidence !== undefined ? { confidence: Math.min(confidence, 0.5) } : {}),
+        evidence: answer.evidence.map(downgradeImportedAnchor),
+      };
+    }),
     implementationMap: {
       ...explanation.implementationMap,
       files: explanation.implementationMap.files.map((file) => ({

@@ -60,7 +60,6 @@ runtime implementation question.
 
 **Optional**, only for live modes:
 - GitHub authentication via `gh auth login` or `GITHUB_TOKEN`/`GH_TOKEN` (for live `github` and `gh` modes).
-- An optional `RESEARCH_DEEPWIKI_BRIDGE` module exporting `askQuestion(repo, question)` for DeepWiki enrichment.
 
 ---
 
@@ -640,7 +639,6 @@ try {
 ## 15. Environment-variable quick reference
 
 - `GITHUB_TOKEN` / `GH_TOKEN`, or `gh auth login` — for live `github` and `gh` modes.
-- `RESEARCH_DEEPWIKI_BRIDGE` — optional module path exporting `askQuestion(repo, question)` for DeepWiki enrichment.
 
 The CLI loads the kit's own `.env` automatically when present. Explicit
 environment variables always take precedence.
