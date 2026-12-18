@@ -1,23 +1,32 @@
 import { Schema } from "effect";
-import { decodeStrictSync, mutableArray, mutableStruct, optional } from "../../schemas/schemaHelpers.js";
+import { decodeStrictSync, mutableArray, optional, strictMutableStruct } from "../../schemas/schemaHelpers.js";
 import { draftBriefFromGoal } from "../../core/brief/draftBriefFromGoal.js";
 import { validateBrief } from "../../core/brief/validateBrief.js";
 import { ResearchBriefSchema } from "../../schemas/researchBrief.js";
 import type { ResearchBrief } from "../../schemas/researchBrief.js";
 import type { BriefIssue } from "../../core/brief/validateBrief.js";
-import { reviseBrief } from "../../core/brief/reviseBrief.js";
+import { BriefSubmissionSchema, reviseBrief } from "../../core/brief/reviseBrief.js";
 import { addLocalArtifactFingerprints } from "../../core/brief/localArtifacts.js";
 
-export const planResearchInputSchema = mutableStruct({
+export const planResearchAdvertisedInputSchema = strictMutableStruct({
   goal: optional(Schema.NonEmptyString),
   brief: optional(ResearchBriefSchema),
   request: optional(Schema.Record(Schema.String, Schema.Unknown)).annotate({ description: "Optional question, vocabulary, seed, and source-policy hints." }),
-  submission: optional(mutableStruct({
+  submission: optional(BriefSubmissionSchema).annotate({ description: "Host lookup results to apply as a new brief revision." }),
+});
+
+export const planResearchBaseInputSchema = strictMutableStruct({
+  goal: optional(Schema.NonEmptyString),
+  brief: optional(ResearchBriefSchema),
+  request: optional(Schema.Record(Schema.String, Schema.Unknown)).annotate({ description: "Optional question, vocabulary, seed, and source-policy hints." }),
+  submission: optional(strictMutableStruct({
     terms: mutableArray(Schema.Unknown),
     lookupOutcomes: mutableArray(Schema.Unknown),
-    questions: optional(mutableArray(mutableStruct({ id: Schema.String, statement: Schema.String }))),
+    questions: optional(mutableArray(strictMutableStruct({ id: Schema.String, statement: Schema.String }))),
   })).annotate({ description: "Host lookup results to apply as a new brief revision." }),
-}).check(
+});
+
+export const planResearchInputSchema = planResearchBaseInputSchema.check(
   Schema.makeFilter((input) => Boolean(input.brief) !== Boolean(input.goal) || "Provide exactly one of goal or brief."),
   Schema.makeFilter((input) => !input.submission || Boolean(input.brief) || "submission requires brief."),
 );

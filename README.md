@@ -40,13 +40,12 @@ npm install -g research-orchestrator   # or: npx research-orchestrator
 
 ### Requirements
 
-- **Node 20+** (enforced via `engines`; the Octocode server also needs 20+)
-- **npx** available for live `--mode octocode` (bundled with npm — it spawns
+- **Node 24+** (enforced via `engines` and `.nvmrc`, with built-in `node:sqlite`)
+- **npx** available for optional legacy `--mode octocode` (spawns
   `@octocodeai/mcp` as a subprocess; first call downloads the package)
 - Network access to GitHub for live modes; **no config, no network for
   `--mode mock`**
-- No native modules, no postinstall scripts — runtime deps are just
-  `@modelcontextprotocol/sdk` and `zod`
+- Runtime deps built on `effect` (`effect/Schema`, `@effect/platform-node`) and `@modelcontextprotocol/sdk`
 
 ### Check live readiness
 

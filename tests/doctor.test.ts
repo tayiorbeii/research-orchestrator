@@ -14,15 +14,18 @@ function scratch() {
   return dir;
 }
 
-function fakeGh(authStatus: number): string {
+function fakeGh(authStatus: number, apiStatus = authStatus): string {
   const dir = scratch();
   writeFileSync(join(dir, "gh"), `#!/bin/sh
 case "$*" in
   --version) printf '%s\n' 'gh version 2.99.0 (test build)' ;;
-  'auth status')
+  'auth status --hostname github.com')
     printf '%s\n' 'sentinel-account' 'sentinel-secret'
     printf '%s\n' 'sentinel-stderr' >&2
     exit ${authStatus}
+    ;;
+  'api --hostname github.com /user')
+    exit ${apiStatus}
     ;;
   *) exit 99 ;;
 esac
@@ -92,9 +95,25 @@ fi
     expect(shell.stdout).toContain("SQLite: node:sqlite unavailable");
     expect(shell.stdout).not.toContain("Kit build missing");
 
-    const cli = spawnSync(process.execPath, [join(kitRoot, "dist/cli.js"), "doctor"], { env, encoding: "utf8" });
+    const cli = spawnSync(
+      process.execPath,
+      ["--import", join(kitRoot, "node_modules/tsx/dist/esm/index.mjs"), join(kitRoot, "src/cli.ts"), "doctor"],
+      { env, encoding: "utf8" },
+    );
     expect(cli.status).toBe(2);
     expect(cli.stdout).toContain("SQLite: node:sqlite unavailable");
+  });
+
+  it("does not recommend github mode when github.com auth status succeeds but /user API fails", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.stubEnv("PATH", fakeGh(0, 1));
+    vi.stubEnv("GITHUB_TOKEN", undefined);
+    vi.stubEnv("GH_TOKEN", undefined);
+    vi.stubEnv("RESEARCH_OCTOCODE_BRIDGE", undefined);
+    expect(await runDoctor("missing")).toBe(false);
+    const output = log.mock.calls.flat().join("\n");
+    expect(output).toContain("gh CLI: installed (unauthenticated)");
+    expect(output).toContain("Recommended mode: manual");
   });
 
   it.each([0, 1])("uses only the gh auth exit status when no token is configured (%i)", async (status) => {

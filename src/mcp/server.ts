@@ -1,13 +1,19 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { CallToolRequestSchema, ListToolsRequestSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
+import {
+  CallToolRequestSchema,
+  ErrorCode,
+  ListToolsRequestSchema,
+  McpError,
+  type Tool,
+} from "@modelcontextprotocol/sdk/types.js";
 import type { Schema } from "effect";
-import { toStrictJsonSchema } from "../schemas/schemaHelpers.js";
+import { extractSchemaIssues, safeDecodeStrict, toStrictJsonSchema } from "../schemas/schemaHelpers.js";
 import { ResearchError } from "../core/errors.js";
 import { ResearchCacheReadError } from "../cache/FileResearchCache.js";
 import {
   findImplementations,
-  findImplementationsInputSchema,
+  findImplementationsBaseInputSchema,
 } from "./tools/findImplementations.js";
 import { scoreRepos, scoreReposInputSchema } from "./tools/scoreRepos.js";
 import {
@@ -18,7 +24,11 @@ import {
   writePlanArtifact,
   writePlanArtifactInputSchema,
 } from "./tools/writePlanArtifact.js";
-import { planResearch, planResearchInputSchema } from "./tools/planResearch.js";
+import {
+  planResearch,
+  planResearchAdvertisedInputSchema,
+  planResearchBaseInputSchema,
+} from "./tools/planResearch.js";
 
 /**
  * MCP server exposing the research.* tools (docs/08_mcp_tool_spec.md).
@@ -37,7 +47,8 @@ export function createServer(): McpServer {
     tools,
     "research.planResearch",
     "Draft or revise a structured research brief with host lookup submissions and return readiness or question-scoped vocabulary needs. Planning does not perform provider research.",
-    planResearchInputSchema,
+    planResearchAdvertisedInputSchema,
+    planResearchBaseInputSchema,
     planResearch,
   );
 
@@ -45,13 +56,15 @@ export function createServer(): McpServer {
     tools,
     "research.findImplementations",
     "Find, score, and optionally prove repositories that implement a requested feature. Defaults to mock mode; pass mode:'octocode'|'github' when those providers are configured.",
-    findImplementationsInputSchema,
+    findImplementationsBaseInputSchema,
+    findImplementationsBaseInputSchema,
     findImplementations,
   );
   register(
     tools,
     "research.scoreRepos",
     "Score existing candidate repositories against a feature spec, with optional exact evidence anchors.",
+    scoreReposInputSchema,
     scoreReposInputSchema,
     scoreRepos,
   );
@@ -60,12 +73,14 @@ export function createServer(): McpServer {
     "research.explainRepoPattern",
     "Answer implementation questions for one or more selected repositories, with evidence anchors. DeepWiki enrichment is used only when configured and never as sole proof.",
     explainRepoPatternInputSchema,
+    explainRepoPatternInputSchema,
     explainRepoPattern,
   );
   register(
     tools,
     "research.writePlanArtifact",
     "Write research.md, plan.md, evidence.json, and implementation-checklist.md from a research run (inline or cached runId). Inline observations and assessments are treated as external while receipts are derived; pass runId for engine-verified cached receipts. Artifacts are secret-redacted.",
+    writePlanArtifactInputSchema,
     writePlanArtifactInputSchema,
     writePlanArtifact,
   );
@@ -76,7 +91,18 @@ export function createServer(): McpServer {
   server.server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
     const tool = tools.get(params.name);
     if (!tool) {
-      return { isError: true, content: [{ type: "text", text: `Tool ${params.name} not found` }] };
+      throw new McpError(ErrorCode.InvalidParams, `Tool ${params.name} not found`);
+    }
+
+    const validated = safeDecodeStrict(tool.inputSchema, params.arguments);
+    if (validated._tag === "Failure") {
+      const details = extractSchemaIssues(validated.failure)
+        .map((issue) => `${issue.path.length > 0 ? issue.path.join(".") : "arguments"}: ${issue.message}`)
+        .join("; ");
+      throw new McpError(
+        ErrorCode.InvalidParams,
+        `Input validation error: Invalid arguments for tool ${params.name}: ${details}`,
+      );
     }
 
     try {
@@ -105,6 +131,7 @@ export function createServer(): McpServer {
 
 interface RegisteredTool {
   definition: Tool;
+  inputSchema: Schema.ConstraintDecoder<unknown>;
   handler: (input: unknown) => Promise<unknown>;
 }
 
@@ -112,12 +139,13 @@ function register(
   tools: Map<string, RegisteredTool>,
   name: string,
   description: string,
-  schema: Schema.Constraint,
+  advertisedSchema: Schema.Constraint,
+  decodeSchema: Schema.ConstraintDecoder<unknown>,
   handler: RegisteredTool["handler"],
 ): void {
-  const inputSchema = toStrictJsonSchema(schema);
+  const inputSchema = toStrictJsonSchema(advertisedSchema);
   if (inputSchema.type !== "object") throw new Error(`Input schema for ${name} must be an object`);
-  tools.set(name, { definition: { name, description, inputSchema: { ...inputSchema, type: "object" } }, handler });
+  tools.set(name, { definition: { name, description, inputSchema: { ...inputSchema, type: "object" } }, inputSchema: decodeSchema, handler });
 }
 
 export async function startServer(): Promise<void> {

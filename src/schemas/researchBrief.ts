@@ -1,29 +1,36 @@
 import { Schema } from "effect";
-import { Integer, decodeSync, mutableArray, mutableStruct, optional } from "./schemaHelpers.js";
+import { Integer, mutableArray, mutableStruct, optional, strictMutableStruct, strictSchema, withCrossFieldIssues } from "./schemaHelpers.js";
 import { SourceObservationKindSchema } from "./researchContracts.js";
 
 export const ResearchIntentHintSchema = Schema.Literals(["library_usage", "implementation_behavior", "architecture_pattern", "feature_exploration"]);
-export const BriefFactSchema = Schema.Union([
+const BriefFactUnionSchema = Schema.Union([
   mutableStruct({ kind: Schema.Literal("dependency"), packageName: Schema.NonEmptyString, constraint: optional(Schema.String), file: optional(Schema.String) }),
   mutableStruct({ kind: Schema.Literal("config"), keyPath: Schema.NonEmptyString, value: optional(Schema.Unknown), file: optional(Schema.String) }),
   mutableStruct({ kind: Schema.Literal("workflow"), command: Schema.NonEmptyString, file: optional(Schema.String) }),
   mutableStruct({ kind: Schema.Literal("quotation"), path: optional(Schema.String), signals: mutableArray(Schema.NonEmptyString).check(Schema.isMinLength(1)), claimScope: optional(Schema.Literals(["advertised", "proposed", "implemented", "tested"])) }),
-]).check(Schema.makeFilter((fact) => {
-  if (fact.kind === "quotation" && fact.claimScope === "tested") {
-    const path = decodeSync(Schema.Trim, fact.path ?? "");
-    if (!path || /[*?]/.test(path)) {
-      return { path: ["path"], issue: "Tested quotations require an exact test-source path." };
+]).pipe(Schema.toTaggedUnion("kind"));
+
+export const BriefFactSchema = withCrossFieldIssues(
+  BriefFactUnionSchema,
+  (fact) => {
+    if (fact.kind === "quotation" && fact.claimScope === "tested") {
+      const path = typeof fact.path === "string" ? fact.path.trim() : "";
+      if (!path || /[*?]/.test(path)) {
+        return [{ path: ["path"], issue: "Tested quotations require an exact test-source path." }];
+      }
     }
-  }
-})).pipe(Schema.toTaggedUnion("kind"));
+    return [];
+  },
+  { strict: true },
+);
 export type BriefFact = Schema.Schema.Type<typeof BriefFactSchema>;
 
-export const BriefObligationSchema = mutableStruct({
+export const BriefObligationSchema = strictMutableStruct({
   facts: mutableArray(BriefFactSchema).check(Schema.isMinLength(1)),
   combine: Schema.Literals(["all", "any"]),
   scope: Schema.Literals(["same_repository", "across_examples"]),
 });
-export const BriefQuestionSchema = mutableStruct({
+export const BriefQuestionSchema = strictMutableStruct({
   id: Schema.NonEmptyString,
   statement: Schema.NonEmptyString,
   intentHints: mutableArray(ResearchIntentHintSchema).check(Schema.isMinLength(1)),
@@ -32,7 +39,7 @@ export const BriefQuestionSchema = mutableStruct({
   obligations: mutableArray(BriefObligationSchema).check(Schema.isMinLength(1)),
 });
 
-export const VocabularyTermSchema = mutableStruct({
+export const VocabularyTermSchema = strictMutableStruct({
   id: Schema.NonEmptyString,
   text: Schema.NonEmptyString,
   questionIds: mutableArray(Schema.NonEmptyString),
@@ -51,37 +58,37 @@ export const VocabularyTermSchema = mutableStruct({
 });
 export type VocabularyTerm = Schema.Schema.Type<typeof VocabularyTermSchema>;
 
-export const BriefMechanismSchema = mutableStruct({ id: Schema.NonEmptyString, description: Schema.NonEmptyString, questionIds: mutableArray(Schema.NonEmptyString) });
+export const BriefMechanismSchema = strictMutableStruct({ id: Schema.NonEmptyString, description: Schema.NonEmptyString, questionIds: mutableArray(Schema.NonEmptyString) });
 /** `paths` lists the files this seed is read at; without it the seed is read at every fact's path. */
-export const BriefSeedSchema = mutableStruct({
+export const BriefSeedSchema = strictMutableStruct({
   repo: Schema.NonEmptyString,
   origin: Schema.Literals(["user_supplied", "local_artifact_derived", "remote_source_derived", "planner_hypothesis"]),
   paths: optional(mutableArray(Schema.NonEmptyString).check(Schema.isMinLength(1))),
 });
-export const LookupOutcomeSchema = mutableStruct({
+export const LookupOutcomeSchema = strictMutableStruct({
   questionId: Schema.NonEmptyString,
   sourceRef: Schema.NonEmptyString,
   status: Schema.Literals(["succeeded", "failed"]),
   termIdsGained: mutableArray(Schema.NonEmptyString),
   detail: optional(Schema.String),
 });
-export const LookupNeedSchema = mutableStruct({
+export const LookupNeedSchema = strictMutableStruct({
   questionId: Schema.NonEmptyString,
   need: Schema.Literals(["vocabulary", "source"]),
   suggestedSourceKinds: mutableArray(SourceObservationKindSchema),
   remainingAllowance: Integer.check(Schema.isGreaterThanOrEqualTo(0)),
 });
-export const BriefReadinessReasonSchema = mutableStruct({
+export const BriefReadinessReasonSchema = strictMutableStruct({
   code: Schema.Literals(["missing_vocabulary", "ambiguous_target", "absent_evidence_scope", "source_access_unavailable", "too_many_questions"]),
   questionIds: optional(mutableArray(Schema.NonEmptyString)),
   detail: Schema.NonEmptyString,
 });
-export const BriefReadinessSchema = Schema.Union([
+export const BriefReadinessSchema = strictSchema(Schema.Union([
   mutableStruct({ status: Schema.Literal("ready") }),
   mutableStruct({ status: Schema.Literal("needs_input"), reasons: mutableArray(BriefReadinessReasonSchema).check(Schema.isMinLength(1)) }),
-]).pipe(Schema.toTaggedUnion("status"));
+]).pipe(Schema.toTaggedUnion("status")));
 
-export const BudgetLimitsSchema = mutableStruct({
+export const BudgetLimitsSchema = strictMutableStruct({
   maxQuestions: Integer.check(Schema.isGreaterThanOrEqualTo(0)),
   queryUnits: Integer.check(Schema.isGreaterThanOrEqualTo(0)),
   reconnaissanceReads: Integer.check(Schema.isGreaterThanOrEqualTo(0)),
@@ -110,7 +117,7 @@ export const DEFAULT_BRIEF_BUDGETS: Readonly<BudgetLimits> = Object.freeze({
   deadlineMs: DEFAULT_BRIEF_DEADLINE_MS,
 });
 
-export const ResearchBriefSchema = mutableStruct({
+export const ResearchBriefSchema = strictMutableStruct({
   id: Schema.NonEmptyString,
   revision: Integer.check(Schema.isGreaterThan(0)),
   goal: Schema.NonEmptyString,
@@ -126,7 +133,7 @@ export const ResearchBriefSchema = mutableStruct({
   readiness: BriefReadinessSchema,
   lookupOutcomes: mutableArray(LookupOutcomeSchema),
   lookupNeeds: optional(mutableArray(LookupNeedSchema)),
-  lineage: optional(mutableStruct({ parentId: Schema.NonEmptyString, parentRevision: Integer.check(Schema.isGreaterThan(0)), submissionId: Schema.NonEmptyString })),
-  egressPolicy: optional(mutableStruct({ allowRestrictedLocalTerms: Schema.Boolean })),
+  lineage: optional(strictMutableStruct({ parentId: Schema.NonEmptyString, parentRevision: Integer.check(Schema.isGreaterThan(0)), submissionId: Schema.NonEmptyString })),
+  egressPolicy: optional(strictMutableStruct({ allowRestrictedLocalTerms: Schema.Boolean })),
 });
 export type ResearchBrief = Schema.Schema.Type<typeof ResearchBriefSchema>;

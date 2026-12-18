@@ -1,15 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { Schema } from "effect";
-import { extractSchemaIssues, mutableArray, mutableStruct, optional, safeDecodeStrict } from "../../schemas/schemaHelpers.js";
+import { extractSchemaIssues, mutableArray, optional, safeDecodeStrict, strictMutableStruct } from "../../schemas/schemaHelpers.js";
 import { ResearchBriefSchema, VocabularyTermSchema, LookupOutcomeSchema, type ResearchBrief, type VocabularyTerm } from "../../schemas/researchBrief.js";
 import { validateBrief, type BriefIssue } from "./validateBrief.js";
 import { isDistinctiveVocabularyTerm } from "./probeTerms.js";
 
-const SubmissionSchema = mutableStruct({
+export const BriefSubmissionSchema = strictMutableStruct({
   terms: mutableArray(VocabularyTermSchema),
   lookupOutcomes: mutableArray(LookupOutcomeSchema),
   // Kept explicit so a tampered question is rejected with a stable contract code.
-  questions: optional(mutableArray(mutableStruct({ id: Schema.String, statement: Schema.String }))),
+  questions: optional(mutableArray(strictMutableStruct({ id: Schema.String, statement: Schema.String }))),
 });
 
 /** Apply host-supplied vocabulary and lookup receipts as a new immutable revision. */
@@ -17,7 +17,7 @@ export function reviseBrief(input: ResearchBrief, submission: unknown): { brief:
   const base = safeDecodeStrict(ResearchBriefSchema, input);
   if (base._tag === "Failure") return validateBrief(input);
   const issues: BriefIssue[] = [];
-  const parsed = safeDecodeStrict(SubmissionSchema, submission);
+  const parsed = safeDecodeStrict(BriefSubmissionSchema, submission);
   if (parsed._tag === "Failure") {
     const changedQuestions = submission && typeof submission === "object" && "questions" in submission;
     if (changedQuestions) issues.push({ code: "original_question_changed", path: ["questions"], message: "A submission cannot replace the original question statements." });

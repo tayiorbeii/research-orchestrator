@@ -13,7 +13,7 @@ import { FileResearchCache } from "../../cache/FileResearchCache.js";
 import type { ResearchRunV2 } from "../../schemas/researchRun.js";
 import { LIVE_DEFAULT_MAX_CANDIDATES, resolveRunBudgets } from "../../core/brief/runBudgets.js";
 
-export const findImplementationsInputSchema = mutableStruct({
+export const findImplementationsBaseInputSchema = mutableStruct({
   goal: optional(Schema.NonEmptyString).annotate({ description: "High-level research goal; adapted to the same brief engine." }),
   brief: optional(ResearchBriefSchema),
   resumeRunId: optional(Schema.NonEmptyString),
@@ -41,7 +41,9 @@ export const findImplementationsInputSchema = mutableStruct({
     maxAgeDays: optional(JsNumber),
     fallbackToOctocode: optional(Schema.Boolean),
   })),
-}).check(Schema.makeFilter((input) =>
+});
+
+export const findImplementationsInputSchema = findImplementationsBaseInputSchema.check(Schema.makeFilter((input) =>
   Boolean(input.brief) !== Boolean(input.goal) || "Provide exactly one of brief or goal.",
 ));
 export type FindImplementationsInput = Schema.Schema.Type<typeof findImplementationsInputSchema>;

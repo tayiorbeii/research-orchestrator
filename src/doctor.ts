@@ -37,7 +37,11 @@ function checkGhCli(): { status: string; authenticated: boolean } {
   const env = { ...process.env };
   delete env.GITHUB_TOKEN;
   delete env.GH_TOKEN;
-  const authenticated = spawnSync("gh", ["auth", "status"], {
+  const authenticated = spawnSync("gh", ["auth", "status", "--hostname", "github.com"], {
+    env,
+    stdio: "ignore",
+    timeout: 5_000,
+  }).status === 0 && spawnSync("gh", ["api", "--hostname", "github.com", "/user"], {
     env,
     stdio: "ignore",
     timeout: 5_000,

@@ -15,6 +15,8 @@ export const Integer = Schema.Finite.check(integerCheck);
 
 export const mutableArray = <S extends Schema.Constraint>(item: S) => Schema.mutable(Schema.Array(item));
 
+const jsOnlyUndefinedAsts = new WeakSet<SchemaAST.AST>();
+
 function jsOnly<T>(guard: (value: unknown) => value is T, expected: string) {
   return Schema.declare(guard, {
     expected,
@@ -22,12 +24,48 @@ function jsOnly<T>(guard: (value: unknown) => value is T, expected: string) {
   });
 }
 
+function expectedLabel(ast: SchemaAST.AST, seen = new WeakSet<SchemaAST.AST>()): string {
+  if (seen.has(ast)) return "value";
+  seen.add(ast);
+  const annotated = ast.annotations?.expected;
+  if (typeof annotated === "string" && annotated !== "undefined") return annotated;
+  switch (ast._tag) {
+    case "String":
+      return "string";
+    case "Number":
+      return "number";
+    case "Boolean":
+      return "boolean";
+    case "Objects":
+      return "object";
+    case "Arrays":
+      return "array";
+    case "Literal":
+      return JSON.stringify(ast.literal);
+    case "Union": {
+      const labels = [...new Set(ast.types.filter((member) => !jsOnlyUndefinedAsts.has(member) && member !== jsInfinity.ast).map((member) => expectedLabel(member, seen)))];
+      return labels.length > 0 ? labels.join(" | ") : "value";
+    }
+    case "Unknown":
+    case "Any":
+      return "unknown";
+    case "Suspend":
+      return expectedLabel(ast.thunk(), seen);
+    default:
+      return "value";
+  }
+}
+
 // Preserve JavaScript-only input values without adding them to the JSON contract.
 const jsUndefined = jsOnly((value): value is undefined => value === undefined, "undefined");
+jsOnlyUndefinedAsts.add(jsUndefined.ast);
 const jsInfinity = jsOnly((value): value is number => value === Infinity || value === -Infinity, "infinity");
 export const JsNumber = Schema.Union([Schema.Finite, jsInfinity]);
-export const optional = <S extends Schema.Constraint>(schema: S) =>
-  Schema.optionalKey(Schema.Union([schema, jsUndefined]));
+export const optional = <S extends Schema.Constraint>(schema: S) => {
+  const undefinedBranch = jsOnly((value): value is undefined => value === undefined, expectedLabel(schema.ast));
+  jsOnlyUndefinedAsts.add(undefinedBranch.ast);
+  return Schema.optionalKey(Schema.Union([schema, undefinedBranch]));
+};
 
 export const decodeSync = <S extends Schema.ConstraintDecoder<unknown>>(schema: S, value: unknown): S["Type"] =>
   Schema.decodeUnknownSync(schema, parseOptions)(value);
@@ -41,14 +79,97 @@ export const safeDecode = <S extends Schema.ConstraintDecoder<unknown>>(schema: 
 export const safeDecodeStrict = <S extends Schema.ConstraintDecoder<unknown>>(schema: S, value: unknown) =>
   Schema.decodeUnknownResult(schema, strictParseOptions)(value);
 
-// A brief remains strict inside a legacy run envelope that accepts unknown keys.
-export function strictNested<S extends Schema.ConstraintDecoder<unknown>>(schema: S) {
-  const decode = SchemaParser.decodeUnknownEffect(schema, strictParseOptions);
-  return Schema.declareConstructor<S["Type"], S["Encoded"]>()(
+export function strictSchema<S extends Schema.Top>(schema: S): S {
+  const decode = SchemaParser.decodeUnknownEffect(
+    schema as unknown as Schema.ConstraintDecoder<unknown>,
+    strictParseOptions,
+  );
+  const wrapped = Schema.declareConstructor<S["Type"], S["Encoded"]>()(
     [],
-    () => (input) => decode(input),
+    () => (input) => decode(input) as Effect.Effect<S["Type"], SchemaIssue.Issue>,
     { toCodec: () => new SchemaAST.Link(schema.ast, SchemaTransformation.passthrough()) },
   );
+  preserveSchemaProperties(schema, wrapped, true);
+  return wrapped as unknown as S;
+}
+
+export const strictMutableStruct = <const Fields extends Schema.Struct.Fields>(fields: Fields) =>
+  strictSchema(mutableStruct(fields));
+
+// A brief remains strict inside a legacy run envelope that accepts unknown keys.
+export const strictNested = strictSchema;
+
+export function withCrossFieldIssues<S extends Schema.Top>(
+  schema: S,
+  check: (value: S["Type"]) => ReadonlyArray<Schema.FilterIssue>,
+  options: { strict?: boolean } = {},
+): S {
+  const opts = options.strict ? strictParseOptions : parseOptions;
+  const baseDecode = SchemaParser.decodeUnknownEffect(
+    schema as unknown as Schema.ConstraintDecoder<unknown>,
+    opts,
+  );
+  const extraCheck = (input: unknown) =>
+    SchemaParser.decodeUnknownEffect(
+      Schema.Unknown.check(Schema.makeFilter(() => [...check(input as S["Type"])])),
+      parseOptions,
+    )(input);
+
+  const wrapped = Schema.declareConstructor<S["Type"], S["Encoded"]>()(
+    [],
+    () => (input) =>
+      baseDecode(input).pipe(
+        Effect.matchEffect({
+          onFailure: (error) => {
+            if (!hasOnlyFilterIssues(error) || !input || typeof input !== "object") {
+              return Effect.fail(error);
+            }
+            return extraCheck(input).pipe(
+              Effect.flatMap(() => Effect.fail(error)),
+              Effect.catch((extraError) =>
+                Effect.fail(new SchemaIssue.Composite(schema.ast, [error, extraError])),
+              ),
+            );
+          },
+          onSuccess: (decoded) => extraCheck(decoded).pipe(Effect.map(() => decoded as S["Type"])),
+        }),
+      ) as Effect.Effect<S["Type"], SchemaIssue.Issue>,
+    { toCodec: () => new SchemaAST.Link(schema.ast, SchemaTransformation.passthrough()) },
+  );
+  preserveSchemaProperties(schema, wrapped, Boolean(options.strict));
+  return wrapped as unknown as S;
+}
+
+function preserveSchemaProperties(source: unknown, target: object, wrapCases: boolean): void {
+  if (!source || (typeof source !== "object" && typeof source !== "function")) return;
+  for (const key of ["fields", "cases", "discriminants"] as const) {
+    if (!(key in source)) continue;
+    const value = (source as Record<string, unknown>)[key];
+    const mapped =
+      key === "cases" && wrapCases && value && typeof value === "object"
+        ? Object.fromEntries(
+            Object.entries(value as Record<string, Schema.Top>)
+              .map(([caseKey, caseSchema]) => [caseKey, strictSchema(caseSchema)]),
+          )
+        : value;
+    Object.defineProperty(target, key, { value: mapped, enumerable: false });
+  }
+}
+
+function hasOnlyFilterIssues(issue: SchemaIssue.Issue): boolean {
+  switch (issue._tag) {
+    case "Filter":
+      return true;
+    case "Pointer":
+    case "Encoding":
+      return hasOnlyFilterIssues(issue.issue);
+    case "Composite":
+      return issue.issues.length > 0 && issue.issues.every(hasOnlyFilterIssues);
+    case "AnyOf":
+      return issue.issues.length > 0 && issue.issues.every(hasOnlyFilterIssues);
+    default:
+      return false;
+  }
 }
 
 export function toStrictJsonSchema(schema: Schema.Constraint) {
@@ -107,8 +228,14 @@ export function extractSchemaIssues(error: Schema.SchemaError): SchemaIssueDetai
       }
       case "AnyOf": {
         const [first] = issue.issues;
-        if (first && issue.ast.types.some((member) => member === jsUndefined.ast || member === jsInfinity.ast)) {
-          return collect(first, path, code, message);
+        if (first && issue.ast.types.some((member) => jsOnlyUndefinedAsts.has(member) || member === jsInfinity.ast)) {
+          const innerIssues = issue.issues.filter((child) => !(child._tag === "InvalidType" && jsOnlyUndefinedAsts.has(child.ast)));
+          if (innerIssues.length > 0) {
+            return innerIssues.flatMap((child) => collect(child, path, code, message));
+          }
+          const realMembers = issue.ast.types.filter((member) => !jsOnlyUndefinedAsts.has(member) && member !== jsInfinity.ast);
+          const expected = realMembers.map((member) => expectedLabel(member)).join(" | ") || "value";
+          return [{ code: "invalid_type", path, message: `Expected ${expected}` }];
         }
         if (issue.ast.types.every(SchemaAST.isLiteral)) {
           return [{ code: "invalid_enum_value", path, message: formatIssue(issue).issues[0]!.message }];

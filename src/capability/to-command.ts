@@ -12,6 +12,7 @@ import { Argument, Command, Flag, Prompt } from "effect/cli";
 
 import { Approval, ApprovalDenied } from "./approval.js";
 import { CurrentSurface } from "./authorize.js";
+import { strictToolInputSchema } from "./tool-input-schema.js";
 import type {
   AnyCapability,
   FailureOf,
@@ -263,9 +264,12 @@ export const toCommand = <C extends AnyCapability>(
     );
   }
 
-  const decodeInput = Schema.decodeUnknownEffect(contract.input, {
-    onExcessProperty: contract.strictInput ? "error" : "ignore",
-  });
+  const decodeInput = Schema.decodeUnknownEffect(
+    strictToolInputSchema(contract.input, contract.strictInput),
+    {
+      onExcessProperty: contract.strictInput ? "error" : "ignore",
+    }
+  );
   const encodeOutput = Schema.encodeEffect(contract.output);
 
   // SAFETY: `C extends Any` widens the handler's channels to `unknown`; the extractors recover the concrete ones from `C`.

@@ -1,5 +1,5 @@
 import { Schema } from "effect";
-import { Integer, JsNumber, mutableArray, mutableStruct, optional } from "./schemaHelpers.js";
+import { Integer, JsNumber, mutableArray, mutableStruct, optional, withCrossFieldIssues } from "./schemaHelpers.js";
 import { SourceObservationKindSchema } from "./researchContracts.js";
 
 export const SearchProbePurposeSchema = Schema.Literals(["discovery", "source_location", "candidate_check"]);
@@ -22,7 +22,7 @@ export const SearchProbeV2Schema = mutableStruct({
 });
 export type SearchProbeV2 = Schema.Schema.Type<typeof SearchProbeV2Schema>;
 
-export const ProbeOutcomeSchema = mutableStruct({
+const ProbeOutcomeBaseSchema = mutableStruct({
   probeId: Schema.NonEmptyString,
   status: Schema.Literals(["not_attempted", "succeeded", "failed"]),
   resultClass: optional(Schema.Literals(["empty", "relevant_leads", "noisy", "pagination_limit"])),
@@ -36,14 +36,18 @@ export const ProbeOutcomeSchema = mutableStruct({
   durationMs: optional(JsNumber.check(Schema.isGreaterThanOrEqualTo(0))),
   reason: optional(Schema.String),
   predecessorProbeIds: mutableArray(Schema.String),
-}).check(Schema.makeFilter((outcome) => {
+});
+
+export const ProbeOutcomeSchema = withCrossFieldIssues(ProbeOutcomeBaseSchema, (outcome) => {
+  const issues: Schema.FilterIssue[] = [];
   if (outcome.status === "succeeded" && (!outcome.resultClass || !outcome.basis)) {
-    return { path: ["basis"], issue: "Successful outcomes require a result class and its basis." };
+    issues.push({ path: ["basis"], issue: "Successful outcomes require a result class and its basis." });
   }
   if (outcome.status !== "succeeded" && outcome.resultClass !== undefined) {
-    return { path: ["resultClass"], issue: "Only successful outcomes have a result class." };
+    issues.push({ path: ["resultClass"], issue: "Only successful outcomes have a result class." });
   }
-}));
+  return issues;
+});
 export type ProbeOutcome = Schema.Schema.Type<typeof ProbeOutcomeSchema>;
 
 export const BudgetLedgerSchema = mutableStruct({

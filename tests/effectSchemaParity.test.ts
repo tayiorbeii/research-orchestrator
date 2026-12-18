@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { Schema } from "effect";
 import { describe, expect, expectTypeOf, it } from "vitest";
 import { draftBriefFromGoal } from "../src/core/brief/draftBriefFromGoal.js";
+import { BriefSubmissionSchema } from "../src/core/brief/reviseBrief.js";
 import { validateBrief } from "../src/core/brief/validateBrief.js";
 import { createServer } from "../src/mcp/server.js";
 import { writePlanArtifactInputSchema } from "../src/mcp/tools/writePlanArtifact.js";
@@ -258,7 +260,9 @@ describe("Effect research contract parity", () => {
     ["brief", contracts.ResearchBriefSchema, brief],
   ] as const;
 
-  it.each(strictStructs)("%s rejects excess keys in its strict decoder and JSON Schema", (_name, schema, value) => {
+  it.each(strictStructs)("%s rejects excess keys in standard, strict, and JSON Schema modes", (_name, schema, value) => {
+    expect(Schema.decodeUnknownResult(schema)(value)._tag).toBe("Success");
+    expect(Schema.decodeUnknownResult(schema)({ ...value, unexpected: true })._tag).toBe("Failure");
     expect(safeDecodeStrict(schema, value)._tag).toBe("Success");
     expect(safeDecodeStrict(schema, { ...value, unexpected: true })._tag).toBe("Failure");
     const json = toStrictJsonSchema(schema);
@@ -269,6 +273,16 @@ describe("Effect research contract parity", () => {
         expect.objectContaining({ type: "object", additionalProperties: false }),
       ]) });
     }
+  });
+
+  it("rejects nested and tagged-union excess keys with standard Effect decoding", () => {
+    const decodeBrief = Schema.decodeUnknownResult(contracts.ResearchBriefSchema);
+    expect(decodeBrief({ ...brief, unexpected: true })._tag).toBe("Failure");
+    expect(decodeBrief({ ...brief, lineage: { ...brief.lineage, extra: 1 } })._tag).toBe("Failure");
+    expect(decodeBrief({ ...brief, egressPolicy: { allowRestrictedLocalTerms: false, extra: 1 } })._tag).toBe("Failure");
+    expect(decodeBrief({ ...brief, readiness: { status: "ready", extra: 1 } })._tag).toBe("Failure");
+    expect(Schema.decodeUnknownResult(contracts.BriefReadinessSchema.cases.ready)({ status: "ready", extra: 1 })._tag).toBe("Failure");
+    expect(Schema.decodeUnknownResult(BriefSubmissionSchema)({ terms: [], lookupOutcomes: [], extra: 1 })._tag).toBe("Failure");
   });
 
   const defaults = [
@@ -332,6 +346,66 @@ describe("Effect research contract parity", () => {
       code: "invalid_custom", path: ["questions", 0, "obligations", 0, "facts", 0, "path"],
       message: "Tested quotations require an exact test-source path.",
     });
+  });
+
+  it("collects cross-field issues alongside refinement failures only when dependent field types are usable", () => {
+    const emptySignals = safeDecodeStrict(contracts.BriefFactSchema, {
+      kind: "quotation", path: "tests/*.ts", signals: [], claimScope: "tested",
+    });
+    expect(emptySignals._tag).toBe("Failure");
+    if (emptySignals._tag === "Failure") {
+      const issues = extractSchemaIssues(emptySignals.failure);
+      expect(issues).toEqual(expect.arrayContaining([
+        expect.objectContaining({ code: "too_small", path: ["signals"] }),
+        expect.objectContaining({ code: "custom", path: ["path"], message: "Tested quotations require an exact test-source path." }),
+      ]));
+    }
+
+    const nonArraySignals = safeDecodeStrict(contracts.BriefFactSchema, {
+      kind: "quotation", path: "tests/*.ts", signals: "not-array", claimScope: "tested",
+    });
+    expect(nonArraySignals._tag).toBe("Failure");
+    if (nonArraySignals._tag === "Failure") {
+      expect(extractSchemaIssues(nonArraySignals.failure)).toEqual([
+        expect.objectContaining({ code: "invalid_type", path: ["signals"] }),
+      ]);
+    }
+
+    const probeMulti = safeDecodeStrict(contracts.ProbeOutcomeSchema, {
+      ...probeOutcome, status: "failed", resultClass: "empty", queryUnits: -1,
+    });
+    expect(probeMulti._tag).toBe("Failure");
+    if (probeMulti._tag === "Failure") {
+      expect(extractSchemaIssues(probeMulti.failure)).toEqual(expect.arrayContaining([
+        expect.objectContaining({ code: "too_small", path: ["queryUnits"] }),
+        expect.objectContaining({ code: "custom", path: ["resultClass"] }),
+      ]));
+    }
+
+    const runV2Multi = safeDecodeStrict(contracts.ResearchRunV2Schema, {
+      ...versionedRun, id: "", probeOutcomes: undefined, budgetLedger: undefined,
+    });
+    expect(runV2Multi._tag).toBe("Failure");
+    if (runV2Multi._tag === "Failure") {
+      expect(extractSchemaIssues(runV2Multi.failure)).toEqual(expect.arrayContaining([
+        expect.objectContaining({ code: "too_small", path: ["id"] }),
+        expect.objectContaining({ code: "custom", path: ["probeOutcomes"] }),
+        expect.objectContaining({ code: "custom", path: ["budgetLedger"] }),
+      ]));
+    }
+
+    const runV1Multi = safeDecodeStrict(contracts.ResearchRunSchema, {
+      ...run, id: "", schemaVersion: 2, brief,
+    });
+    expect(runV1Multi._tag).toBe("Failure");
+    if (runV1Multi._tag === "Failure") {
+      expect(extractSchemaIssues(runV1Multi.failure)).toEqual(expect.arrayContaining([
+        expect.objectContaining({ code: "too_small", path: ["id"] }),
+        expect.objectContaining({ code: "custom", path: ["observations"] }),
+        expect.objectContaining({ code: "custom", path: ["evidencePolicyVersion"] }),
+        expect.objectContaining({ code: "custom", path: ["budgetLedger"] }),
+      ]));
+    }
   });
 
   it("dispatches by the original discriminants and transforms a draft's goal", () => {
@@ -408,18 +482,58 @@ describe("MCP Effect inputs", () => {
       for (const tool of tools) {
         expect(tool.inputSchema.additionalProperties).toBe(false);
         const args = inputs[tool.name as keyof typeof inputs];
-        const invalid = await client.callTool({ name: tool.name, arguments: { ...args, unexpected: true } });
-        expect(invalid).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("unexpected") }] });
+        await expect(
+          client.callTool({ name: tool.name, arguments: { ...args, unexpected: true } }),
+        ).rejects.toMatchObject({ code: ErrorCode.InvalidParams, message: expect.stringContaining("unexpected") });
       }
+
+      await expect(
+        client.callTool({ name: "research.planResearch", arguments: { goal: 123 } as never }),
+      ).rejects.toSatisfy((error: unknown) =>
+        error instanceof McpError &&
+        error.code === ErrorCode.InvalidParams &&
+        error.message.includes("Expected string") &&
+        !error.message.includes("Expected undefined")
+      );
+
+      await expect(
+        client.callTool({ name: "research.planResearch" }),
+      ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
+
+      const refinementError = await client.callTool({ name: "research.planResearch", arguments: {} });
+      expect(refinementError).toMatchObject({
+        isError: true,
+        content: [{ text: expect.stringContaining('"code": "incomplete_results"') }],
+      });
 
       const planInput = tools.find(({ name }) => name === "research.planResearch")?.inputSchema;
       expect(planInput?.properties?.brief).toMatchObject({ anyOf: expect.arrayContaining([
         expect.objectContaining({ additionalProperties: false }),
       ]) });
-      const invalidNested = await client.callTool({
-        name: "research.planResearch", arguments: { brief: { ...brief, unexpected: true } },
+      const submissionSchema = JSON.stringify(planInput?.properties?.submission);
+      expect(submissionSchema).toContain("termIdsGained");
+      expect(submissionSchema).toContain("additionalProperties");
+
+      await expect(
+        client.callTool({
+          name: "research.planResearch", arguments: { brief: { ...brief, unexpected: true } },
+        }),
+      ).rejects.toMatchObject({ code: ErrorCode.InvalidParams, message: expect.stringContaining("unexpected") });
+
+      const structuredSubmissionIssues = await client.callTool({
+        name: "research.planResearch",
+        arguments: {
+          brief,
+          submission: {
+            terms: [{ ...vocabulary, extra: true }],
+            lookupOutcomes: [],
+          },
+        },
       });
-      expect(invalidNested).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("unexpected") }] });
+      expect(structuredSubmissionIssues.isError).toBeUndefined();
+      expect(structuredSubmissionIssues).toMatchObject({
+        content: [{ text: expect.stringContaining("invalid_unrecognized_keys") }],
+      });
 
       const valid = await client.callTool({ name: "research.planResearch", arguments: inputs["research.planResearch"] });
       expect(valid).toMatchObject({ content: [{ text: expect.stringContaining('"researchPerformed": false') }] });

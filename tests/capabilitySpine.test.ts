@@ -114,24 +114,101 @@ describe("capability projections", () => {
     await expect(run("permissive", { name: "ready", extra: true })).resolves.toMatchObject([{ result: "ready" }]);
   });
 
-  it("strips internal causes from failures on the wire", () => {
-    const wire = wireFailureSchema(Schema.Struct({
+  it("strips internal causes from failures on the wire and across toolkit calls", async () => {
+    const FailureSchema = Schema.Struct({
       message: Schema.String,
       cause: Schema.Unknown,
+      detail: Schema.Unknown,
       failures: Schema.Array(Schema.Struct({
         code: Schema.String,
         cause: Schema.optionalKey(Schema.Unknown),
       })),
-    }));
+    });
+    const wire = wireFailureSchema(FailureSchema);
     const encoded = Schema.encodeSync(wire)({
       message: "Public failure",
       cause: new Error("internal secret"),
+      detail: { cause: "nested unknown secret", ok: true },
       failures: [{ code: "unavailable", cause: "nested secret" }],
     });
     expect(encoded).toEqual({
       message: "Public failure",
+      detail: { ok: true },
       failures: [{ code: "unavailable" }],
     });
     expect(Schema.decodeUnknownSync(wire)(encoded)).toMatchObject({ cause: null });
+
+    const failing = implement(defineContract("failing", {
+      description: "Fail with internal cause details.",
+      input: Schema.Struct({}),
+      output: Schema.String,
+      failure: FailureSchema,
+    }), () => Effect.fail({
+      message: "Public failure",
+      cause: new Error("TOP_SECRET_CAUSE"),
+      detail: { nested: { cause: "NESTED_SECRET_CAUSE", visible: 1 } },
+      failures: [{ code: "unavailable", cause: "NESTED_ARRAY_SECRET" }],
+    }));
+
+    const { toolkit, layer } = toToolkit([failing]);
+    const exit = await Effect.runPromiseExit(
+      Effect.gen(function* () {
+        const handlers = yield* toolkit;
+        return yield* Stream.runCollect(yield* handlers.handle("failing", {}));
+      }).pipe(Effect.provide(layer))
+    );
+    expect(exit._tag).toBe("Failure");
+    const serialized = JSON.stringify(exit);
+    expect(serialized).toContain("Public failure");
+    expect(serialized).not.toContain("TOP_SECRET_CAUSE");
+    expect(serialized).not.toContain("NESTED_SECRET_CAUSE");
+    expect(serialized).not.toContain("NESTED_ARRAY_SECRET");
+  });
+
+  it("rejects arbitrary values inside nested empty structs on CLI and toolkit", async () => {
+    const nestedEmpty = implement(defineContract("nestedEmpty", {
+      description: "Accept only an empty nested object.",
+      input: Schema.Struct({
+        nested: Schema.Struct({}),
+      }),
+      output: Schema.String,
+      failure: Schema.Never,
+    }), () => Effect.succeed("ok"));
+
+    const { toolkit, layer } = toToolkit([nestedEmpty]);
+    const jsonSchema = Tool.getJsonSchema(toolkit.tools.nestedEmpty);
+    expect(jsonSchema).toMatchObject({
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        nested: { type: "object", properties: {}, additionalProperties: false },
+      },
+    });
+
+    const runToolkit = (args: Schema.Json) => Effect.runPromise(
+      Effect.gen(function* () {
+        const handlers = yield* toolkit;
+        return yield* Stream.runCollect(yield* handlers.handle("nestedEmpty", args));
+      }).pipe(Effect.provide(layer))
+    );
+    await expect(runToolkit({ nested: {} })).resolves.toMatchObject([{ result: "ok" }]);
+    await expect(runToolkit({ nested: { extra: true } })).rejects.toThrow();
+    await expect(runToolkit({ nested: 42 })).rejects.toThrow();
+    await expect(runToolkit({ nested: [] })).rejects.toThrow();
+
+    const log = vi.fn();
+    const runCli = (nestedArg: unknown) => Effect.runPromise(
+      Command.runWith(toCommand(nestedEmpty), { version: "1.0.0", renderErrors: false })([
+        "--nested", JSON.stringify(nestedArg),
+      ]).pipe(
+        Effect.provide(NodeServices.layer),
+        Effect.provideService(Console.Console, { ...console, log }),
+      )
+    );
+    await runCli({});
+    expect(log).toHaveBeenCalledTimes(1);
+    await expect(runCli({ extra: true })).rejects.toThrow();
+    await expect(runCli(42)).rejects.toThrow();
+    await expect(runCli([])).rejects.toThrow();
   });
 });

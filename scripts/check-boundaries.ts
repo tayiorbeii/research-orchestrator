@@ -27,9 +27,11 @@ export function checkBoundaries(rootDir = repoRoot): string[] {
   const capability = resolve(src, "capability");
   const adapters = resolve(src, "adapters");
   const surfaces = resolve(src, "surfaces");
+  const mcp = resolve(src, "mcp");
+  const cliBase = resolve(src, "cli");
   const diagnostics: string[] = [];
 
-  for (const file of ts.sys.readDirectory(src, [".ts"]).sort()) {
+  for (const file of ts.sys.readDirectory(src, [".ts", ".tsx", ".mts", ".cts"]).sort()) {
     const inCore = isWithin(core, file);
     const inCapability = isWithin(capability, file);
     if (!inCore && !inCapability) continue;
@@ -47,8 +49,10 @@ export function checkBoundaries(rootDir = repoRoot): string[] {
       } else if (target) {
         const specifier = target.text;
         const resolved = resolve(specifier.startsWith(".") ? dirname(file) : root, specifier);
+        const resolvedWithoutExt = resolved.replace(/\.[cm]?[jt]sx?$/, "");
         if (inCore && (
           isWithin(adapters, resolved) || isWithin(surfaces, resolved) ||
+          isWithin(mcp, resolved) || resolvedWithoutExt === cliBase ||
           /^(?:node:)?(?:sqlite|child_process)$/.test(specifier)
         )) report(target, `core cannot import "${specifier}"`);
         if (inCapability && !(

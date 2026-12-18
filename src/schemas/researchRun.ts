@@ -1,5 +1,5 @@
 import { Schema } from "effect";
-import { mutableArray, mutableStruct, optional, strictNested, withDefault } from "./schemaHelpers.js";
+import { mutableArray, mutableStruct, optional, strictNested, withCrossFieldIssues, withDefault } from "./schemaHelpers.js";
 import { FeatureSpecSchema } from "./featureSpec.js";
 import { SearchProbeSchema } from "./searchProbe.js";
 import { CandidateRepoSchema } from "./candidateRepo.js";
@@ -99,49 +99,55 @@ const ResearchRunBaseSchema = mutableStruct({
 
 const RunBriefSchema = strictNested(ResearchBriefSchema);
 
-export const ResearchRunV2Schema = ResearchRunBaseSchema.pipe(Schema.fieldsAssign(mutableStruct({
-  schemaVersion: Schema.Literal(2),
-  evidencePolicyVersion: Schema.Literal("phase2_claim_evidence_v2"),
-  parentRunId: optional(Schema.NonEmptyString),
-  providerName: EvidenceProviderNameSchema,
-  observations: mutableArray(SourceObservationSchema),
-  assessments: mutableArray(ClaimAssessmentSchema),
-  coverage: mutableArray(QuestionCoverageSchema),
-  outcome: RunOutcomeSchema,
-  candidateStates: mutableArray(CandidateStateSchema),
-  explanationResults: mutableArray(RepoExplanationResultSchema),
-  brief: optional(RunBriefSchema),
-  probesV2: optional(mutableArray(SearchProbeV2Schema)),
-  compiledProbes: optional(mutableArray(SearchProbeV2Schema)),
-  probeOutcomes: optional(mutableArray(ProbeOutcomeSchema)),
-  budgetLedger: optional(BudgetLedgerSchema),
-}).fields)).check(Schema.makeFilter(briefRunIssues));
+export const ResearchRunV2Schema = withCrossFieldIssues(
+  ResearchRunBaseSchema.pipe(Schema.fieldsAssign(mutableStruct({
+    schemaVersion: Schema.Literal(2),
+    evidencePolicyVersion: Schema.Literal("phase2_claim_evidence_v2"),
+    parentRunId: optional(Schema.NonEmptyString),
+    providerName: EvidenceProviderNameSchema,
+    observations: mutableArray(SourceObservationSchema),
+    assessments: mutableArray(ClaimAssessmentSchema),
+    coverage: mutableArray(QuestionCoverageSchema),
+    outcome: RunOutcomeSchema,
+    candidateStates: mutableArray(CandidateStateSchema),
+    explanationResults: mutableArray(RepoExplanationResultSchema),
+    brief: optional(RunBriefSchema),
+    probesV2: optional(mutableArray(SearchProbeV2Schema)),
+    compiledProbes: optional(mutableArray(SearchProbeV2Schema)),
+    probeOutcomes: optional(mutableArray(ProbeOutcomeSchema)),
+    budgetLedger: optional(BudgetLedgerSchema),
+  }).fields)),
+  briefRunIssues,
+);
 export type ResearchRunV2 = Schema.Schema.Type<typeof ResearchRunV2Schema>;
 
-export const ResearchRunSchema = ResearchRunBaseSchema.pipe(Schema.fieldsAssign(mutableStruct({
-  schemaVersion: optional(Schema.Literal(2)),
-  observations: optional(mutableArray(SourceObservationSchema)),
-  assessments: optional(mutableArray(ClaimAssessmentSchema)),
-  coverage: optional(mutableArray(QuestionCoverageSchema)),
-  outcome: optional(RunOutcomeSchema),
-  candidateStates: optional(mutableArray(CandidateStateSchema)),
-  explanationResults: optional(mutableArray(RepoExplanationResultSchema)),
-  brief: optional(RunBriefSchema),
-  probesV2: optional(mutableArray(SearchProbeV2Schema)),
-  compiledProbes: optional(mutableArray(SearchProbeV2Schema)),
-  probeOutcomes: optional(mutableArray(ProbeOutcomeSchema)),
-  budgetLedger: optional(BudgetLedgerSchema),
-}).fields)).check(Schema.makeFilter((run) => {
-  if (run.schemaVersion !== 2) return;
-  const issues: Schema.FilterIssue[] = [];
-  for (const key of ["observations", "assessments", "coverage", "outcome", "candidateStates", "explanationResults"] as const) {
-    if (run[key] === undefined) issues.push({ path: [key], issue: "Required for schemaVersion 2" });
-  }
-  if (run.evidencePolicyVersion !== "phase2_claim_evidence_v2") {
-    issues.push({ path: ["evidencePolicyVersion"], issue: "Version 2 runs require the v2 evidence policy" });
-  }
-  return [...issues, ...briefRunIssues(run)];
-}));
+export const ResearchRunSchema = withCrossFieldIssues(
+  ResearchRunBaseSchema.pipe(Schema.fieldsAssign(mutableStruct({
+    schemaVersion: optional(Schema.Literal(2)),
+    observations: optional(mutableArray(SourceObservationSchema)),
+    assessments: optional(mutableArray(ClaimAssessmentSchema)),
+    coverage: optional(mutableArray(QuestionCoverageSchema)),
+    outcome: optional(RunOutcomeSchema),
+    candidateStates: optional(mutableArray(CandidateStateSchema)),
+    explanationResults: optional(mutableArray(RepoExplanationResultSchema)),
+    brief: optional(RunBriefSchema),
+    probesV2: optional(mutableArray(SearchProbeV2Schema)),
+    compiledProbes: optional(mutableArray(SearchProbeV2Schema)),
+    probeOutcomes: optional(mutableArray(ProbeOutcomeSchema)),
+    budgetLedger: optional(BudgetLedgerSchema),
+  }).fields)),
+  (run) => {
+    if (run.schemaVersion !== 2) return [];
+    const issues: Schema.FilterIssue[] = [];
+    for (const key of ["observations", "assessments", "coverage", "outcome", "candidateStates", "explanationResults"] as const) {
+      if (run[key] === undefined) issues.push({ path: [key], issue: "Required for schemaVersion 2" });
+    }
+    if (run.evidencePolicyVersion !== "phase2_claim_evidence_v2") {
+      issues.push({ path: ["evidencePolicyVersion"], issue: "Version 2 runs require the v2 evidence policy" });
+    }
+    return [...issues, ...briefRunIssues(run)];
+  },
+);
 export type ResearchRun = Schema.Schema.Type<typeof ResearchRunSchema>;
 
 function briefRunIssues(run: { brief?: unknown; probeOutcomes?: unknown; budgetLedger?: unknown }): Schema.FilterIssue[] {

@@ -235,7 +235,7 @@ function normalizeIssue(issue: GitHubIssue): IssueProposal {
 /** Convert probe syntax ("a" "b" path:foo) to GitHub code-search qualifiers. */
 function getGhCliToken(): string | undefined {
   try {
-    const token = execFileSync("gh", ["auth", "token"], {
+    const token = execFileSync("gh", ["auth", "token", "--hostname", "github.com"], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
       timeout: 5_000,

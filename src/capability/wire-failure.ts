@@ -9,15 +9,41 @@ interface PublicFailure {
   readonly decode: (value: unknown) => unknown;
 }
 
-// oxlint-disable-next-line anti-slop/no-unknown-parameters, anti-slop/no-unknown-returns -- Opaque schema boundary: only a top-level cause is knowable without a declared child schema.
-const omitCause = (value: unknown): unknown =>
-  Predicate.isObject(value) &&
-  !Array.isArray(value) &&
-  Predicate.hasProperty(value, "cause")
-    ? Object.fromEntries(
-        Object.entries(value).filter(([key]) => key !== "cause")
-      )
-    : value;
+export const omitCause = (
+  value: unknown,
+  seen = new WeakSet<object>()
+): unknown => {
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+
+  if (seen.has(value)) {
+    return undefined;
+  }
+
+  seen.add(value);
+
+  if (Array.isArray(value)) {
+    return value.map((item) => omitCause(item, seen));
+  }
+
+  const sanitized: Record<string, unknown> = {};
+
+  if (value instanceof Error) {
+    sanitized.name = value.name;
+    sanitized.message = value.message;
+  }
+
+  for (const [key, entry] of Object.entries(value)) {
+    if (key === "cause" || key === "stack") {
+      continue;
+    }
+
+    sanitized[key] = omitCause(entry, seen);
+  }
+
+  return sanitized;
+};
 
 const isUnknownArray = Schema.is(Schema.Array(Schema.Unknown));
 

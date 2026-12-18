@@ -1,7 +1,7 @@
 // Vendored from joelhooks/rat-stack@0cde58b98005e67637f2c1c0d303ea5094d14458 (MIT).
 // @effect-diagnostics anyUnknownInErrorContext:off unsafeEffectTypeAssertion:off missingEffectContext:off -- A projection over a heterogeneous list of capabilities erases each one's error and requirement types at the boundary and recovers them for callers through `ToolsOf` / `RequirementsOf`. The three diagnostics above cannot distinguish that boundary from a leak, so they are off for this file only.
 import type { Layer } from "effect";
-import { Effect } from "effect";
+import { Effect, Schema } from "effect";
 import { AiError, Tool, Toolkit } from "effect/ai";
 
 import { CurrentSurface } from "./authorize.js";
@@ -18,7 +18,7 @@ import type {
 } from "./contract.js";
 import { inputJsonSchemaOf } from "./input-json-schema.js";
 import { decodeToolInput } from "./tool-input-schema.js";
-import { wireFailureSchema } from "./wire-failure.js";
+import { omitCause, wireFailureSchema } from "./wire-failure.js";
 
 const toolFor = <
   Name extends string,
@@ -106,6 +106,14 @@ export const toToolkit = <const Caps extends readonly AnyCapability[]>(
         ) => Effect.Effect<unknown, unknown, RequirementsOf<Caps>>;
 
         const decode = decodeToolInput(capability.contract);
+        const encodeFailure = Schema.encodeUnknownEffect(
+          wireFailureSchema(failureSchemaOf(capability.contract))
+        );
+        const sanitizeFailure = (failure: unknown) =>
+          encodeFailure(failure).pipe(
+            Effect.map((encoded) => omitCause(encoded)),
+            Effect.orElseSucceed(() => omitCause(failure))
+          );
         const name = capability.contract.name;
         handlers[name] = (parameters) =>
           decode(parameters).pipe(
@@ -113,7 +121,13 @@ export const toToolkit = <const Caps extends readonly AnyCapability[]>(
               toolName: name,
               description: error.message,
             })),
-            Effect.flatMap(run),
+            Effect.flatMap((input) =>
+              run(input).pipe(
+                Effect.catch((failure) =>
+                  sanitizeFailure(failure).pipe(Effect.flatMap(Effect.fail))
+                )
+              )
+            ),
             Effect.provideService(CurrentSurface, "mcp"),
             Effect.provideContext(context)
           );
