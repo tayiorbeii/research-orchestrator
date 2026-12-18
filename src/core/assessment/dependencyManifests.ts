@@ -1354,6 +1354,16 @@ function tokenizePython(src: string): PyToken[] | undefined {
       const bodyStart = pos;
       let closed = false;
       while (pos < src.length) {
+        if (isFString && src[pos] === "{") {
+          if (src[pos + 1] === "{") {
+            pos += 2;
+            continue;
+          }
+          // PEP 701/750 f-strings and t-strings allow arbitrary nested expressions
+          // and reused quote delimiters inside `{...}`; fail closed so string
+          // contents can never be tokenized as top-level calls.
+          return undefined;
+        }
         if (isTriple) {
           if (src.startsWith(quote, pos)) {
             const body = src.slice(bodyStart, pos);
@@ -1946,8 +1956,10 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
           }
           if (PACKAGING_SETUP_MODULES.has(mod.name)) {
             if (explicitAs || !mod.name.includes(".")) {
+              shadowBinding(bound);
               moduleAliases.set(bound, mod.name);
             } else {
+              shadowBinding(mod.name);
               verifiedDottedModules.add(mod.name);
             }
           } else if (explicitAs || !PACKAGING_IMPORT_PARENTS.has(mod.name)) {
@@ -1995,11 +2007,16 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
             if (PACKAGING_SETUP_MODULES.has(mod.name)) {
               if (importedName === "setup") {
                 everBoundPackagingAliases.add(bound);
+                shadowBinding(bound);
                 if (!packagingModuleAttrTainted) {
                   packagingSetupAliases.add(bound);
                 }
+              } else {
+                shadowBinding(bound);
+                unsafeVars.add(bound);
               }
             } else if (PACKAGING_IMPORT_PARENTS.has(mod.name) && importedName === "core") {
+              shadowBinding(bound);
               moduleAliases.set(bound, `${mod.name}.core`);
             } else {
               shadowBinding(bound);

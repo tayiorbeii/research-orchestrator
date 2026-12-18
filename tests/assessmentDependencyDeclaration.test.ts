@@ -597,6 +597,34 @@ _ = t"{REQS.clear()}"
 setup(name="x", install_requires=REQS)
 `;
     expect(dependencyDeclarationAssessor(unfiledClaim("ghost", ">=1.0"), [observation({ path: "setup.py", excerpt: tstringMutatedVars })]).status).toBe("partial");
+
+    const reimportedExistingAliasAfterTaint = `
+from setuptools import setup as s
+import setuptools
+setuptools.setup = dict
+from setuptools import setup as s
+s(name="x", install_requires=["ghost>=1.0"])
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("ghost", ">=1.0"), [observation({ path: "setup.py", excerpt: reimportedExistingAliasAfterTaint })]).status).toBe("partial");
+
+    const tripleQuotedTstringSpoiler = [
+      "from setuptools import setup",
+      '_ = t"""{"""',
+      'setup(name="x", install_requires=["ghost>=1.0"])',
+      '"""}"""',
+    ].join("\n");
+    const parsedTstringSpoiler = parseDependencyManifest("setup_py", tripleQuotedTstringSpoiler);
+    expect(parsedTstringSpoiler.entries).toEqual([]);
+    expect(parsedTstringSpoiler.incompleteCoverage).toBe(true);
+    expect(dependencyDeclarationAssessor(unfiledClaim("ghost", ">=1.0"), [observation({ path: "setup.py", excerpt: tripleQuotedTstringSpoiler })]).status).toBe("partial");
+
+    const tripleQuotedFstringSpoiler = [
+      "from setuptools import setup",
+      '_ = f"""{"""',
+      'setup(name="x", install_requires=["ghost>=1.0"])',
+      '"""}"""',
+    ].join("\n");
+    expect(dependencyDeclarationAssessor(unfiledClaim("ghost", ">=1.0"), [observation({ path: "setup.py", excerpt: tripleQuotedFstringSpoiler })]).status).toBe("partial");
   });
 
   it("retains limitations from other incomplete manifests alongside partial matches and bounds TOML traversal and validity", () => {
