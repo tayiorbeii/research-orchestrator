@@ -162,11 +162,14 @@ export class SqliteCacheStore implements CacheStore {
   getPublicBlob(repo: string, sha: string): Effect.Effect<PublicBlobRecord | undefined, Error> {
     return sqliteEffect(() => {
       if (this.privacyPolicy === "disabled" || !this.persistPublicShaBlobs || !isImmutableSha(sha)) return;
-      const row = this.handle.db.prepare("SELECT blob_sha256, repo_is_private, redacted FROM public_blobs WHERE repo = ? AND sha = ?")
+      const row = this.handle.db.prepare("SELECT blob_sha256, byte_length, repo_is_private, redacted FROM public_blobs WHERE repo = ? AND sha = ?")
         .get(redactCacheText(repo), sha.toLowerCase());
       if (typeof row?.blob_sha256 !== "string" || !CAS_DIGEST.test(row.blob_sha256) || !this.canPersist(row.repo_is_private === 1)) return;
       try {
-        return { repo, sha, bytes: readFileSync(this.blobPath(row.blob_sha256)), redacted: row.redacted === 1 };
+        const bytes = readFileSync(this.blobPath(row.blob_sha256));
+        if (typeof row.byte_length === "number" && bytes.byteLength !== row.byte_length) return;
+        if (sha256(bytes) !== row.blob_sha256) return;
+        return { repo, sha, bytes, redacted: row.redacted === 1 };
       } catch (error) {
         if (!missingFile(error)) throw error;
       }
@@ -203,9 +206,15 @@ export class SqliteCacheStore implements CacheStore {
       withImmediateTransaction(db, () => {
         if (options.includeQuota) db.exec("DELETE FROM quota_buckets");
         if (options.repo !== undefined) {
-          const repo = redactCacheText(options.repo);
-          db.prepare("DELETE FROM public_blobs WHERE repo = ?").run(repo);
-          if (options.includeValidators !== false) db.prepare("DELETE FROM http_validators WHERE repo = ?").run(repo);
+          const repo = redactCacheText(options.repo).toLowerCase();
+          db.prepare("DELETE FROM public_blobs WHERE LOWER(repo) = ?").run(repo);
+          if (options.includeValidators !== false) db.prepare("DELETE FROM http_validators WHERE LOWER(repo) = ?").run(repo);
+          const deleteSearch = db.prepare("DELETE FROM search_cache WHERE cache_key = ?");
+          for (const row of db.prepare("SELECT cache_key, payload_json FROM search_cache").all()) {
+            if (typeof row.cache_key === "string" && payloadReferencesRepo(row.payload_json, repo)) {
+              deleteSearch.run(row.cache_key);
+            }
+          }
           return;
         }
         db.exec("DELETE FROM search_cache; DELETE FROM public_blobs");
@@ -332,4 +341,29 @@ export class SqliteCacheStore implements CacheStore {
 
 export function makeSqliteCacheStoreLayer(options: SqliteCacheStoreOptions = {}) {
   return Layer.effect(CacheStorePort, Effect.map(scopedResearchDb(options), (handle) => new SqliteCacheStore(handle, options)));
+}
+
+function payloadReferencesRepo(rawJson: unknown, targetLower: string): boolean {
+  if (typeof rawJson !== "string") return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return true;
+  }
+  const stack: unknown[] = [parsed];
+  const seen = new Set<object>();
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (typeof current !== "object" || current === null || seen.has(current)) continue;
+    seen.add(current);
+    if (Array.isArray(current)) {
+      for (const item of current) stack.push(item);
+      continue;
+    }
+    const record = current as Record<string, unknown>;
+    if (typeof record.repo === "string" && record.repo.toLowerCase() === targetLower) return true;
+    for (const value of Object.values(record)) stack.push(value);
+  }
+  return false;
 }

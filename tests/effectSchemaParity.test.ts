@@ -471,21 +471,31 @@ describe("MCP Effect inputs", () => {
     try {
       await client.connect(clientTransport);
       const { tools } = await client.listTools();
-      const inputs = {
+      const legacyInputs = {
         "research.planResearch": { goal: "Find a source example for Astro middleware." },
         "research.findImplementations": { goal: text },
         "research.scoreRepos": { featureSpec: feature, candidates: [] },
         "research.explainRepoPattern": { featureSpec: feature, repos: [repo] },
         "research.writePlanArtifact": { outDir: "unused" },
       };
-      expect(tools.map(({ name }) => name).sort()).toEqual(Object.keys(inputs).sort());
+      expect(tools.map(({ name }) => name)).toEqual(expect.arrayContaining([
+        ...Object.keys(legacyInputs),
+        "research.plan", "research.find", "research.artifacts",
+        "gh.searchCode", "gh.searchRepos", "gh.getFile", "gh.getTree", "gh.getPr",
+        "repo.explain", "repo.callGraph", "cache.clear", "system.doctor", "system.eval", "system.schema",
+      ]));
+      expect(tools).toHaveLength(19);
       for (const tool of tools) {
         expect(tool.inputSchema.additionalProperties).toBe(false);
-        const args = inputs[tool.name as keyof typeof inputs];
+      }
+      for (const [name, args] of Object.entries(legacyInputs)) {
         await expect(
-          client.callTool({ name: tool.name, arguments: { ...args, unexpected: true } }),
+          client.callTool({ name, arguments: { ...args, unexpected: true } }),
         ).rejects.toMatchObject({ code: ErrorCode.InvalidParams, message: expect.stringContaining("unexpected") });
       }
+      await expect(
+        client.callTool({ name: "gh.getFile", arguments: { repo, path: "README.md", unexpected: true } }),
+      ).rejects.toMatchObject({ code: ErrorCode.InvalidParams, message: expect.stringContaining("unexpected") });
 
       await expect(
         client.callTool({ name: "research.planResearch", arguments: { goal: 123 } as never }),
@@ -500,11 +510,16 @@ describe("MCP Effect inputs", () => {
         client.callTool({ name: "research.planResearch" }),
       ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
 
-      const refinementError = await client.callTool({ name: "research.planResearch", arguments: {} });
-      expect(refinementError).toMatchObject({
-        isError: true,
-        content: [{ text: expect.stringContaining('"code": "incomplete_results"') }],
-      });
+      await expect(
+        client.callTool({ name: "research.planResearch", arguments: {} }),
+      ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
+
+      await expect(
+        client.callTool({ name: "research.findImplementations", arguments: {} }),
+      ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
+
+      const ownedPlan = await client.callTool({ name: "research.plan", arguments: legacyInputs["research.planResearch"] });
+      expect(ownedPlan).toMatchObject({ content: [{ text: expect.stringContaining('"researchPerformed": false') }] });
 
       const planInput = tools.find(({ name }) => name === "research.planResearch")?.inputSchema;
       expect(planInput?.properties?.brief).toMatchObject({ anyOf: expect.arrayContaining([
@@ -535,7 +550,7 @@ describe("MCP Effect inputs", () => {
         content: [{ text: expect.stringContaining("invalid_unrecognized_keys") }],
       });
 
-      const valid = await client.callTool({ name: "research.planResearch", arguments: inputs["research.planResearch"] });
+      const valid = await client.callTool({ name: "research.planResearch", arguments: legacyInputs["research.planResearch"] });
       expect(valid).toMatchObject({ content: [{ text: expect.stringContaining('"researchPerformed": false') }] });
       expect(valid.isError).toBeUndefined();
 
@@ -545,6 +560,22 @@ describe("MCP Effect inputs", () => {
         name: "research.writePlanArtifact", arguments: { runId: randomUUID(), outDir: "unused" },
       });
       expect(cacheError).toMatchObject({ isError: true, content: [{ text: expect.stringContaining('"code": "not_found"') }] });
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("enforces tool call deadlines on createServer", async () => {
+    const server = createServer({ timeoutMsFor: () => 1 });
+    const client = new Client({ name: "timeout-test", version: "1.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    try {
+      await client.connect(clientTransport);
+      await expect(
+        client.callTool({ name: "system.eval", arguments: {} }),
+      ).rejects.toMatchObject({ code: ErrorCode.InternalError, message: expect.stringContaining("Tool call timed out.") });
     } finally {
       await client.close();
       await server.close();

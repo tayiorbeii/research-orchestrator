@@ -4,10 +4,7 @@ import { extractSchemaIssues, safeDecodeStrict, toStrictJsonSchema } from "../sc
 import { redactLocalArtifactText } from "../core/redact.js";
 import { capabilityFailure } from "../core/contracts/failure.js";
 import type { LiveLayerOptions } from "./layers.js";
-import {
-  findImplementations,
-  findImplementationsBaseInputSchema,
-} from "../mcp/tools/findImplementations.js";
+import { findImplementations, findImplementationsBaseInputSchema, findImplementationsInputSchema } from "../mcp/tools/findImplementations.js";
 import { scoreRepos, scoreReposInputSchema } from "../mcp/tools/scoreRepos.js";
 import {
   explainRepoPattern,
@@ -20,7 +17,7 @@ import {
 import {
   planResearch,
   planResearchAdvertisedInputSchema,
-  planResearchBaseInputSchema,
+  planResearchInputSchema,
 } from "../mcp/tools/planResearch.js";
 
 
@@ -32,7 +29,7 @@ export function legacyTools(options: LiveLayerOptions = {}) {
     "research.planResearch",
     "Draft or revise a structured research brief with host lookup submissions and return readiness or question-scoped vocabulary needs. Planning does not perform provider research.",
     planResearchAdvertisedInputSchema,
-    planResearchBaseInputSchema,
+    planResearchInputSchema,
     planResearch,
   );
 
@@ -41,7 +38,7 @@ export function legacyTools(options: LiveLayerOptions = {}) {
     "research.findImplementations",
     "Find, score, and optionally prove repositories that implement a requested feature. Defaults to mock mode; pass mode:'octocode'|'github' when those providers are configured.",
     findImplementationsBaseInputSchema,
-    findImplementationsBaseInputSchema,
+    findImplementationsInputSchema,
     (input) => findImplementations(input, {}, options),
   );
   register(
@@ -58,7 +55,7 @@ export function legacyTools(options: LiveLayerOptions = {}) {
     "Answer implementation questions for one or more selected repositories, with evidence anchors. DeepWiki enrichment is used only when configured and never as sole proof.",
     explainRepoPatternInputSchema,
     explainRepoPatternInputSchema,
-    explainRepoPattern,
+    (input) => explainRepoPattern(input, options),
   );
   register(
     tools,
@@ -72,7 +69,30 @@ export function legacyTools(options: LiveLayerOptions = {}) {
   return tools;
 }
 
+export function timeoutMsFor(name: string): number {
+  switch (name) {
+    case "research.find":
+    case "research.findImplementations":
+      return 31 * 60_000;
+    case "repo.callGraph":
+    case "research.explainRepoPattern":
+      return 3 * 60_000;
+    case "system.doctor":
+    case "system.eval":
+    case "repo.explain":
+      return 90_000;
+    default:
+      return 60_000;
+  }
+}
+
+export async function validateToolInput(tool: RegisteredTool, input: unknown): Promise<string | undefined> {
+  if (tool.validate) return tool.validate(input);
+  return legacyInputError(tool, input);
+}
+
 export function legacyInputError(tool: RegisteredTool, input: unknown): string | undefined {
+  if (!tool.inputSchema) return undefined;
   const validated = safeDecodeStrict(tool.inputSchema, input);
   if (validated._tag === "Success") return undefined;
   const details = extractSchemaIssues(validated.failure)
@@ -82,6 +102,8 @@ export function legacyInputError(tool: RegisteredTool, input: unknown): string |
 }
 
 export async function callLegacyTool(tool: RegisteredTool, input: unknown) {
+  if (tool.call) return tool.call(input);
+  if (!tool.handler) throw new Error(`Tool ${tool.definition.name} has no handler.`);
   try {
     const result = await tool.handler(input);
     return { content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }] };
@@ -96,8 +118,10 @@ export async function callLegacyTool(tool: RegisteredTool, input: unknown) {
 
 export interface RegisteredTool {
   definition: Tool;
-  inputSchema: Schema.ConstraintDecoder<unknown>;
-  handler: (input: unknown) => Promise<unknown>;
+  inputSchema?: Schema.ConstraintDecoder<unknown>;
+  validate?: (input: unknown) => Promise<string | undefined>;
+  handler?: (input: unknown) => Promise<unknown>;
+  call?: (input: unknown) => Promise<{ isError?: boolean; content: Array<{ type: "text"; text: string }> }>;
 }
 
 function register(

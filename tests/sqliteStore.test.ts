@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect, Layer } from "effect";
@@ -377,5 +377,74 @@ describe("cached evidence provider", () => {
     expect(await cached.searchCode([probe])).toEqual([]);
     expect(code).toHaveBeenCalledTimes(2);
     expect(run(quota.snapshot("code_search")).remaining).toBe(9);
+  });
+
+  it("never authorizes new writes from stale cached metadata when a repo becomes private", async () => {
+    const targetRepo = "example/reclassified";
+    const provider = mockProvider();
+    const meta = vi.spyOn(provider, "getRepoMetadata")
+      .mockResolvedValueOnce({ repo: targetRepo, owner: "example", name: "reclassified", visibility: "public" })
+      .mockResolvedValueOnce({ repo: targetRepo, owner: "example", name: "reclassified", visibility: "private" });
+    const file = vi.spyOn(provider, "getFile").mockResolvedValue({
+      provider: "mock", repo: targetRepo, path: "secret.ts", ref: sha, resolvedRevision: sha,
+      readStatus: "complete", content: "export const tokenHint = 'visible-before-recheck';",
+    });
+
+    const session1 = new CachedEvidenceProvider(provider, cache, quota);
+    expect((await session1.getRepoMetadata({ repo: targetRepo })).visibility).toBe("public");
+
+    // Second instance starts without live session confirmation: reading cached metadata must NOT mark it public for new writes.
+    const session2 = new CachedEvidenceProvider(provider, cache, quota);
+    expect((await session2.getRepoMetadata({ repo: targetRepo })).visibility).toBe("public");
+    expect((await session2.getFile({ repo: targetRepo, path: "secret.ts", ref: sha })).content).toContain("visible-before-recheck");
+    expect(meta).toHaveBeenCalledTimes(1);
+    expect(file).toHaveBeenCalledTimes(1);
+    expect(handle.db.prepare("SELECT * FROM public_blobs WHERE LOWER(repo) = ?").all(targetRepo)).toHaveLength(0);
+
+    // Expire metadata TTL, fetch live private metadata, and confirm future requests still do not leak into public_blobs.
+    now += 61_000;
+    expect((await session2.getRepoMetadata({ repo: targetRepo })).visibility).toBe("private");
+    await session2.getFile({ repo: targetRepo, path: "secret.ts", ref: sha });
+    expect(meta).toHaveBeenCalledTimes(2);
+    expect(file).toHaveBeenCalledTimes(2);
+    expect(handle.db.prepare("SELECT * FROM public_blobs WHERE LOWER(repo) = ?").all(targetRepo)).toHaveLength(0);
+  });
+
+  it("rejects tampered CAS blob bytes and re-fetches from upstream", async () => {
+    const targetRepo = "example/tampered";
+    const clean = "export const intact = true;";
+    const provider = mockProvider();
+    const file = vi.spyOn(provider, "getFile").mockResolvedValue({
+      provider: "mock", repo: targetRepo, path: "intact.ts", ref: sha, resolvedRevision: sha,
+      readStatus: "complete", content: clean,
+    });
+    const cached = new CachedEvidenceProvider(provider, cache, quota, { repoIsPrivate: () => false });
+    expect((await cached.getFile({ repo: targetRepo, path: "intact.ts", ref: sha })).content).toBe(clean);
+
+    const row = handle.db.prepare("SELECT sha, blob_sha256 FROM public_blobs WHERE LOWER(repo) = ?").get(targetRepo) as { sha: string; blob_sha256: string };
+    writeFileSync(join(handle.blobsDir, row.blob_sha256.slice(0, 2), row.blob_sha256), "export const intact = false;", "utf8");
+
+    expect(run(cache.getPublicBlob(targetRepo, row.sha))).toBeUndefined();
+    expect((await cached.getFile({ repo: targetRepo, path: "intact.ts", ref: sha })).content).toBe(clean);
+    expect(file).toHaveBeenCalledTimes(2);
+  });
+
+  it("clears per-repo search cache rows case-insensitively while preserving unrelated repos", async () => {
+    const provider = mockProvider();
+    const search = vi.spyOn(provider, "searchCode")
+      .mockResolvedValueOnce([{ repo: "Example/First", path: "a.ts", probeId: "p1", snippet: "a", visibility: "public" }])
+      .mockResolvedValueOnce([{ repo: "Example/Second", path: "b.ts", probeId: "p2", snippet: "b", visibility: "public" }])
+      .mockResolvedValueOnce([{ repo: "Example/First", path: "a.ts", probeId: "p1", snippet: "a2", visibility: "public" }]);
+
+    const cached = new CachedEvidenceProvider(provider, cache, quota);
+    const p1 = { ...probe, id: "p1", query: "alpha" };
+    const p2 = { ...probe, id: "p2", query: "beta" };
+    await cached.searchCode([p1]);
+    await cached.searchCode([p2]);
+
+    run(cache.clear({ repo: "example/first" }));
+    expect((await cached.searchCode([p2]))[0]?.snippet).toBe("b");
+    expect((await cached.searchCode([p1]))[0]?.snippet).toBe("a2");
+    expect(search).toHaveBeenCalledTimes(3);
   });
 });

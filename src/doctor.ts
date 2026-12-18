@@ -34,9 +34,7 @@ function checkGhCli(): { status: string; authenticated: boolean } {
   if (version.status !== 0) return { status: "not found", authenticated: false };
 
   const cliVersion = /^gh version (\d+\.\d+\.\d+(?:-[\w.-]+)?)(?:\s|$)/.exec(version.stdout)?.[1] ?? "version unknown";
-  const env = { ...process.env };
-  delete env.GITHUB_TOKEN;
-  delete env.GH_TOKEN;
+  const env = { ...process.env, GH_DEBUG: "", GH_PROMPT_DISABLED: "1" };
   const authenticated = spawnSync("gh", ["auth", "status", "--hostname", "github.com"], {
     env,
     stdio: "ignore",

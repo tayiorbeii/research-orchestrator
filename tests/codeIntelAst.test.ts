@@ -15,6 +15,7 @@ import {
   materializePinnedRepo,
   tarballArchiveWarnings,
 } from "../src/adapters/code-intel/index.js";
+import { readCommitFileSnapshot, readRepoFile } from "../src/adapters/code-intel/sourceFiles.js";
 
 let directory: string;
 let root: string;
@@ -168,5 +169,15 @@ describe("pinned Git materialization", () => {
     })).pipe(Effect.provide(makeRepoMaterializerLayer({ cacheDir }))));
     await expect(access(path)).rejects.toMatchObject({ code: "ENOENT" });
     expect(tarballArchiveWarnings().join(" ")).toMatch(/submodule.*Git LFS/);
+  });
+
+  it("rejects non-commit Git objects such as tree OIDs in commit snapshot readers", async () => {
+    await write("main.ts", "export const entry = true;\n");
+    await symlink("main.ts", join(root, "symlink.ts"));
+    const commitSha = commitFixture();
+    const treeSha = execFileSync("git", ["rev-parse", `${commitSha}^{tree}`], { cwd: root, encoding: "utf8" }).trim();
+    const treePinned = { repo: "example/tree", localPath: root, revision: treeSha, cleanup: async () => undefined };
+    await expect(readCommitFileSnapshot(treePinned, "main.ts")).rejects.toThrow("Git commit object");
+    await expect(readRepoFile(treePinned, "main.ts")).rejects.toThrow("Git commit object");
   });
 });

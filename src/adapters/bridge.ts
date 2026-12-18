@@ -186,7 +186,7 @@ export function githubRevisionResolver(config: { github?: GitHubEvidenceProvider
     if (rest.configured) return rest;
     if (config.github) return undefined;
     const runner = createGhRunner();
-    return await hasGhAuth(runner, true) ? new GhGitHubEvidenceProvider({ runner }) : undefined;
+    return await hasGhAuth(runner) ? new GhGitHubEvidenceProvider({ runner }) : undefined;
   };
   let provider: ReturnType<typeof resolve> | undefined;
   return async (input) => {

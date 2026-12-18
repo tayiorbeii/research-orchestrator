@@ -199,4 +199,25 @@ fi
       GH_TOKEN: "fake",
     })).toBe(complete);
   });
+
+  it("evaluates gh CLI against the same GITHUB_TOKEN env override that gh executions inherit", async () => {
+    const dir = scratch();
+    writeFileSync(join(dir, "gh"), `#!/bin/sh
+case "$*" in
+  --version) printf '%s\n' 'gh version 2.99.0' ;;
+  'auth status --hostname github.com'|'api --hostname github.com /user')
+    [ -z "$GITHUB_TOKEN" ] && exit 0 || exit 1
+    ;;
+  *) exit 99 ;;
+esac
+`, { mode: 0o755 });
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.stubEnv("PATH", dir);
+    vi.stubEnv("GITHUB_TOKEN", "expired-env-token");
+    vi.stubGlobal("fetch", async () => new Response('{"message":"Bad credentials"}', { status: 401 }));
+    expect(await runDoctor("configured")).toBe(false);
+    const output = log.mock.calls.flat().join("\n");
+    expect(output).toContain("gh CLI: installed (unauthenticated)");
+    expect(output).toContain("GitHub auth: access_denied");
+  });
 });

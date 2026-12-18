@@ -9,7 +9,7 @@ import {
   getTreeCapability, planCapability, schemaCapability, scoreReposCapability, searchCodeCapability,
   searchReposCapability, writePlanArtifactCapability,
 } from "../core/contracts/index.js";
-import { fail, parseArgs } from "./legacy-cli.js";
+import { fail, validateCommandFlags } from "./legacy-cli.js";
 import { makeLiveLayer, type LiveLayerOptions } from "./layers.js";
 
 const commands = {
@@ -117,21 +117,24 @@ export async function runCapabilityCli(args: string[], options: LiveLayerOptions
     return 0;
   }
 
-  const { flags } = parseArgs(args);
+  const commandArgs = args.slice(1);
   switch (first) {
     case "doctor": {
+      validateCommandFlags(commandArgs, "doctor");
       const report = await runEffect(invoke(doctorCapability, {}), layer);
       for (const line of report.lines) process.stdout.write(`${line}\n`);
       return report.ready ? 0 : 2;
     }
     case "eval": {
-      const out = flags.get("out");
+      const validatedFlags = validateCommandFlags(commandArgs, "eval", { valueFlags: ["out"] });
+      const out = validatedFlags.get("out");
       writeJson(await runEffect(invoke(evalCapability, typeof out === "string" ? { outFile: out } : {}), layer));
       return 0;
     }
     case "artifacts": {
-      const runId = flags.get("run-id");
-      const outDir = flags.get("out");
+      const validatedFlags = validateCommandFlags(commandArgs, "artifacts", { valueFlags: ["run-id", "out"] });
+      const runId = validatedFlags.get("run-id");
+      const outDir = validatedFlags.get("out");
       if (typeof runId !== "string" || runId.trim() === "") fail("--run-id is required");
       if (typeof outDir !== "string" || outDir.trim() === "") fail("--out is required");
       const result = await runEffect(invoke(artifactsCapability, { runId, outDir }), layer);

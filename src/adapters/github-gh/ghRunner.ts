@@ -4,7 +4,6 @@ export interface GhRunOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
   discardOutput?: boolean;
-  storedAuthOnly?: boolean;
 }
 
 export interface GhCommandResult {
@@ -55,10 +54,6 @@ export function createGhRunner(config: { maxStdoutBytes?: number; timeoutMs?: nu
         let child: ChildProcess;
         try {
           const env: NodeJS.ProcessEnv = { ...process.env, GH_DEBUG: "", GH_PROMPT_DISABLED: "1" };
-          if (options.storedAuthOnly) {
-            delete env.GH_TOKEN;
-            delete env.GITHUB_TOKEN;
-          }
           child = spawn("gh", args, {
             shell: false,
             stdio: options.discardOutput ? ["ignore", "ignore", "ignore"] : ["ignore", "pipe", "pipe"],
@@ -155,10 +150,10 @@ export function createGhRunner(config: { maxStdoutBytes?: number; timeoutMs?: nu
   };
 }
 
-export async function hasGhAuth(runner: GhCommandRunner, storedAuthOnly = false): Promise<boolean> {
+export async function hasGhAuth(runner: GhCommandRunner): Promise<boolean> {
   try {
     const result = await runner.run(["auth", "status", "--hostname", "github.com"], {
-      discardOutput: true, storedAuthOnly, timeoutMs: 5_000,
+      discardOutput: true, timeoutMs: 5_000,
     });
     return result.exitCode === 0;
   } catch {

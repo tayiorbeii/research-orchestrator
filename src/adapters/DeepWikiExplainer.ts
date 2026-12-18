@@ -5,7 +5,10 @@ import type {
   RepoExplainer,
   RepoRef,
 } from "./EvidenceProvider.js";
-import { providerNotConfigured } from "../core/errors.js";
+import { providerNotConfigured, ResearchError } from "../core/errors.js";
+
+export type DeepWikiVisibility = "public" | "private" | "internal" | "unknown";
+export type DeepWikiRepoRef = RepoRef & { visibility?: DeepWikiVisibility; private?: boolean };
 
 export interface DeepWikiFreshness {
   lastIndexedAt?: string;
@@ -25,6 +28,10 @@ export interface DeepWikiExplainerConfig {
    * header from the reachability probe is used as a best-effort proxy.
    */
   getFreshness?: (repo: string) => Promise<DeepWikiFreshness>;
+  /** Opt in explicitly before sending private repository names or questions to DeepWiki. */
+  allowPrivate?: boolean;
+  /** Resolve visibility when RepoRef omits public/private metadata. */
+  getVisibility?: (repo: RepoRef) => DeepWikiVisibility | Promise<DeepWikiVisibility>;
   /** Freshness window; stale pages trigger fallback (docs/05_deepwiki_adapter.md). */
   maxAgeDays?: number;
   fetchImpl?: typeof fetch;
@@ -56,17 +63,51 @@ export class DeepWikiExplainer implements RepoExplainer {
     return typeof this.config.askQuestion === "function";
   }
 
+  private async checkVisibility(repo: DeepWikiRepoRef): Promise<{ allowed: true } | { allowed: false; reason: string }> {
+    if (!/^[\w.-]+\/[\w.-]+$/.test(repo.repo) || repo.repo.split("/").some((part) => part === "." || part === "..")) {
+      return { allowed: false, reason: "DeepWiki requires a GitHub owner/name repository identifier." };
+    }
+    const reported: DeepWikiVisibility = repo.private === true
+      ? "private"
+      : repo.visibility ?? (repo.private === false ? "public" : "unknown");
+    let visibility: DeepWikiVisibility = reported;
+    if (reported !== "private" && reported !== "internal" && this.config.getVisibility) {
+      try {
+        visibility = await this.config.getVisibility(repo);
+      } catch {
+        visibility = "unknown";
+      }
+    }
+    if (visibility === "public" || ((visibility === "private" || visibility === "internal") && this.config.allowPrivate === true)) {
+      return { allowed: true };
+    }
+    return {
+      allowed: false,
+      reason: visibility === "private" || visibility === "internal"
+        ? "DeepWiki access to private repositories requires explicit opt-in."
+        : "DeepWiki requires a confirmed public repository.",
+    };
+  }
+
   /**
    * Cheap availability probe: does a DeepWiki page exist for this repo?
    * Never throws for network issues — reports available:false with a reason
    * so callers fall back to Octocode.
    */
-  async canExplain(repo: RepoRef): Promise<CapabilityResult> {
+  async canExplain(repo: DeepWikiRepoRef): Promise<CapabilityResult> {
     if (!this.configured) {
       return {
         provider: "deepwiki",
         available: false,
         reason: "DeepWiki bridge not configured. " + NOT_CONFIGURED_HINT,
+      };
+    }
+    const access = await this.checkVisibility(repo);
+    if (!access.allowed) {
+      return {
+        provider: "deepwiki",
+        available: false,
+        reason: access.reason,
       };
     }
     try {
@@ -123,9 +164,18 @@ export class DeepWikiExplainer implements RepoExplainer {
     return {};
   }
 
-  async explain(input: ExplainInput): Promise<ExplainOutput> {
+  async explain(input: ExplainInput & { repo: DeepWikiRepoRef }): Promise<ExplainOutput> {
+    if (input.repo.private === true || input.repo.visibility === "private" || input.repo.visibility === "internal") {
+      if (this.config.allowPrivate !== true) {
+        throw new ResearchError("access_denied", "DeepWiki access to private repositories requires explicit opt-in.", { recoverable: false });
+      }
+    }
     const ask = this.config.askQuestion;
     if (!ask) throw providerNotConfigured("DeepWiki", NOT_CONFIGURED_HINT);
+    const access = await this.checkVisibility(input.repo);
+    if (!access.allowed) {
+      throw new ResearchError("access_denied", access.reason, { recoverable: false });
+    }
 
     // Re-apply the per-call freshness policy on top of the config default
     // (the policy only ever escalates toward stale, never un-stales).

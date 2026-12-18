@@ -6,7 +6,7 @@ import { validateBrief } from "../brief/validateBrief.js";
 import { ResearchBriefSchema } from "../../schemas/researchBrief.js";
 import { ResearchError } from "../errors.js";
 import type { EvidenceProvider } from "../ports/EvidenceProvider.js";
-import type { RunStore } from "../ports/ResearchRuntime.js";
+import { trackRepoVisibility, type RunStore } from "../ports/ResearchRuntime.js";
 import { writeArtifacts } from "../writeArtifacts.js";
 import { runAnchors } from "../pipeline.js";
 import type { ResearchRunV2 } from "../../schemas/researchRun.js";
@@ -53,6 +53,7 @@ export type FindImplementationsInput = Schema.Schema.Type<typeof findImplementat
 export interface FindDependencies {
   provider: EvidenceProvider;
   runs: RunStore;
+  noCache?: boolean;
   resumeRun?: ResearchRunV2;
   executeBrief?: typeof executeBrief;
   draftBriefFromGoal?: typeof draftBriefFromGoal;
@@ -76,7 +77,8 @@ export async function loadFindParent(runs: RunStore, runId: string, providerName
 }
 
 export async function findImplementations(parsed: FindImplementationsInput, deps: FindDependencies) {
-  const { provider, runs } = deps;
+  const { provider: rawProvider, runs } = deps;
+  const { provider, visibility } = trackRepoVisibility(rawProvider);
   const resumeRun = parsed.resumeRunId
     ? deps.resumeRun ?? await loadFindParent(runs, parsed.resumeRunId, provider.name, parsed.brief?.id)
     : undefined;
@@ -102,7 +104,12 @@ export async function findImplementations(parsed: FindImplementationsInput, deps
   });
   const evidence = runAnchors(run);
   if (parsed.outDir) run.artifacts = await writeArtifacts(run, parsed.outDir, { evidence });
-  if (!parsed.noCache) await runs.saveRun(run);
+  if (!parsed.noCache && !deps.noCache) {
+    const savedPath = await runs.saveRun(run, { repoVisibility: visibility });
+    if (!savedPath) {
+      run.warnings.push("Run was not cached locally because repository visibility could not be confirmed as public.");
+    }
+  }
 
   return {
     runId: run.id,

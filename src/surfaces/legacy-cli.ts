@@ -104,6 +104,50 @@ export function fail(message: string): never {
   throw new UsageError(message);
 }
 
+export interface CommandFlagSpec {
+  readonly valueFlags?: readonly string[];
+  readonly booleanFlags?: readonly string[];
+}
+
+export function validateCommandFlags(
+  args: readonly string[],
+  command: string,
+  spec: CommandFlagSpec = {},
+): Map<string, string | boolean> {
+  const valueSet = new Set(spec.valueFlags ?? []);
+  const booleanSet = new Set(spec.booleanFlags ?? []);
+  const flags = new Map<string, string | boolean>();
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (!arg.startsWith("--")) {
+      fail(`unexpected argument '${arg}' for ${command}`);
+    }
+    const eqIndex = arg.indexOf("=");
+    const key = eqIndex === -1 ? arg.slice(2) : arg.slice(2, eqIndex);
+    if (!key) fail(`invalid flag '${arg}' for ${command}`);
+    if (booleanSet.has(key)) {
+      if (eqIndex !== -1) fail(`--${key} does not take a value`);
+      flags.set(key, true);
+      continue;
+    }
+    if (valueSet.has(key)) {
+      if (eqIndex !== -1) {
+        const inline = arg.slice(eqIndex + 1);
+        if (!inline || inline.startsWith("--")) fail(`--${key} requires a value`);
+        flags.set(key, inline);
+      } else {
+        const next = args[i + 1];
+        if (next === undefined || next.startsWith("--")) fail(`--${key} requires a value`);
+        flags.set(key, next);
+        i += 1;
+      }
+      continue;
+    }
+    fail(`unknown option '--${key}' for ${command}`);
+  }
+  return flags;
+}
+
 export async function commandFind(flags: Map<string, string | boolean>, options: LiveLayerOptions): Promise<number> {
   const goal = flags.get("goal");
   const briefPath = flags.get("brief");

@@ -1,7 +1,17 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Effect } from "effect";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GitHubEvidenceProvider } from "../src/adapters/GitHubEvidenceProvider.js";
+import { openResearchDb, SqliteQuotaCoordinator } from "../src/adapters/sqlite-store/index.js";
+import { looksLikeSecret, redactSecrets } from "../src/core/redact.js";
 
-afterEach(() => vi.unstubAllEnvs());
+const scratchDirs: string[] = [];
+afterEach(() => {
+  vi.unstubAllEnvs();
+  for (const dir of scratchDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
 
 describe("GitHubEvidenceProvider authentication", () => {
   it("resolves a branch to a bare commit SHA and reads files at that SHA", async () => {
@@ -82,5 +92,53 @@ describe("GitHubEvidenceProvider authentication", () => {
     const provider = new GitHubEvidenceProvider({ token: "token", fetchImpl });
     await expect(provider.searchRepos({ query: "private repo" })).rejects.toMatchObject({ code: "access_denied" });
     expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("strips search queries from errors and redacts ghu_/ghs_/ghr_ tokens", async () => {
+    const sentinel = "sensitive-search-sentinel";
+    const fetchImpl = vi.fn(async () => new Response("rate error", { status: 404 }));
+    const provider = new GitHubEvidenceProvider({ token: "token", fetchImpl });
+    await expect(provider.searchCode([{
+      id: "p1", kind: "recall", query: sentinel, rationale: "test", expectedSignals: [],
+    }])).rejects.toSatisfy((error: Error) => !error.message.includes(sentinel) && error.message.includes("/search/code"));
+
+    for (const prefix of ["ghp", "gho", "ghu", "ghs", "ghr"]) {
+      const sample = `${prefix}_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456`;
+      expect(looksLikeSecret(sample)).toBe(true);
+      expect(redactSecrets(`Authorization: ${sample}`)).not.toContain(sample);
+    }
+  });
+
+  it("classifies 429 and secondary 403 responses as rate_limited and updates SQLite quota cooldowns", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gh-rest-quota-"));
+    scratchDirs.push(dir);
+    const db = openResearchDb({ rootDir: dir });
+    let now = 1_800_000_000_000;
+    try {
+      const quota = new SqliteQuotaCoordinator(db, { now: () => now });
+      const fetchImpl = vi.fn()
+        .mockResolvedValueOnce(new Response(JSON.stringify({ message: "You have exceeded a secondary rate limit." }), {
+          status: 403,
+          headers: { "Retry-After": "12", "X-RateLimit-Remaining": "5", "X-RateLimit-Reset": `${now / 1_000 + 3_600}` },
+        }))
+        .mockResolvedValueOnce(new Response("too many", {
+          status: 429,
+          headers: { "X-RateLimit-Remaining": "0", "Retry-After": "5" },
+        }));
+
+      const provider = new GitHubEvidenceProvider({ token: "token", fetchImpl, quota, now: () => new Date(now) });
+      await expect(provider.getRepoMetadata({ repo: "acme/tool" })).rejects.toMatchObject({ code: "rate_limited" });
+      expect(Effect.runSync(quota.tryReserveWithWait("core", 1))).toEqual({
+        allowed: false, waitMs: 12_000, reason: "secondary_cooldown",
+      });
+      await expect(provider.getRepoMetadata({ repo: "acme/tool" })).rejects.toMatchObject({ code: "rate_limited" });
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+      now += 12_000;
+      await expect(provider.searchRepos({ query: "retry after 429" })).rejects.toMatchObject({ code: "rate_limited" });
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+    } finally {
+      db.close();
+    }
   });
 });

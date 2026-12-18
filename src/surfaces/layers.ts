@@ -12,7 +12,7 @@ import { providerNotConfigured, ResearchError } from "../core/errors.js";
 import { CacheStorePort, type CacheStore } from "../core/ports/CacheStore.js";
 import { CodeIndexPort, RepoMaterializerPort, type CodeIndex, type RepoMaterializer } from "../core/ports/CodeIndex.js";
 import { EvidenceProviderPort, type EvidenceProvider } from "../core/ports/EvidenceProvider.js";
-import { QuotaCoordinatorPort } from "../core/ports/QuotaCoordinator.js";
+import { QuotaCoordinatorPort, type QuotaCoordinator } from "../core/ports/QuotaCoordinator.js";
 import { RepoExplainerPort, type RepoExplainer } from "../core/ports/RepoExplainer.js";
 import { ResearchRuntimePort, type EvidenceOptions, type ResearchRuntime } from "../core/ports/ResearchRuntime.js";
 import type { loadKitEnv } from "../kitEnv.js";
@@ -26,8 +26,9 @@ export interface LiveLayerOptions {
 }
 
 const SqliteServices = Context.Service<{ cache: SqliteCacheStore; quota: SqliteQuotaCoordinator }>("research-orchestrator/SqliteServices");
-const getRestProvider = (options: LiveLayerOptions) => new GitHubEvidenceProvider({
+const getRestProvider = (options: LiveLayerOptions, quota?: QuotaCoordinator) => new GitHubEvidenceProvider({
   fetchImpl: options.fetchImpl,
+  quota,
 });
 const asEffect = <A>(run: () => Promise<A>) => Effect.tryPromise({ try: run, catch: (error) => error });
 
@@ -62,21 +63,21 @@ export function evidenceProviderEffect(input: EvidenceOptions & LiveLayerOptions
     }
 
     const runner = createGhRunner();
-    const hasGh = (mode === "gh" || !input.fetchImpl) && (yield* Effect.promise(() => hasGhAuth(runner, mode === "github")));
+    const hasGh = (mode === "gh" || !input.fetchImpl) && (yield* Effect.promise(() => hasGhAuth(runner)));
     if (mode === "gh" && !hasGh) {
       return yield* Effect.fail(providerNotConfigured("GitHub CLI", "Install gh and authenticate it for github.com, then retry."));
     }
-    const rest = hasGh ? undefined : getRestProvider(input);
-    if (rest && !rest.configured && !input.fetchImpl) {
+    const hasTokenEnv = Boolean(process.env.GITHUB_TOKEN?.trim() || process.env.GH_TOKEN?.trim());
+    if (!hasGh && !hasTokenEnv && !input.fetchImpl) {
       return yield* Effect.fail(providerNotConfigured("GitHub", "Run `gh auth login` or set GITHUB_TOKEN/GH_TOKEN, then retry."));
     }
-    if (input.noCache) return rest ?? new GhGitHubEvidenceProvider({ runner });
+    if (input.noCache) return hasGh ? new GhGitHubEvidenceProvider({ runner }) : getRestProvider(input);
 
     const { cache, quota } = yield* Effect.mapError(
       Layer.build(sqliteLayer(input)).pipe(Effect.map((context) => Context.get(context, SqliteServices))),
       () => new ResearchError("incomplete_results", "The SQLite evidence cache could not be opened.", { recoverable: false }),
     );
-    const provider = rest ?? new GhGitHubEvidenceProvider({ runner, cache, quota });
+    const provider = hasGh ? new GhGitHubEvidenceProvider({ runner, cache, quota }) : getRestProvider(input, quota);
     const { CachedEvidenceProvider } = yield* asEffect(() => import("../adapters/sqlite-store/index.js"));
     return new CachedEvidenceProvider(provider, cache, quota);
   });
@@ -112,6 +113,7 @@ export function makeLiveLayer(options: LiveLayerOptions = {}) {
       return { ...await runEval({ outFile }) };
     },
     onBudgets: options.onBudgets,
+    noCache: options.noCache,
   };
   const repositoryTools = Layer.unwrap(Effect.promise(async () => {
     const [{ DeepWikiOrientationExplainer }, { makeCodeIndexLayer, makeRepoMaterializerLayer }] = await Promise.all([

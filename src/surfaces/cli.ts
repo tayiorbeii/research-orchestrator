@@ -2,7 +2,7 @@ import { Schema } from "effect";
 import { capabilityFailure, sanitizeFailure, capabilityFailureSchema } from "../core/contracts/failure.js";
 import { redactLocalArtifactText } from "../core/redact.js";
 import { loadKitEnv } from "../kitEnv.js";
-import { commandFind, commandPlan, fail, HELP, parseArgs, UsageError } from "./legacy-cli.js";
+import { commandFind, commandPlan, fail, HELP, parseArgs, UsageError, validateCommandFlags } from "./legacy-cli.js";
 import type { LiveLayerOptions } from "./layers.js";
 
 export { planRequest, runBriefInput } from "./legacy-cli.js";
@@ -20,6 +20,8 @@ function extractSurfaceOptions(argv: string[]) {
       options.cacheDir = path;
     } else if (arg === "--no-cache") {
       options.noCache = true;
+    } else if (arg.startsWith("--no-cache=")) {
+      fail("--no-cache does not take a value");
     } else {
       args.push(arg);
     }
@@ -42,17 +44,30 @@ export async function runCli(argv: string[]): Promise<number> {
 
     const usesJson = args.includes("--input");
     if (!usesJson) {
+      const commandIndex = args.indexOf(first);
+      const commandArgs = commandIndex === -1 ? args : [...args.slice(0, commandIndex), ...args.slice(commandIndex + 1)];
       switch (first) {
         case "doctor": {
+          validateCommandFlags(commandArgs, "doctor");
           const { runDoctor } = await import("../doctor.js");
           return await runDoctor(options.envStatus) ? 0 : 2;
         }
-        case "plan":
-          await commandPlan(parsed.flags);
+        case "plan": {
+          const flags = validateCommandFlags(commandArgs, "plan", {
+            valueFlags: ["request", "brief", "submit", "out"],
+          });
+          await commandPlan(flags);
           return 0;
-        case "find":
-          return await commandFind(parsed.flags, options);
+        }
+        case "find": {
+          const flags = validateCommandFlags(commandArgs, "find", {
+            valueFlags: ["goal", "brief", "resume", "out", "mode", "max-candidates", "max-repos-to-prove", "deadline-minutes", "budget"],
+            booleanFlags: ["mock", "allow-inconclusive"],
+          });
+          return await commandFind(flags, options);
+        }
         case "mcp": {
+          validateCommandFlags(commandArgs, "mcp");
           const { startServer } = await import("./mcp.js");
           await startServer(options);
           return 0;

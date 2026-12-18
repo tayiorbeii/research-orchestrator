@@ -26,6 +26,7 @@ function trackedPaths(tree: Buffer): string[] {
 
 export async function listRepoPaths(repo: MaterializedRepo): Promise<string[]> {
   if (isFullCommitSha(repo.revision)) {
+    await assertCommitObject(repo.localPath, repo.revision);
     return trackedPaths(await git(repo.localPath, "ls-tree", "-r", "-z", repo.revision)).sort();
   }
 
@@ -42,10 +43,18 @@ export async function listRepoPaths(repo: MaterializedRepo): Promise<string[]> {
   return paths.sort();
 }
 
+async function assertCommitObject(localPath: string, revision: string): Promise<void> {
+  const objectType = (await git(localPath, "cat-file", "-t", revision)).toString("utf8").trim();
+  if (objectType !== "commit") {
+    throw new Error("Commit snapshot requires a Git commit object.");
+  }
+}
+
 export async function readCommitFileSnapshot(repo: MaterializedRepo, path: string): Promise<VerifiedFileSnapshot> {
   if (!isFullCommitSha(repo.revision)) {
     throw new Error("Commit snapshot requires a full 40-character commit SHA.");
   }
+  await assertCommitObject(repo.localPath, repo.revision);
   if (!isSafePath(path)) throw new Error("Path must identify a file inside the repository.");
   const entries = await git(repo.localPath, "ls-tree", "-z", repo.revision, "--", `:(literal)${path}`);
   let gitBlobOid: string | undefined;
@@ -73,6 +82,7 @@ export async function readRepoFile(repo: MaterializedRepo, path: string): Promis
   if (!isSafePath(path)) throw new Error("Path must identify a file inside the repository.");
   let bytes: Buffer;
   if (isFullCommitSha(repo.revision)) {
+    await assertCommitObject(repo.localPath, repo.revision);
     const entries = await git(repo.localPath, "ls-tree", "-z", repo.revision, "--", `:(literal)${path}`);
     if (!trackedPaths(entries).includes(path)) throw new Error("File is missing from the commit snapshot.");
     bytes = await git(repo.localPath, "cat-file", "blob", `${repo.revision}:${path}`);

@@ -5,9 +5,16 @@ import type { CacheStore } from "./CacheStore.js";
 import type { ResearchRun } from "../../schemas/researchRun.js";
 import type { EvidenceProvider } from "./EvidenceProvider.js";
 
+export type RepoVisibilityState = "public" | "private" | "internal" | "unknown";
+
+export interface SaveRunOptions {
+  readonly repoVisibility?: ReadonlyMap<string, RepoVisibilityState>;
+  readonly persistPrivateEvidence?: boolean;
+}
+
 export interface RunStore {
   loadRun(runId: string): Promise<ResearchRun>;
-  saveRun(run: ResearchRun): Promise<string>;
+  saveRun(run: ResearchRun, options?: SaveRunOptions): Promise<string>;
 }
 
 export interface EvidenceOptions {
@@ -23,6 +30,65 @@ export interface ResearchRuntime {
   doctor(): Promise<{ ready: boolean; lines: string[] }>;
   eval(outFile?: string): Promise<Record<string, unknown>>;
   onBudgets?(budgets: BudgetLimits): void;
+  readonly noCache?: boolean;
+}
+
+export function inferRepoVisibility(meta: { visibility?: string; private?: boolean }): RepoVisibilityState {
+  if (meta.visibility === "public" || meta.visibility === "private" || meta.visibility === "internal") {
+    return meta.visibility;
+  }
+  if (meta.private === true) return "private";
+  if (meta.private === false) return "public";
+  return "unknown";
+}
+
+export function trackRepoVisibility(provider: EvidenceProvider): {
+  provider: EvidenceProvider;
+  visibility: ReadonlyMap<string, RepoVisibilityState>;
+} {
+  const visibility = new Map<string, RepoVisibilityState>();
+  const record = (repo: string | undefined, state: RepoVisibilityState | undefined): void => {
+    if (!repo || !state) return;
+    const key = repo.toLowerCase();
+    const prev = visibility.get(key);
+    if (state === "private" || state === "internal") {
+      visibility.set(key, state);
+      return;
+    }
+    if (state === "public" && prev !== "private" && prev !== "internal") {
+      visibility.set(key, "public");
+    } else if (state === "unknown" && !prev) {
+      visibility.set(key, "unknown");
+    }
+  };
+  const wrapped = new Proxy(provider, {
+    get(target, prop, receiver) {
+      if (prop === "searchCode") {
+        return async (...args: Parameters<EvidenceProvider["searchCode"]>) => {
+          const rows = await target.searchCode(...args);
+          for (const row of rows) record(row.repo, row.visibility);
+          return rows;
+        };
+      }
+      if (prop === "searchRepos") {
+        return async (...args: Parameters<EvidenceProvider["searchRepos"]>) => {
+          const rows = await target.searchRepos(...args);
+          for (const row of rows) record(row.repo, row.visibility);
+          return rows;
+        };
+      }
+      if (prop === "getRepoMetadata") {
+        return async (...args: Parameters<EvidenceProvider["getRepoMetadata"]>) => {
+          const meta = await target.getRepoMetadata(...args);
+          record(meta.repo ?? args[0]?.repo, inferRepoVisibility(meta));
+          return meta;
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  return { provider: wrapped, visibility };
 }
 
 export const ResearchRuntimePort = Context.Service<ResearchRuntime>("research-orchestrator/ResearchRuntime");

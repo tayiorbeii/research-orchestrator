@@ -1,10 +1,12 @@
 import { NodeStdio } from "@effect/platform-node";
-import { Cause, Context, Effect, Exit, Fiber, Layer, Logger } from "effect";
+import { Cause, Context, Duration, Effect, Exit, Fiber, Layer, Logger, Schema } from "effect";
 import { McpProtocol, McpSchema, McpServer } from "effect/ai";
-import { decodeToolInput, toToolkit } from "../capability/index.js";
+import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+import { CurrentSurface, decodeToolInput, inputJsonSchemaOf, toToolkit } from "../capability/index.js";
+import { capabilityFailure, capabilityFailureSchema, sanitizeFailure } from "../core/contracts/failure.js";
 import { researchCapabilities } from "../core/contracts/index.js";
 import { redactLocalArtifactText } from "../core/redact.js";
-import { callLegacyTool, legacyInputError, legacyTools, type RegisteredTool } from "./legacy-mcp.js";
+import { callLegacyTool, legacyInputError, legacyTools, timeoutMsFor, type RegisteredTool } from "./legacy-mcp.js";
 import { makeLiveLayer, type LiveLayerOptions } from "./layers.js";
 
 const owned = researchCapabilities.filter(({ contract }) =>
@@ -12,22 +14,53 @@ const owned = researchCapabilities.filter(({ contract }) =>
 );
 const projection = toToolkit(owned);
 const decoders = new Map(owned.map(({ contract }) => [contract.name as string, decodeToolInput(contract)]));
+const decodeFailure = Schema.decodeUnknownOption(capabilityFailureSchema);
 
-function timeoutFor(name: string) {
-  switch (name) {
-    case "research.find":
-    case "research.findImplementations":
-      return "31 minutes";
-    case "repo.callGraph":
-    case "research.explainRepoPattern":
-      return "3 minutes";
-    case "system.doctor":
-    case "system.eval":
-    case "repo.explain":
-      return "90 seconds";
-    default:
-      return "60 seconds";
+export function ownedCapabilityTools(options: LiveLayerOptions = {}): Map<string, RegisteredTool> {
+  const tools = new Map<string, RegisteredTool>();
+  const layer = makeLiveLayer(options);
+  for (const capability of owned) {
+    const { contract } = capability;
+    const decode = decoders.get(contract.name)!;
+    const inputSchema = inputJsonSchemaOf(contract.input, contract.strictInput) as unknown as Tool["inputSchema"];
+    if (inputSchema.type !== "object") throw new Error(`Input schema for ${contract.name} must be an object`);
+    const handler: (decoded: never) => Effect.Effect<unknown, unknown, Layer.Success<typeof layer>> = capability.handler;
+    tools.set(contract.name, {
+      definition: {
+        name: contract.name,
+        description: contract.description,
+        inputSchema: { ...inputSchema, type: "object" },
+      },
+      validate: async (input) => {
+        const exit = await Effect.runPromiseExit(decode(input ?? {}));
+        if (Exit.isSuccess(exit)) return undefined;
+        const squashed = Cause.squash(exit.cause);
+        const message = squashed instanceof Error ? squashed.message : String(squashed);
+        return redactLocalArtifactText(`Input validation error: Invalid arguments for tool ${contract.name}: ${message}`);
+      },
+      call: async (input) => {
+        const exit = await Effect.runPromiseExit(
+          Effect.scoped(
+            decode(input ?? {}).pipe(
+              Effect.flatMap((decoded) => handler(decoded as never)),
+              Effect.provideService(CurrentSurface, "mcp"),
+              Effect.provide(layer),
+            ),
+          ),
+        );
+        if (Exit.isSuccess(exit)) {
+          return { content: [{ type: "text" as const, text: JSON.stringify(exit.value, null, 2) }] };
+        }
+        const squashed = Cause.squash(exit.cause);
+        const parsedFailure = decodeFailure(squashed);
+        const payload = parsedFailure._tag === "Some" ? sanitizeFailure(parsedFailure.value) : capabilityFailure(squashed);
+        return {
+          isError: true,
+          content: [{ type: "text" as const, text: JSON.stringify({ error: payload }, null, 2) }] };
+      },
+    });
   }
+  return tools;
 }
 
 function toolInputAndDeadline(legacy: ReadonlyMap<string, RegisteredTool>) {
@@ -47,7 +80,7 @@ function toolInputAndDeadline(legacy: ReadonlyMap<string, RegisteredTool>) {
       // Its fiber keeps those resources open until that operation settles.
       const fiber = yield* Effect.forkDetach(run, { startImmediately: true });
       return yield* Fiber.join(fiber).pipe(Effect.timeoutOrElse({
-        duration: timeoutFor(target),
+        duration: Duration.millis(timeoutMsFor(target)),
         orElse: () => Effect.fail(new McpSchema.InternalError({ message: "Tool call timed out." })),
       }));
     })));

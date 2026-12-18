@@ -54,9 +54,10 @@ if (endpoint.startsWith("search/code")) payload = { total_count: 1, items: [{ re
 else if (endpoint.startsWith("search/repositories")) payload = { total_count: 1, items: [metadata] };
 else if (endpoint === "repos/" + repo) payload = metadata;
 else if (endpoint === "repos/example/restricted") payload = { ...metadata, full_name: "example/restricted", name: "restricted", private: true };
-else if (endpoint === "repos/" + repo + "/commits/main") { payload = sha; type = "text/plain"; }
-else if (endpoint.startsWith("repos/" + repo + "/git/trees/" + sha)) payload = { tree: [{ path: "package.json", type: "blob", sha }], truncated: false };
-else if (endpoint === "repos/" + repo + "/contents/package.json?ref=" + sha) {
+else if (endpoint === "repos/" + repo + "/commits/main" || endpoint === "repos/example/restricted/commits/main") { payload = sha; type = "text/plain"; }
+else if (endpoint.startsWith("repos/" + repo + "/git/trees/" + sha) || endpoint.startsWith("repos/example/restricted/git/trees/" + sha)) {
+  payload = { tree: [{ path: "package.json", type: "blob", sha }], truncated: false };
+} else if (endpoint === "repos/" + repo + "/contents/package.json?ref=" + sha || endpoint === "repos/example/restricted/contents/package.json?ref=" + sha) {
   payload = { type: "file", encoding: "base64", size: Buffer.byteLength(source), content: Buffer.from(source).toString("base64") };
 }
 else if (endpoint === "graphql") {
@@ -322,4 +323,51 @@ describe("unified surfaces", () => {
     }
     expect(result.anchors).toEqual(expect.arrayContaining([expect.objectContaining({ id: "source-quote", verified: true })]));
   });
+
+  it("refuses saving private live runs to FileResearchCache and enforces --no-cache and strict CLI flags", async () => {
+    const work = await fixture();
+    const privateBrief: ResearchBrief = {
+      id: "private-dependency", revision: 1, goal: "Inspect private repository dependency.",
+      questions: [{
+        id: "q1", statement: "Does example/restricted declare example-library?", required: true,
+        intentHints: ["library_usage"], answerScope: "one example",
+        obligations: [{ facts: [{ kind: "dependency", packageName: "example-library", file: "package.json" }], combine: "all", scope: "same_repository" }],
+      }],
+      mechanisms: [],
+      vocabulary: [{ id: "v1", text: "example-library", questionIds: ["q1"], kind: "package", origin: "user_supplied", status: "observed", sourceRefs: ["operator-request"] }],
+      seeds: [{ repo: "example/restricted", origin: "user_supplied", paths: ["package.json"] }],
+      allowedSourceKinds: ["repository_file"],
+      readiness: { status: "ready" }, lookupOutcomes: [],
+      budgets: {
+        maxQuestions: 2, queryUnits: 0, reconnaissanceReads: 0, fileReads: 6,
+        fileReadsPerRepo: 4, refinementRounds: 0, refinementProbes: 0, deadlineMs: 60_000,
+      },
+    };
+    await writeFile(join(work.cwd, "private-brief.json"), JSON.stringify(privateBrief));
+    const privRun = await invoke(work, ["find", "--brief", "private-brief.json", "--mode", "github", "--out", "private-out", "--budget", "queryUnits=0,refinementRounds=0"]);
+    expect(privRun.code, privRun.stderr + privRun.stdout).toBe(0);
+    expect(privRun.stdout).toContain("Run was not cached locally because repository visibility could not be confirmed as public.");
+    await expect(access(join(work.cwd, ".research-cache", "runs"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(access(join(work.cwd, ".research-cache", "features"))).rejects.toMatchObject({ code: "ENOENT" });
+
+    // --no-cache also skips .research-cache on public find --input
+    const uncached = await invoke(work, ["find", "--no-cache", "--cache-dir", "no-cache-dir", "--input", "-"], {
+      brief: { ...privateBrief, id: "public-uncached", seeds: [{ repo, origin: "user_supplied", paths: ["package.json"] }] },
+      mode: "github",
+    });
+    expect(uncached.code, uncached.stderr + uncached.stdout).toBe(0);
+    await expect(access(join(work.cwd, "no-cache-dir", "runs"))).rejects.toMatchObject({ code: "ENOENT" });
+
+    // Strict CLI flag rejections
+    for (const badArgs of [
+      ["eval", "--unrecognized"],
+      ["eval", "--out"],
+      ["artifacts", "--run-id", "abc", "--out"],
+      ["doctor", "--unrecognized"],
+      ["find", "--goal", "x", "--out", "y", "--no-cache=true"],
+    ]) {
+      const bad = await invoke(work, badArgs);
+      expect(bad.code, badArgs.join(" ")).toBe(1);
+    }
+  }, 30_000);
 });

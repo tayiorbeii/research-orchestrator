@@ -9,6 +9,8 @@ import { candidateShell, type EvidenceProvider, type ExplainOutput } from "../..
 import { resolveDeepWikiExplainer, resolveOctocodeProvider } from "../../adapters/bridge.js";
 import { EVIDENCE_POLICY_VERSION, RESEARCH_RUN_V2_EVIDENCE_POLICY_VERSION } from "../../core/evidencePolicy.js";
 import { FileResearchCache } from "../../cache/FileResearchCache.js";
+import { inferRepoVisibility, trackRepoVisibility } from "../../core/ports/ResearchRuntime.js";
+import type { LiveLayerOptions } from "../../surfaces/layers.js";
 import { deriveCoverage } from "../../core/assessment/coverage.js";
 import type { SourceObservation } from "../../schemas/researchContracts.js";
 
@@ -33,7 +35,7 @@ export type ExplainRepoPatternInput = Schema.Schema.Type<typeof explainRepoPatte
  * is configured), while every free-form answer remains unverified. Read
  * excerpts support only narrow statements about what a source says.
  */
-export async function explainRepoPattern(input: unknown) {
+export async function explainRepoPattern(input: unknown, options: LiveLayerOptions = {}) {
   const parsed = decodeStrictSync(explainRepoPatternInputSchema, input);
   const warnings: string[] = [];
   const explanations: RepoPatternExplanation[] = [];
@@ -43,12 +45,24 @@ export async function explainRepoPattern(input: unknown) {
   const scoredCandidates: ScoredCandidate[] = [];
 
   const mode = parsed.mode ?? "mock";
-  const provider: EvidenceProvider =
+  const rawProvider: EvidenceProvider =
     mode === "mock"
       ? new MockEvidenceProvider()
       : await resolveOctocodeProvider({ requireConfigured: true });
+  const { provider, visibility } = trackRepoVisibility(rawProvider);
 
-  const deepwiki = await resolveDeepWikiExplainer();
+  const deepwiki = await resolveDeepWikiExplainer({
+    config: {
+      getVisibility: async (ref) => {
+        try {
+          const meta = await provider.getRepoMetadata({ repo: ref.repo });
+          return inferRepoVisibility(meta);
+        } catch {
+          return "unknown";
+        }
+      },
+    },
+  });
   const wantDeepWiki = parsed.preferDeepWiki ?? deepwiki.configured;
   if (parsed.preferDeepWiki && !deepwiki.configured) {
     warnings.push(
@@ -146,8 +160,13 @@ export async function explainRepoPattern(input: unknown) {
     explanations, artifacts: [], warnings: [...new Set(warnings)], observations,
     assessments: [], coverage, outcome, candidateStates, explanationResults,
   };
-  await new FileResearchCache().saveRun(run);
-  return { runId, explanations, explanationResults, candidateStates, coverage, outcome, warnings };
+  if (!options.noCache) {
+    const saved = await new FileResearchCache(options.cacheDir).saveRun(run, { repoVisibility: visibility });
+    if (!saved) {
+      run.warnings.push("Run was not cached locally because repository visibility could not be confirmed as public.");
+    }
+  }
+  return { runId, explanations, explanationResults, candidateStates, coverage, outcome, warnings: run.warnings };
 }
 
 function sourceFromProvider(

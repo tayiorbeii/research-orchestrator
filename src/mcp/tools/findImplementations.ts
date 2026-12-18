@@ -22,7 +22,7 @@ export async function findImplementations(
   const providerOptions: EvidenceOptions = { mode: parsed.mode, pinRevisions: parsed.pinRevisions, noCache: parsed.noCache ?? options.noCache };
   const managed = await resolveManagedEvidenceProvider({ ...options, ...providerOptions });
   try {
-    return await find(parsed, { ...deps, provider: managed.provider, runs: new FileResearchCache(options.cacheDir) });
+    return await find(parsed, { ...deps, provider: managed.provider, runs: new FileResearchCache(options.cacheDir), noCache: options.noCache });
   } finally {
     await managed.close();
   }
