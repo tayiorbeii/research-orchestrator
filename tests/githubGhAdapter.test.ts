@@ -530,10 +530,12 @@ describe("commit-pinned trees and files", () => {
     );
     const provider = new GhGitHubEvidenceProvider({ runner });
     for (const byteLength of [size, undefined]) {
-      expect(await provider.getFile(input)).toMatchObject({
+      const read = await provider.getFile(input);
+      expect(read).toMatchObject({
         readStatus: "unavailable", unavailableReason: expect.stringContaining("100 MiB"),
-        byteLength, resolvedRevision: COMMIT,
+        byteLength,
       });
+      expect(read.resolvedRevision).toBeUndefined();
     }
     expect(run).toHaveBeenCalledTimes(2);
   });

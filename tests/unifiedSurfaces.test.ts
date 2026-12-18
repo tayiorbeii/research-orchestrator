@@ -385,19 +385,27 @@ describe("unified surfaces", () => {
     expect(privRun.stdout).toContain("Run was not cached locally because repository visibility could not be confirmed as public.");
     await expect(access(join(work.cwd, ".research-cache", "runs"))).rejects.toMatchObject({ code: "ENOENT" });
     await expect(access(join(work.cwd, ".research-cache", "features"))).rejects.toMatchObject({ code: "ENOENT" });
-    const privEvidence = JSON.parse(await readFile(join(work.cwd, "private-out", "evidence.json"), "utf8")) as {
+    const privEvidenceRaw = await readFile(join(work.cwd, "private-out", "evidence.json"), "utf8");
+    const privEvidence = JSON.parse(privEvidenceRaw) as {
       observations: Array<{ excerpt?: string; redacted?: boolean }>;
+      assessments: Array<{ limitations: string[] }>;
     };
     expect(privEvidence.observations[0]?.excerpt).toBeUndefined();
     expect(privEvidence.observations[0]?.redacted).toBe(true);
-    const privResearch = await readFile(join(work.cwd, "private-out", "research.md"), "utf8");
-    expect(privResearch).not.toContain('"example-library": "1.2.3"');
+    expect(privEvidence.assessments[0]?.limitations.join(" ")).toContain("omitted");
+    for (const artifact of ["evidence.json", "research.md", "plan.md", "implementation-checklist.md"]) {
+      const text = await readFile(join(work.cwd, "private-out", artifact), "utf8");
+      expect(text, artifact).not.toContain("1.2.3");
+      expect(text, artifact).not.toContain('"dependencies"');
+    }
 
-    // Mode-omitted default `find` also protects private repository content from written artifacts.
+    // Mode-omitted default `find` also protects private repository content from all written artifacts.
     const defaultPrivRun = await invoke(work, ["find", "--brief", "private-brief.json", "--out", "private-default-out", "--budget", "queryUnits=0,refinementRounds=0"]);
     expect(defaultPrivRun.code, defaultPrivRun.stderr + defaultPrivRun.stdout).toBe(0);
-    const defaultPrivEvidence = await readFile(join(work.cwd, "private-default-out", "evidence.json"), "utf8");
-    expect(defaultPrivEvidence).not.toContain('"example-library": "1.2.3"');
+    for (const artifact of ["evidence.json", "research.md", "plan.md", "implementation-checklist.md"]) {
+      const text = await readFile(join(work.cwd, "private-default-out", artifact), "utf8");
+      expect(text, artifact).not.toContain("1.2.3");
+    }
 
     // --no-cache also skips .research-cache on public find --input
     const uncached = await invoke(work, ["find", "--no-cache", "--cache-dir", "no-cache-dir", "--input", "-"], {

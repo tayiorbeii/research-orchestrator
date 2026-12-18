@@ -457,7 +457,6 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
       if (metadataFrame.oversized) {
         return {
           ...base,
-          resolvedRevision: revision.sha,
           readStatus: "unavailable",
           unavailableReason: "The file exceeds GitHub's 100 MiB file read limit.",
         };
@@ -468,7 +467,6 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
       if (data.size !== undefined && data.size > MAX_FILE_BYTES) {
         return {
           ...base,
-          resolvedRevision: revision.sha,
           readStatus: "unavailable",
           unavailableReason: "The file exceeds GitHub's 100 MiB file read limit.",
           byteLength: data.size,
@@ -494,7 +492,6 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
       if (bytes.length > MAX_FILE_BYTES) {
         return {
           ...base,
-          resolvedRevision: revision.sha,
           readStatus: "unavailable",
           unavailableReason: "The file exceeds GitHub's 100 MiB file read limit.",
           byteLength: bytes.length,

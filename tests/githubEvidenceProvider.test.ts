@@ -634,8 +634,8 @@ describe("GitHubEvidenceProvider REST parity", () => {
     const oversized = await provider.getFile({ repo: "acme/tool", path: "oversized.bin", ref: LOWER_SHA });
     expect(oversized).toMatchObject({
       readStatus: "unavailable",
-      resolvedRevision: LOWER_SHA,
       unavailableReason: expect.stringContaining("100 MiB"),
     });
+    expect(oversized.resolvedRevision).toBeUndefined();
   });
 });

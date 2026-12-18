@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { runAnchors, runPipeline } from "../src/core/pipeline.js";
 import { writeArtifacts } from "../src/core/writeArtifacts.js";
+import { writePlanArtifact } from "../src/core/contracts/writePlanArtifact.js";
 import { redactSecrets } from "../src/core/redact.js";
 import { MockEvidenceProvider } from "../src/adapters/MockEvidenceProvider.js";
 import type { ResearchRunV2 } from "../src/schemas/index.js";
@@ -123,5 +124,135 @@ describe("redactSecrets", () => {
     const out = redactSecrets("token ghp_abcdefghijklmnopqrstuv123456 and key sk_live_abcdef123456");
     expect(out).not.toContain("ghp_abcdefghijklmnopqrstuv123456");
     expect(out).not.toContain("sk_live_abcdef123456");
+  });
+});
+
+describe("writePlanArtifact unconfirmed visibility guard", () => {
+  it("omits source excerpts and assessments for unconfirmed inline repository runs unless persistPrivateEvidence is true", async () => {
+    const root = await mkdtemp(join(tmpdir(), "ro-inline-vis-"));
+    try {
+      const sha = "a".repeat(40);
+      const mockRun = await runPipeline({ goal: GOAL, provider: new MockEvidenceProvider(), deterministic: true });
+      const firstAnchor = runAnchors(mockRun)[0]!;
+      const inlineAnchor = {
+        ...firstAnchor,
+        id: "inline-anchor-1",
+        provider: "github" as const,
+        repo: "unconfirmed/repo",
+        ref: sha,
+        path: "pyproject.toml",
+        matchText: 'secret_version = "9.8.7"',
+      };
+      const inlineExplanation = {
+        repo: "unconfirmed/repo",
+        source: "github_fallback" as const,
+        answers: [{ question: "How?", answer: "Calls internal 9.8.7 flow", confidence: 0.9, verified: true, evidence: [inlineAnchor] }],
+        implementationMap: {
+          dependencies: ["internal-secret-pkg"],
+          files: [{ path: "src/index.ts", role: "entry", keyExports: ["secretExport987"], evidence: [inlineAnchor] }],
+          serverFlow: ["secretServerStep"],
+          clientFlow: [],
+          environmentVariables: ["SECRET_INTERNAL_FLAG"],
+          pitfalls: ["secretPitfall"],
+        },
+        warnings: [],
+      };
+      const inlineRun = {
+        ...mockRun,
+        providerName: "github" as const,
+        evidenceOrigin: "repository_observation" as const,
+        selectedRepos: ["unconfirmed/repo"],
+        candidates: mockRun.candidates.slice(0, 1).map((c) => ({
+          ...c,
+          repo: "unconfirmed/repo",
+          owner: "unconfirmed",
+          name: "repo",
+          candidateSignals: c.candidateSignals.slice(0, 1).map((s) => ({
+            ...s,
+            source: "file" as const,
+            evidence: [inlineAnchor],
+          })),
+        })),
+        scoredCandidates: mockRun.scoredCandidates.slice(0, 1).map((sc) => ({
+          ...sc,
+          repo: "unconfirmed/repo",
+          positiveSignals: [],
+          negativeSignals: [],
+        })),
+        observations: [
+          {
+            id: "obs-inline-1",
+            kind: "repository_file" as const,
+            repo: "unconfirmed/repo",
+            path: "pyproject.toml",
+            requestedRevision: sha,
+            resolvedRevision: sha,
+            revisionStatus: "immutable" as const,
+            excerpt: 'secret_version = "9.8.7"',
+            startLine: 1,
+            endLine: 1,
+            retrievedAt: mockRun.createdAt,
+            provider: "github" as const,
+            retrievalMethod: "getFile",
+            readStatus: "complete" as const,
+            origin: "engine" as const,
+            anchor: inlineAnchor,
+          },
+        ],
+        assessments: [
+          {
+            claimId: "claim-inline-1",
+            questionId: mockRun.assessments[0]!.questionId,
+            subject: { repo: "unconfirmed/repo", revision: sha },
+            assertion: "package example-pkg is declared",
+            requiredObservationIds: ["obs-inline-1"],
+            status: "supported" as const,
+            method: "dependency_declaration" as const,
+            assessorOrigin: "engine" as const,
+            evidencePolicyVersion: "phase2_claim_evidence_v2" as const,
+            rationale: "Observed version 9.8.7 in pyproject.toml.",
+            remainingObligations: [],
+            limitations: ["Declaration was found at observed constraint 9.8.7"],
+          },
+        ],
+        explanations: [inlineExplanation],
+        explanationResults: [{ repo: "unconfirmed/repo", status: "succeeded" as const, explanation: inlineExplanation }],
+      };
+
+      const failClosedDir = join(root, "fail-closed");
+      const emptyRuns = {
+        loadRun: async () => {
+          throw new Error("unused");
+        },
+      };
+      await writePlanArtifact(
+        { researchRun: inlineRun, evidence: [inlineAnchor], outDir: failClosedDir },
+        emptyRuns,
+      );
+      const safeEvidenceJson = await readFile(join(failClosedDir, "evidence.json"), "utf8");
+      const safeResearchMd = await readFile(join(failClosedDir, "research.md"), "utf8");
+      expect(safeEvidenceJson).not.toContain("9.8.7");
+      expect(safeEvidenceJson).not.toContain("secretExport987");
+      expect(safeEvidenceJson).not.toContain("internal-secret-pkg");
+      expect(safeResearchMd).not.toContain("9.8.7");
+      const parsedSafe = JSON.parse(safeEvidenceJson) as {
+        observations: Array<{ excerpt?: string; redacted?: boolean }>;
+        evidence: Array<{ matchText?: string }>;
+      };
+      expect(parsedSafe.observations[0]?.excerpt).toBeUndefined();
+      expect(parsedSafe.observations[0]?.redacted).toBe(true);
+      expect(parsedSafe.evidence[0]?.matchText).toBeUndefined();
+
+      const optInDir = join(root, "opt-in");
+      await writePlanArtifact(
+        { researchRun: inlineRun, evidence: [inlineAnchor], outDir: optInDir, persistPrivateEvidence: true },
+        emptyRuns,
+      );
+      const optInEvidenceJson = await readFile(join(optInDir, "evidence.json"), "utf8");
+      expect(optInEvidenceJson).toContain("9.8.7");
+      expect(optInEvidenceJson).toContain("secretExport987");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

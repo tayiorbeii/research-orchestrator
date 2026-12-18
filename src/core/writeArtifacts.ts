@@ -126,6 +126,10 @@ function hasMockOrigin(run: ResearchRun, evidence: EvidenceAnchor[]): boolean {
 
 const PRIVATE_EXCERPT_NOTE =
   "Private or unconfirmed-visibility repository source excerpt omitted from written artifacts by default.";
+const PRIVATE_ASSESSMENT_NOTE =
+  "Assessment recorded for a private or unconfirmed-visibility repository; source-derived details omitted from written artifacts.";
+const PRIVATE_EXPLANATION_NOTE =
+  "Private or unconfirmed-visibility repository explanation omitted from written artifacts.";
 const PRIVATE_WARNING =
   "Private or unconfirmed-visibility repository source excerpts were omitted from written artifacts.";
 
@@ -134,7 +138,11 @@ function omitPrivateRepoContent(
   evidence: EvidenceAnchor[] | undefined,
   options: Pick<WriteArtifactsOptions, "repoVisibility" | "persistPrivateEvidence">,
 ): { run: ResearchRun; evidence: EvidenceAnchor[] | undefined } {
-  if (options.persistPrivateEvidence === true || run.evidenceOrigin === "synthetic_mock") {
+  if (
+    options.persistPrivateEvidence === true ||
+    run.evidenceOrigin === "synthetic_mock" ||
+    (run.evidenceOrigin === undefined && hasMockOrigin(run, evidence ?? []))
+  ) {
     return { run, evidence };
   }
   const flaggedPrivate = new Set<string>();
@@ -149,7 +157,7 @@ function omitPrivateRepoContent(
   for (const observation of run.observations ?? []) recordIfFlagged(observation.repo, observation);
 
   const isNonPublic = (repo: string | undefined): boolean => {
-    if (!repo) return false;
+    if (!repo) return options.repoVisibility !== undefined;
     const key = repo.toLowerCase();
     if (flaggedPrivate.has(key)) return true;
     if (options.repoVisibility !== undefined) return options.repoVisibility.get(key) !== "public";
@@ -165,20 +173,37 @@ function omitPrivateRepoContent(
   };
   const scrubAnchors = (anchors: EvidenceAnchor[] | undefined, fallbackRepo?: string) =>
     anchors?.map((anchor) => scrubAnchor(anchor, fallbackRepo));
-  const scrubExplanation = (explanation: ResearchRun["explanations"][number]) => ({
-    ...explanation,
-    answers: explanation.answers.map((answer) => ({
-      ...answer,
-      evidence: scrubAnchors(answer.evidence, explanation.repo) ?? [],
-    })),
-    implementationMap: {
-      ...explanation.implementationMap,
-      files: explanation.implementationMap.files.map((file) => ({
-        ...file,
-        evidence: scrubAnchors(file.evidence, explanation.repo) ?? [],
+  const scrubExplanation = (explanation: ResearchRun["explanations"][number]) => {
+    const nonPublic = isNonPublic(explanation.repo);
+    if (nonPublic) omittedAny = true;
+    return {
+      ...explanation,
+      answers: explanation.answers.map((answer) => ({
+        ...answer,
+        ...(nonPublic ? { answer: PRIVATE_EXPLANATION_NOTE } : {}),
+        evidence: scrubAnchors(answer.evidence, explanation.repo) ?? [],
       })),
-    },
-  });
+      implementationMap: {
+        ...explanation.implementationMap,
+        ...(nonPublic ? {
+          dependencies: [],
+          serverFlow: [],
+          clientFlow: [],
+          environmentVariables: [],
+          pitfalls: [],
+          ...(explanation.implementationMap.routeProtection ? { routeProtection: [] } : {}),
+          ...(explanation.implementationMap.tests ? { tests: [] } : {}),
+        } : {}),
+        files: explanation.implementationMap.files.map((file) => {
+          const { keyExports: _omittedKeyExports, ...restFile } = file;
+          return {
+            ...(nonPublic ? restFile : file),
+            evidence: scrubAnchors(file.evidence, explanation.repo) ?? [],
+          };
+        }),
+      },
+    };
+  };
 
   const observations = run.observations?.map((observation) => {
     if (!isNonPublic(observation.repo)) return observation;
@@ -189,6 +214,15 @@ function omitPrivateRepoContent(
       ...(observation.anchor ? { anchor: scrubAnchor(observation.anchor, observation.repo) } : {}),
       redacted: true,
       redactionNotes: [...new Set([...(observation.redactionNotes ?? []), PRIVATE_EXCERPT_NOTE])],
+    };
+  });
+  const assessments = run.assessments?.map((assessment) => {
+    if (!isNonPublic(assessment.subject.repo)) return assessment;
+    omittedAny = true;
+    return {
+      ...assessment,
+      rationale: PRIVATE_ASSESSMENT_NOTE,
+      limitations: [PRIVATE_EXCERPT_NOTE],
     };
   });
   const candidates = run.candidates.map((candidate) => {
@@ -229,6 +263,7 @@ function omitPrivateRepoContent(
     run: {
       ...run,
       ...(observations !== undefined ? { observations } : {}),
+      ...(assessments !== undefined ? { assessments } : {}),
       candidates,
       scoredCandidates,
       explanations,

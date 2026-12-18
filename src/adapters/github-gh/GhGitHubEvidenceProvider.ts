@@ -252,11 +252,11 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
 
     const frame = await this.api.request(endpoint, ["-H", "Accept: application/vnd.github.object+json"]);
     if (reportsOversizedFile(frame)) {
-      return unavailable("The file exceeds GitHub's 100 MiB file read limit.", undefined, { resolvedRevision: revision.sha, url });
+      return unavailable("The file exceeds GitHub's 100 MiB file read limit.");
     }
     const data = jsonResponse<GitHubContent>(frame);
     if (data.size !== undefined && data.size > MAX_FILE_BYTES) {
-      return unavailable("The file exceeds GitHub's 100 MiB file read limit.", data.size, { resolvedRevision: revision.sha, url });
+      return unavailable("The file exceeds GitHub's 100 MiB file read limit.", data.size);
     }
     if (Array.isArray(data) || data.submodule_git_url || data.target || data.type !== undefined && data.type !== "file"
         || !(data.content !== undefined || data.sha)) {
@@ -268,7 +268,7 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
     }
     if (!bytes) return unavailable("GitHub did not return the full file content.", data.size);
     if (bytes.length > MAX_FILE_BYTES) {
-      return unavailable("The file exceeds GitHub's 100 MiB file read limit.", bytes.length, { resolvedRevision: revision.sha, url });
+      return unavailable("The file exceeds GitHub's 100 MiB file read limit.", bytes.length);
     }
     // GitHub Contents API dereferences symlinks to target bytes while keeping the
     // symlink's path and type:"file"; require a matching committed git blob SHA
