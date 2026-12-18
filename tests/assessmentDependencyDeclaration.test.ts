@@ -188,6 +188,10 @@ describe("dependency manifest detection and ecosystem helpers", () => {
       "requirements.txt",
       "requirements-dev.txt",
     ]);
+    expect(selectManifestPathsFromTree(["requirements-dev.txt", "package.json"], ["python"], 3)).toEqual([
+      "requirements-dev.txt",
+      "package.json",
+    ]);
     expect(selectManifestPathsFromTree(["sub/package.json", "README.md"], ["python"], 3)).toEqual([
       "sub/package.json",
     ]);
@@ -214,7 +218,8 @@ dependencies = [
 dev = ["pytest>=8.0"]
 
 [dependency-groups]
-lint = [{ include-group = "dev" }, "ruff>=0.4.0"]
+base = ["pytest>=8.0"]
+lint = [{ include-group = "base" }, "ruff>=0.4.0"]
 
 [tool.poetry.dependencies]
 python = "^3.11"
@@ -366,5 +371,141 @@ LinkingTo: Rcpp
     });
     expect(dependencyDeclarationAssessor(unfiledClaim("textstat", ">=0.7.3"), [reqs]).status).toBe("supported");
     expect(dependencyDeclarationAssessor(unfiledClaim("presidio-analyzer", "==2.2.35"), [reqs]).status).toBe("supported");
+  });
+
+  it("ignores non-packaging setup.py calls, rejects mutated/out-of-scope vars, and handles packaging aliases", () => {
+    const nonPackagingAndReal = `
+from setuptools import setup
+extra = dict(install_requires=["ghost>=1.0"])
+setup(name="real", install_requires=["realpkg>=2.0"])
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("ghost"), [observation({ path: "setup.py", excerpt: nonPackagingAndReal })]).status).toBe("unsupported");
+    expect(dependencyDeclarationAssessor(unfiledClaim("realpkg", ">=2.0"), [observation({ path: "setup.py", excerpt: nonPackagingAndReal })]).status).toBe("supported");
+
+    const overwrittenList = `
+from setuptools import setup
+REQS = ["ghost>=1.0"]
+REQS[0] = "real>=2.0"
+setup(name="x", install_requires=REQS)
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("ghost"), [observation({ path: "setup.py", excerpt: overwrittenList })]).status).toBe("partial");
+    expect(dependencyDeclarationAssessor(unfiledClaim("real"), [observation({ path: "setup.py", excerpt: overwrittenList })]).status).toBe("partial");
+
+    const inDef = `
+from setuptools import setup
+def build():
+    setup(name="x", install_requires=["ghost>=1.0"])
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("ghost"), [observation({ path: "setup.py", excerpt: inDef })]).status).toBe("partial");
+
+    const aliasedSetup = `
+import setuptools as st
+st.setup(name="x", install_requires=["click>=8.1"])
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("click", ">=8.1"), [observation({ path: "setup.py", excerpt: aliasedSetup })]).status).toBe("supported");
+  });
+
+  it("withholds complete support on partial/cropped syntax-sensitive fragments and aggregates multi-manifest observations safely", () => {
+    const croppedDocstringSetup = observation({
+      path: "setup.py",
+      readStatus: "partial",
+      startLine: 200,
+      excerpt: 'setup(name="doc", install_requires=["ghost>=1.0"])',
+    });
+    expect(dependencyDeclarationAssessor(unfiledClaim("ghost", ">=1.0"), [croppedDocstringSetup]).status).toBe("partial");
+
+    const dynamicSetupMiss = observation({
+      id: "obs-dyn-setup",
+      path: "setup.py",
+      excerpt: 'from setuptools import setup\nsetup(name="x", install_requires=get_reqs())',
+    });
+    const dynamicSetupMatch = observation({
+      id: "obs-dyn-match",
+      path: "setup.py",
+      excerpt: 'from setuptools import setup\nsetup(name="x", install_requires=BUILD_REQS)\nBUILD_REQS = ["textstat>=0.7.3"]',
+    });
+    const completePyprojectMatch = observation({
+      id: "obs-pyproj-match",
+      path: "pyproject.toml",
+      excerpt: '[project]\ndependencies = ["textstat>=0.7.3"]',
+    });
+    const completePackageMiss = observation({
+      id: "obs-pkg-miss",
+      path: "package.json",
+      excerpt: '{"dependencies": {"react": "19.0.0"}}',
+    });
+
+    // Incomplete match followed by complete match reaches supported.
+    expect(dependencyDeclarationAssessor(unfiledClaim("textstat", ">=0.7.3"), [dynamicSetupMatch, completePyprojectMatch]).status).toBe("supported");
+
+    // Dynamic miss + complete miss preserves dynamic partial limitation in either order.
+    const missResult = dependencyDeclarationAssessor(unfiledClaim("missing"), [completePackageMiss, dynamicSetupMiss]);
+    expect(missResult.status).toBe("partial");
+    expect(missResult.limitations.join(" ")).toMatch(/dynamic/i);
+  });
+
+  it("flags dynamic pyproject dependencies and invalid/cyclic PEP 735 include-groups as partial", () => {
+    const dynamicPyproject = `
+[project]
+name = "dyn"
+dynamic = ["dependencies"]
+dependencies = ["textstat>=0.7.3"]
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("textstat", ">=0.7.3"), [observation({ path: "pyproject.toml", excerpt: dynamicPyproject })]).status).toBe("partial");
+
+    const unresolvedInclude = `
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[dependency-groups]
+lint = [{ include-group = "dev" }, "ruff>=0.4.0"]
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("ruff", ">=0.4.0"), [observation({ path: "pyproject.toml", excerpt: unresolvedInclude })]).status).toBe("partial");
+
+    const cyclicInclude = `
+[dependency-groups]
+a = [{ include-group = "b" }, "ruff>=0.4.0"]
+b = [{ include-group = "a" }]
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("ruff", ">=0.4.0"), [observation({ path: "pyproject.toml", excerpt: cyclicInclude })]).status).toBe("partial");
+  });
+
+  it("parses Pipfile custom categories, indented setup.cfg keys, and handles pathological extras and deep TOML linearly", () => {
+    const pipfileCustom = `
+[[source]]
+url = "https://pypi.org/simple"
+name = "pypi"
+
+[pipenv]
+allow_prereleases = true
+
+[docs]
+sphinx = ">=7.0"
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("sphinx", ">=7.0"), [observation({ path: "Pipfile", excerpt: pipfileCustom })]).status).toBe("supported");
+    expect(dependencyDeclarationAssessor(unfiledClaim("allow_prereleases"), [observation({ path: "Pipfile", excerpt: pipfileCustom })]).status).toBe("unsupported");
+
+    const indentedSetupCfg = `
+[options]
+  install_requires =
+      textstat>=0.7.3
+      click>=8.0
+  python_requires = >=3.10
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("textstat", ">=0.7.3"), [observation({ path: "setup.cfg", excerpt: indentedSetupCfg })]).status).toBe("supported");
+    expect(dependencyDeclarationAssessor(unfiledClaim("click", ">=8.0"), [observation({ path: "setup.cfg", excerpt: indentedSetupCfg })]).status).toBe("supported");
+
+    const started = Date.now();
+    const evilExtras = parseDependencyManifest("requirements_txt", `pkg[${" ".repeat(50_000)}`);
+    expect(Date.now() - started).toBeLessThan(100);
+    expect(evilExtras.incompleteCoverage).toBe(true);
+
+    const deepTable = `
+[tool.poetry.dependencies.a.b.c.d.e.f.g.h]
+nested = "^1.0"
+`;
+    const parsedDeep = parseDependencyManifest("pyproject_toml", deepTable);
+    expect(parsedDeep.parseable).toBe(true);
+    expect(parsedDeep.incompleteCoverage).toBe(true);
   });
 });

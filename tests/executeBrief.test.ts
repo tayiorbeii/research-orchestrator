@@ -637,5 +637,94 @@ describe("executeBrief", () => {
       expect(getRepoTreeSpy).not.toHaveBeenCalled();
       expect(alreadyRun.coverage[0]?.status).toBe("satisfied");
     });
+
+    it("falls back to ecosystem defaults on truncated trees while still avoiding speculative reads on unknown ecosystems", async () => {
+      const readsTruncated: string[] = [];
+      const truncatedProvider: EvidenceProvider = {
+        name: "github",
+        searchCapabilities: () => ({ capabilityVersion: "test", revisionPinning: false, supportedQualifiers: { codeSearch: [], repoSearch: [] }, codeSearch: true, repoSearch: false, issues: false, batch: { codeSearch: false, repoSearch: false } }),
+        searchCode: async () => [{ repo: "acme/py-trunc", path: "src/app.py", probeId: "p1" }],
+        searchRepos: async () => [],
+        getRepoMetadata: async ({ repo }) => ({ repo, owner: "acme", name: "py-trunc", defaultBranch: "main", language: "Python" }),
+        getRepoTree: async ({ repo }) => ({ repo, paths: ["src/app.py"], truncated: true }),
+        getFile: async ({ repo, path }) => {
+          readsTruncated.push(path);
+          if (path === "pyproject.toml") {
+            return { provider: "github", repo, path, readStatus: "complete", content: '[project]\ndependencies = ["textstat>=0.7.3"]\n' };
+          }
+          return path === "src/app.py"
+            ? { provider: "github", repo, path, readStatus: "complete", content: "import textstat" }
+            : { provider: "github", repo, path, readStatus: "unavailable", unavailableReason: "404" };
+        },
+      };
+      const truncRun = await executeBrief(depBrief("textstat"), { provider: truncatedProvider, deterministic: true, validateBrief: fakeValidation, compileProbes: fakeCompile });
+      expect(readsTruncated).toEqual(expect.arrayContaining(["pyproject.toml", "requirements.txt", "setup.cfg"]));
+      expect(truncRun.coverage[0]?.status).toBe("satisfied");
+
+      const unknownReads: string[] = [];
+      const truncatedUnknownProvider: EvidenceProvider = {
+        name: "github",
+        searchCapabilities: () => ({ capabilityVersion: "test", revisionPinning: false, supportedQualifiers: { codeSearch: [], repoSearch: [] }, codeSearch: true, repoSearch: false, issues: false, batch: { codeSearch: false, repoSearch: false } }),
+        searchCode: async () => [{ repo: "acme/unk-trunc", path: "README.md", probeId: "p1" }],
+        searchRepos: async () => [],
+        getRepoMetadata: async ({ repo }) => ({ repo, owner: "acme", name: "unk-trunc", defaultBranch: "main" }),
+        getRepoTree: async ({ repo }) => ({ repo, paths: ["README.md"], truncated: true }),
+        getFile: async ({ repo, path }) => {
+          unknownReads.push(path);
+          return { provider: "github", repo, path, readStatus: "complete", content: "textstat" };
+        },
+      };
+      await executeBrief(depBrief("textstat"), { provider: truncatedUnknownProvider, deterministic: true, validateBrief: fakeValidation, compileProbes: fakeCompile });
+      expect(unknownReads).toEqual(["README.md"]);
+    });
+
+    it("triggers cross-ecosystem manifest discovery when a matched manifest misses and marks cropped setup.py docstrings partial", async () => {
+      const polyReads: string[] = [];
+      const polyProvider: EvidenceProvider = {
+        name: "github",
+        searchCapabilities: () => ({ capabilityVersion: "test", revisionPinning: false, supportedQualifiers: { codeSearch: [], repoSearch: [] }, codeSearch: true, repoSearch: false, issues: false, batch: { codeSearch: false, repoSearch: false } }),
+        searchCode: async () => [{ repo: "acme/polyglot", path: "package.json", probeId: "p1" }],
+        searchRepos: async () => [],
+        getRepoMetadata: async ({ repo }) => ({ repo, owner: "acme", name: "polyglot", defaultBranch: "main", language: "TypeScript" }),
+        getRepoTree: async ({ repo }) => ({ repo, paths: ["package.json", "pyproject.toml"] }),
+        getFile: async ({ repo, path }) => {
+          polyReads.push(path);
+          if (path === "package.json") {
+            return { provider: "github", repo, path, readStatus: "complete", content: '{"dependencies": {"react": "19.0.0"}}' };
+          }
+          if (path === "pyproject.toml") {
+            return { provider: "github", repo, path, readStatus: "complete", content: '[project]\ndependencies = ["textstat>=0.7.3"]\n' };
+          }
+          return { provider: "github", repo, path, readStatus: "unavailable", unavailableReason: "404" };
+        },
+      };
+      const polyRun = await executeBrief(depBrief("textstat"), { provider: polyProvider, deterministic: true, validateBrief: fakeValidation, compileProbes: fakeCompile });
+      expect(polyReads).toEqual(["package.json", "pyproject.toml"]);
+      expect(polyRun.coverage[0]?.status).toBe("satisfied");
+
+      const largeSetup = [
+        '"""',
+        'Example:',
+        'setup(name="doc", install_requires=["textstat>=0.7.3"])',
+        '"""',
+        ...Array.from({ length: 4_000 }, (_, idx) => `# filler padding line ${idx} padding padding padding padding padding`),
+        'from setuptools import setup',
+        'setup(name="real", install_requires=[])',
+      ].join("\n");
+      expect(Buffer.byteLength(largeSetup)).toBeGreaterThan(140_000);
+      const largeDocProvider: EvidenceProvider = {
+        name: "github",
+        searchCapabilities: () => ({ capabilityVersion: "test", revisionPinning: false, supportedQualifiers: { codeSearch: [], repoSearch: [] }, codeSearch: true, repoSearch: false, issues: false, batch: { codeSearch: false, repoSearch: false } }),
+        searchCode: async () => [{ repo: "acme/large-doc", path: "setup.py", probeId: "p1" }],
+        searchRepos: async () => [],
+        getRepoMetadata: async ({ repo }) => ({ repo, owner: "acme", name: "large-doc", defaultBranch: "main", language: "Python" }),
+        getRepoTree: async ({ repo }) => ({ repo, paths: ["setup.py"] }),
+        getFile: async ({ repo, path }) => ({ provider: "github", repo, path, readStatus: "complete", content: largeSetup }),
+      };
+      const largeRun = await executeBrief(depBrief("textstat"), { provider: largeDocProvider, deterministic: true, validateBrief: fakeValidation, compileProbes: fakeCompile });
+      expect(largeRun.coverage[0]?.status).not.toBe("satisfied");
+      const croppedObs = largeRun.observations.find((item) => item.path === "setup.py");
+      expect(croppedObs?.readStatus).toBe("partial");
+    });
   });
 });

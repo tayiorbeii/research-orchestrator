@@ -35,11 +35,11 @@ export const dependencyDeclarationAssessor: ClaimAssessor = (claim, observations
   const isManifest = (item: SourceObservation) => Boolean(item.path && isDependencyManifestPath(item.path));
   const assessable = matching.filter(isAssessableObservation);
   const ordered = assertedPath === undefined ? [...assessable.filter(isManifest), ...assessable.filter((item) => !isManifest(item))] : assessable;
-  let fallback: ClaimAssessment | undefined;
-  const keep = (candidate: ClaimAssessment) => {
-    const rank = (item: ClaimAssessment) => (item.status === "unsupported" ? 2 : item.status === "partial" ? 1 : 0);
-    if (!fallback || rank(candidate) > rank(fallback)) fallback = candidate;
-  };
+  let bestPartialMatch: ClaimAssessment | undefined;
+  const incompleteManifestMisses: Array<{ assessment: ClaimAssessment; origin: SourceObservation["origin"] }> = [];
+  let firstCompleteManifestMiss: ClaimAssessment | undefined;
+  let firstNonManifestMiss: ClaimAssessment | undefined;
+
   for (const observation of ordered) {
     const excerpt = observation.excerpt!;
     const limitations: string[] = [];
@@ -48,27 +48,38 @@ export const dependencyDeclarationAssessor: ClaimAssessor = (claim, observations
     let incompleteCoverage = false;
 
     const format = detectManifestFormat(assertedPath ?? observation.path ?? "");
+    const isFragment =
+      observation.readStatus !== "complete" ||
+      (observation.startLine !== undefined && observation.startLine > 1) ||
+      (observation.offsetStart !== undefined && observation.offsetStart > 0);
+
     if (format) {
-      const parsed = parseDependencyManifest(format, excerpt);
-      parseable = parsed.parseable;
-      incompleteCoverage = parsed.incompleteCoverage;
-      limitations.push(...parsed.limitations);
-      if (parsed.parseable) {
-        const matched = parsed.entries.find((entry) =>
-          matchesDependencyEntry(format, entry, assertedName, assertedConstraint),
-        );
-        if (matched) {
-          found = true;
-          const constraintDescription = assertedConstraint === undefined
-            ? ` at observed constraint ${matched.constraint || "(none)"}`
-            : "";
-          limitations.push(`Declaration was found in ${matched.section}${constraintDescription}; this does not prove invocation, installation, or enforcement.`);
+      if (format !== "requirements_txt" && isFragment) {
+        incompleteCoverage = true;
+        limitations.push("A partial or mid-file manifest fragment cannot safely establish declarations because enclosing syntax is unknown.");
+      } else {
+        const parsed = parseDependencyManifest(format, excerpt);
+        parseable = parsed.parseable;
+        incompleteCoverage = parsed.incompleteCoverage || observation.readStatus !== "complete";
+        limitations.push(...parsed.limitations);
+        if (parsed.parseable) {
+          const matched = parsed.entries.find((entry) =>
+            matchesDependencyEntry(format, entry, assertedName, assertedConstraint),
+          );
+          if (matched) {
+            found = true;
+            const constraintDescription = assertedConstraint === undefined
+              ? ` at observed constraint ${matched.constraint || "(none)"}`
+              : "";
+            limitations.push(`Declaration was found in ${matched.section}${constraintDescription}; this does not prove invocation, installation, or enforcement.`);
+          }
+        }
+        if (format === "requirements_txt" && observation.readStatus === "partial") {
+          limitations.push("Only the returned requirements.txt excerpt was inspected.");
         }
       }
-      if (format === "requirements_txt" && observation.readStatus === "partial") {
-        limitations.push("Only the returned requirements.txt excerpt was inspected.");
-      }
     } else {
+      incompleteCoverage = true;
       limitations.push("Only recognized dependency manifest formats (package.json, requirements.txt, pyproject.toml, setup.cfg, setup.py, Pipfile, and R DESCRIPTION) are parsed.");
     }
 
@@ -76,18 +87,74 @@ export const dependencyDeclarationAssessor: ClaimAssessor = (claim, observations
     if (observation.revisionStatus !== "immutable") limitations.push("The observation revision is not established as immutable.");
 
     if (found) {
-      return assessment(claim, incompleteCoverage ? "partial" : "supported", [observation.id], incompleteCoverage
-        ? "The excerpt contains the requested declaration, but its provenance or parser coverage prevents full engine support."
-        : "The parsed declaration matches the package name and literal constraint in the same-subject observation.",
-      limitations.length ? limitations : ["A declaration does not prove invocation, installation, or enforcement."], incompleteCoverage ? ["Verify the remaining provenance or manifest coverage."] : [], observation.origin);
-    }
-    if (parseable && observation.readStatus === "complete") {
-      const status = !incompleteCoverage ? "unsupported" : "partial";
-      keep(assessment(claim, status, [observation.id], "The observed declaration file did not establish the asserted package and constraint; unsupported does not mean false.", [...limitations, "Declarations do not establish whether a package is invoked or enforced."], ["Inspect a complete same-revision declaration source or narrow the assertion."], observation.origin));
+      if (!incompleteCoverage && observation.readStatus === "complete") {
+        return assessment(
+          claim,
+          "supported",
+          [observation.id],
+          "The parsed declaration matches the package name and literal constraint in the same-subject observation.",
+          limitations.length ? limitations : ["A declaration does not prove invocation, installation, or enforcement."],
+          [],
+          observation.origin,
+        );
+      }
+      bestPartialMatch ??= assessment(
+        claim,
+        "partial",
+        [observation.id],
+        "The excerpt contains the requested declaration, but its provenance or parser coverage prevents full engine support.",
+        limitations.length ? limitations : ["A declaration does not prove invocation, installation, or enforcement."],
+        ["Verify the remaining provenance or manifest coverage."],
+        observation.origin,
+      );
       continue;
     }
-    keep(assessment(claim, "partial", [observation.id], "The available excerpt or format does not establish the asserted declaration.", limitations.length ? limitations : ["The source could not be parsed safely."], ["Provide a complete supported-format declaration excerpt."], observation.origin));
+
+    if (format && parseable && !incompleteCoverage && observation.readStatus === "complete") {
+      firstCompleteManifestMiss ??= assessment(
+        claim,
+        "unsupported",
+        [observation.id],
+        "The observed declaration file did not establish the asserted package and constraint; unsupported does not mean false.",
+        [...limitations, "Declarations do not establish whether a package is invoked or enforced."],
+        ["Inspect a complete same-revision declaration source or narrow the assertion."],
+        observation.origin,
+      );
+      continue;
+    }
+
+    const miss = assessment(
+      claim,
+      "partial",
+      [observation.id],
+      "The available excerpt or format does not establish the asserted declaration.",
+      limitations.length ? limitations : ["The source could not be parsed safely."],
+      ["Provide a complete supported-format declaration excerpt."],
+      observation.origin,
+    );
+    if (format) {
+      incompleteManifestMisses.push({ assessment: miss, origin: observation.origin });
+    } else {
+      firstNonManifestMiss ??= miss;
+    }
   }
-  if (fallback) return fallback;
+
+  if (bestPartialMatch) return bestPartialMatch;
+  if (incompleteManifestMisses.length > 0) {
+    const first = incompleteManifestMisses[0]!;
+    if (incompleteManifestMisses.length === 1) return first.assessment;
+    const mergedOrigin = incompleteManifestMisses.some((item) => item.origin === "engine") ? "engine" : first.origin;
+    return assessment(
+      claim,
+      "partial",
+      [...new Set(incompleteManifestMisses.flatMap((item) => item.assessment.requiredObservationIds))],
+      first.assessment.rationale,
+      [...new Set(incompleteManifestMisses.flatMap((item) => item.assessment.limitations))],
+      [...new Set(incompleteManifestMisses.flatMap((item) => item.assessment.remainingObligations))],
+      mergedOrigin,
+    );
+  }
+  if (firstCompleteManifestMiss) return firstCompleteManifestMiss;
+  if (firstNonManifestMiss) return firstNonManifestMiss;
   return assessment(claim, "unsupported", matching.map((item) => item.id), "No matching declaration was found in the supplied same-subject observation.", ["Unsupported means the evidence does not establish the claim, not that it is false.", "Dependency presence never establishes invocation or enforcement."], ["Inspect the relevant declaration section and source context."]);
 };

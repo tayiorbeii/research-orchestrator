@@ -150,27 +150,32 @@ export function selectManifestPathsFromTree(
   treePaths: readonly string[],
   ecosystems: readonly DependencyEcosystem[] = [],
   maxPaths = 3,
+  excludePaths?: ReadonlySet<string>,
 ): string[] {
   if (maxPaths <= 0) return [];
   const uniquePaths = [...new Set(treePaths)];
   const recognized: Array<{ path: string; format: DependencyManifestFormat; ecosystem: DependencyEcosystem }> = [];
   for (const path of uniquePaths) {
+    if (excludePaths?.has(path)) continue;
     const format = detectManifestFormat(path);
     if (!format) continue;
     recognized.push({ path, format, ecosystem: manifestEcosystem(format) });
   }
   if (recognized.length === 0) return [];
 
-  const ecosystemMatches = ecosystems.length > 0
-    ? recognized.filter((item) => ecosystems.includes(item.ecosystem))
-    : [];
-  const pool = ecosystemMatches.length > 0 ? ecosystemMatches : recognized;
+  const ecoRank = (eco: DependencyEcosystem): number => {
+    if (ecosystems.length === 0) return 0;
+    const index = ecosystems.indexOf(eco);
+    return index === -1 ? ecosystems.length : index;
+  };
 
   const depth = (path: string) => normalizeSlashes(path).replace(/^\.\//, "").split("/").length - 1;
   const isCanonicalRequirements = (path: string) =>
     normalizeSlashes(path).split("/").at(-1)?.toLowerCase() === "requirements.txt";
 
-  pool.sort((left, right) => {
+  recognized.sort((left, right) => {
+    const ecoDiff = ecoRank(left.ecosystem) - ecoRank(right.ecosystem);
+    if (ecoDiff !== 0) return ecoDiff;
     const depthDiff = depth(left.path) - depth(right.path);
     if (depthDiff !== 0) return depthDiff;
     const formatDiff = FORMAT_PRIORITY[left.format] - FORMAT_PRIORITY[right.format];
@@ -182,7 +187,7 @@ export function selectManifestPathsFromTree(
     return left.path < right.path ? -1 : left.path > right.path ? 1 : 0;
   });
 
-  return pool.slice(0, maxPaths).map((item) => item.path);
+  return recognized.slice(0, maxPaths).map((item) => item.path);
 }
 
 /** Normalize a package name according to its ecosystem's equivalence rules. */
@@ -290,13 +295,37 @@ function stripEnvironmentMarker(raw: string): string {
   return raw;
 }
 
+function isAsciiAlphaNum(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isPep508NameChar(ch: string): boolean {
+  return isAsciiAlphaNum(ch) || ch === "." || ch === "_" || ch === "-";
+}
+
+function isPep508ExtraChar(ch: string): boolean {
+  return isPep508NameChar(ch) || ch === "," || ch === " " || ch === "\t" || ch === "\r" || ch === "\n";
+}
+
 function parsePep508Requirement(raw: string): { name: string; constraint: string } | undefined {
   const withoutMarker = stripEnvironmentMarker(raw).trim();
   if (!withoutMarker) return undefined;
-  const match = withoutMarker.match(/^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\s*\[\s*[A-Za-z0-9_.,\s-]*\s*\])?\s*(.*)$/);
-  if (!match) return undefined;
-  const name = match[1]!;
-  let constraint = match[2]!.trim();
+  if (!isAsciiAlphaNum(withoutMarker[0]!)) return undefined;
+  let pos = 1;
+  while (pos < withoutMarker.length && isPep508NameChar(withoutMarker[pos]!)) pos += 1;
+  const name = withoutMarker.slice(0, pos);
+  while (pos < withoutMarker.length && (withoutMarker[pos] === " " || withoutMarker[pos] === "\t")) pos += 1;
+  if (withoutMarker[pos] === "[") {
+    pos += 1;
+    while (pos < withoutMarker.length && withoutMarker[pos] !== "]") {
+      if (!isPep508ExtraChar(withoutMarker[pos]!)) return undefined;
+      pos += 1;
+    }
+    if (withoutMarker[pos] !== "]") return undefined;
+    pos += 1;
+  }
+  let constraint = withoutMarker.slice(pos).trim();
   if (constraint.startsWith("(") && constraint.endsWith(")")) {
     constraint = constraint.slice(1, -1).trim();
   }
@@ -363,10 +392,28 @@ function createTomlObject(): TomlObject {
 
 class TomlSyntaxError extends Error {}
 
+const MAX_TOML_PARSE_DEPTH = 64;
+const MAX_TOML_DEP_DEPTH = 6;
+const MAX_TOML_DEP_NODES = 2_000;
+const PIPFILE_RESERVED_TABLES = new Set(["source", "requires", "scripts", "pipenv"]);
+
 class TomlParser {
   private pos = 0;
+  private nestingDepth = 0;
 
   constructor(private readonly src: string) {}
+
+  private withNesting<T>(fn: () => T): T {
+    if (this.nestingDepth >= MAX_TOML_PARSE_DEPTH) {
+      throw new TomlSyntaxError(`TOML nesting depth exceeded ${MAX_TOML_PARSE_DEPTH}`);
+    }
+    this.nestingDepth += 1;
+    try {
+      return fn();
+    } finally {
+      this.nestingDepth -= 1;
+    }
+  }
 
   parse(): TomlObject {
     const root = createTomlObject();
@@ -615,57 +662,61 @@ class TomlParser {
   }
 
   private parseArray(): unknown[] {
-    this.pos += 1;
-    const items: unknown[] = [];
-    while (true) {
-      this.skipTriviaAndNewlines();
-      if (this.eof()) throw new TomlSyntaxError("Unterminated TOML array");
-      if (this.peek() === "]") {
-        this.pos += 1;
-        return items;
+    return this.withNesting(() => {
+      this.pos += 1;
+      const items: unknown[] = [];
+      while (true) {
+        this.skipTriviaAndNewlines();
+        if (this.eof()) throw new TomlSyntaxError("Unterminated TOML array");
+        if (this.peek() === "]") {
+          this.pos += 1;
+          return items;
+        }
+        items.push(this.parseValue());
+        this.skipTriviaAndNewlines();
+        if (this.peek() === ",") {
+          this.pos += 1;
+          continue;
+        }
+        if (this.peek() === "]") {
+          this.pos += 1;
+          return items;
+        }
+        throw new TomlSyntaxError("Expected , or ] in TOML array");
       }
-      items.push(this.parseValue());
-      this.skipTriviaAndNewlines();
-      if (this.peek() === ",") {
-        this.pos += 1;
-        continue;
-      }
-      if (this.peek() === "]") {
-        this.pos += 1;
-        return items;
-      }
-      throw new TomlSyntaxError("Expected , or ] in TOML array");
-    }
+    });
   }
 
   private parseInlineTable(): TomlObject {
-    this.pos += 1;
-    const obj = createTomlObject();
-    while (true) {
-      this.skipTriviaAndNewlines();
-      if (this.eof()) throw new TomlSyntaxError("Unterminated TOML inline table");
-      if (this.peek() === "}") {
-        this.pos += 1;
-        return obj;
-      }
-      const path = this.parseKeyPath();
-      this.skipHorizontalSpace();
-      if (this.peek() !== "=") throw new TomlSyntaxError("Expected = in inline table");
+    return this.withNesting(() => {
       this.pos += 1;
-      this.skipHorizontalSpace();
-      const value = this.parseValue();
-      this.assignKeyPath(obj, path, value);
-      this.skipTriviaAndNewlines();
-      if (this.peek() === ",") {
+      const obj = createTomlObject();
+      while (true) {
+        this.skipTriviaAndNewlines();
+        if (this.eof()) throw new TomlSyntaxError("Unterminated TOML inline table");
+        if (this.peek() === "}") {
+          this.pos += 1;
+          return obj;
+        }
+        const path = this.parseKeyPath();
+        this.skipHorizontalSpace();
+        if (this.peek() !== "=") throw new TomlSyntaxError("Expected = in inline table");
         this.pos += 1;
-        continue;
+        this.skipHorizontalSpace();
+        const value = this.parseValue();
+        this.assignKeyPath(obj, path, value);
+        this.skipTriviaAndNewlines();
+        if (this.peek() === ",") {
+          this.pos += 1;
+          continue;
+        }
+        if (this.peek() === "}") {
+          this.pos += 1;
+          return obj;
+        }
+        throw new TomlSyntaxError("Expected , or } in TOML inline table");
       }
-      if (this.peek() === "}") {
-        this.pos += 1;
-        return obj;
-      }
-      throw new TomlSyntaxError("Expected , or } in TOML inline table");
-    }
+    });
   }
 
   private parseScalar(): unknown {
@@ -774,7 +825,11 @@ function extractPep508List(
   section: string,
   entries: ParsedDependencyEntry[],
   limitations: string[],
-  allowIncludeGroup = false,
+  includeContext?: {
+    groupName: string;
+    knownGroups: ReadonlySet<string>;
+    edges: Map<string, string[]>;
+  },
 ): boolean {
   if (!Array.isArray(list)) {
     addUnique(limitations, `Expected an array of dependency strings in [${section}].`);
@@ -790,8 +845,22 @@ function extractPep508List(
         continue;
       }
       entries.push({ name: parsed.name, constraint: parsed.constraint, section });
-    } else if (allowIncludeGroup && isPlainRecord(item) && typeof item["include-group"] === "string") {
-      continue;
+    } else if (
+      includeContext &&
+      isPlainRecord(item) &&
+      Object.keys(item).length === 1 &&
+      typeof item["include-group"] === "string" &&
+      item["include-group"].trim() !== ""
+    ) {
+      const normalizedTarget = normalizeDependencyName(item["include-group"], "pyproject_toml");
+      if (!includeContext.knownGroups.has(normalizedTarget)) {
+        incomplete = true;
+        addUnique(limitations, "pyproject.toml dependency-groups references an undefined include-group.");
+        continue;
+      }
+      const next = includeContext.edges.get(includeContext.groupName) ?? [];
+      next.push(normalizedTarget);
+      includeContext.edges.set(includeContext.groupName, next);
     } else {
       incomplete = true;
       addUnique(limitations, `pyproject.toml includes a non-string dependency entry in [${section}].`);
@@ -800,15 +869,45 @@ function extractPep508List(
   return incomplete;
 }
 
+function hasDependencyGroupCycle(edges: ReadonlyMap<string, readonly string[]>): boolean {
+  const state = new Map<string, 0 | 1 | 2>();
+  const visit = (node: string): boolean => {
+    const cur = state.get(node) ?? 0;
+    if (cur === 1) return true;
+    if (cur === 2) return false;
+    state.set(node, 1);
+    for (const next of edges.get(node) ?? []) {
+      if (visit(next)) return true;
+    }
+    state.set(node, 2);
+    return false;
+  };
+  for (const node of edges.keys()) {
+    if ((state.get(node) ?? 0) === 0 && visit(node)) return true;
+  }
+  return false;
+}
+
 function extractSpecTableEntries(
   table: TomlObject,
   section: string,
   entries: ParsedDependencyEntry[],
   limitations: string[],
   prefix = "",
+  depth = 0,
+  budget: { remaining: number } = { remaining: MAX_TOML_DEP_NODES },
 ): boolean {
+  if (depth > MAX_TOML_DEP_DEPTH || budget.remaining <= 0) {
+    addUnique(limitations, `${section} exceeded static dependency table nesting/entry limits; coverage may be incomplete.`);
+    return true;
+  }
   let incomplete = false;
   for (const [key, value] of Object.entries(table)) {
+    if (budget.remaining <= 0) {
+      addUnique(limitations, `${section} exceeded static dependency table nesting/entry limits; coverage may be incomplete.`);
+      return true;
+    }
+    budget.remaining -= 1;
     const name = prefix ? `${prefix}.${key}` : key;
     if (typeof value === "string") {
       entries.push({ name, constraint: value.trim(), section });
@@ -836,7 +935,7 @@ function extractSpecTableEntries(
         const constraint = typeof value.version === "string" ? value.version.trim() : "";
         entries.push({ name, constraint, section });
       } else {
-        if (extractSpecTableEntries(value, section, entries, limitations, name)) {
+        if (extractSpecTableEntries(value, section, entries, limitations, name, depth + 1, budget)) {
           incomplete = true;
         }
       }
@@ -861,6 +960,20 @@ function parsePyprojectToml(excerpt: string): ParsedDependencyManifest {
 
   let incompleteCoverage = false;
 
+  const projectDynamic = getTomlPath(root, "project", "dynamic");
+  if (projectDynamic !== undefined) {
+    if (
+      !Array.isArray(projectDynamic) ||
+      projectDynamic.some((field) => field === "dependencies" || field === "optional-dependencies")
+    ) {
+      incompleteCoverage = true;
+      addUnique(
+        limitations,
+        "pyproject.toml lists dependencies under [project].dynamic; static inspection cannot determine full dependency coverage.",
+      );
+    }
+  }
+
   const projectDeps = getTomlPath(root, "project", "dependencies");
   if (projectDeps !== undefined) {
     if (extractPep508List(projectDeps, "project.dependencies", entries, limitations)) {
@@ -879,10 +992,32 @@ function parsePyprojectToml(excerpt: string): ParsedDependencyManifest {
 
   const depGroups = getTomlPath(root, "dependency-groups");
   if (isPlainRecord(depGroups)) {
+    const knownGroups = new Set<string>();
+    const groupEntries: Array<{ raw: string; normalized: string; list: unknown }> = [];
     for (const [group, list] of Object.entries(depGroups)) {
-      if (extractPep508List(list, `dependency-groups.${group}`, entries, limitations, true)) {
+      const normalized = normalizeDependencyName(group, "pyproject_toml");
+      if (knownGroups.has(normalized)) {
+        incompleteCoverage = true;
+        addUnique(limitations, "pyproject.toml dependency-groups contains duplicate normalized group names.");
+      }
+      knownGroups.add(normalized);
+      groupEntries.push({ raw: group, normalized, list });
+    }
+    const edges = new Map<string, string[]>();
+    for (const { raw, normalized, list } of groupEntries) {
+      if (
+        extractPep508List(list, `dependency-groups.${raw}`, entries, limitations, {
+          groupName: normalized,
+          knownGroups,
+          edges,
+        })
+      ) {
         incompleteCoverage = true;
       }
+    }
+    if (hasDependencyGroupCycle(edges)) {
+      incompleteCoverage = true;
+      addUnique(limitations, "pyproject.toml dependency-groups contains an include-group cycle.");
     }
   }
 
@@ -928,15 +1063,23 @@ function parsePipfile(excerpt: string): ParsedDependencyManifest {
   }
 
   let incompleteCoverage = false;
-  for (const section of ["packages", "dev-packages"] as const) {
-    const table = getTomlPath(root, section);
-    if (isPlainRecord(table)) {
-      if (extractSpecTableEntries(table, section, entries, limitations)) {
-        incompleteCoverage = true;
-      }
+  for (const [section, table] of Object.entries(root)) {
+    if (!isPlainRecord(table) || PIPFILE_RESERVED_TABLES.has(section.toLowerCase())) continue;
+    if (extractSpecTableEntries(table, section, entries, limitations)) {
+      incompleteCoverage = true;
     }
   }
   return { format: "pipfile", parseable: true, entries, limitations, incompleteCoverage };
+}
+
+function lineIndentColumns(line: string): number {
+  let cols = 0;
+  for (const ch of line) {
+    if (ch === " ") cols += 1;
+    else if (ch === "\t") cols += 4;
+    else break;
+  }
+  return cols;
 }
 
 function parseSetupCfg(excerpt: string): ParsedDependencyManifest {
@@ -946,6 +1089,7 @@ function parseSetupCfg(excerpt: string): ParsedDependencyManifest {
 
   let currentSection: string | undefined;
   let currentKey: string | undefined;
+  let currentKeyIndent: number | undefined;
   let currentValues: string[] = [];
 
   const flushKey = () => {
@@ -954,22 +1098,16 @@ function parseSetupCfg(excerpt: string): ParsedDependencyManifest {
       table[currentKey] = currentValues;
     }
     currentKey = undefined;
+    currentKeyIndent = undefined;
     currentValues = [];
   };
 
   for (const rawLine of excerpt.split(/\r?\n/)) {
     if (/^\s*$/.test(rawLine) || /^\s*[#;]/.test(rawLine)) continue;
-    if (/^[ \t]+/.test(rawLine)) {
-      if (currentSection === undefined || currentKey === undefined) {
-        limitations.push("setup.cfg excerpt was not complete valid INI syntax.");
-        return { format: "setup_cfg", parseable: false, entries, limitations, incompleteCoverage: true };
-      }
-      const cleaned = rawLine.replace(/\s+#.*$/, "").trim();
-      if (cleaned) currentValues.push(cleaned);
-      continue;
-    }
-    if (rawLine.startsWith("[")) {
-      const header = rawLine.match(/^\[([^\]\r\n]+)\]\s*(?:[#;].*)?$/);
+    const indent = lineIndentColumns(rawLine);
+    const contentLine = rawLine.slice(rawLine.search(/\S/));
+    if (indent === 0 && contentLine.startsWith("[")) {
+      const header = contentLine.match(/^\[([^\]\r\n]+)\]\s*(?:[#;].*)?$/);
       if (!header) {
         limitations.push("setup.cfg excerpt was not complete valid INI syntax.");
         return { format: "setup_cfg", parseable: false, entries, limitations, incompleteCoverage: true };
@@ -978,13 +1116,19 @@ function parseSetupCfg(excerpt: string): ParsedDependencyManifest {
       currentSection = header[1]!.trim().toLowerCase();
       continue;
     }
-    const kv = rawLine.match(/^([^=:\s][^=:]*?)\s*([=:])\s*(.*)$/);
+    if (currentSection !== undefined && currentKey !== undefined && currentKeyIndent !== undefined && indent > currentKeyIndent) {
+      const cleaned = contentLine.replace(/\s+#.*$/, "").trim();
+      if (cleaned) currentValues.push(cleaned);
+      continue;
+    }
+    const kv = contentLine.match(/^([^=:\s][^=:]*?)\s*([=:])\s*(.*)$/);
     if (!kv || currentSection === undefined) {
       limitations.push("setup.cfg excerpt was not complete valid INI syntax.");
       return { format: "setup_cfg", parseable: false, entries, limitations, incompleteCoverage: true };
     }
     flushKey();
     currentKey = kv[1]!.trim().toLowerCase();
+    currentKeyIndent = indent;
     const initial = kv[3]!.replace(/\s+#.*$/, "").trim();
     if (initial) currentValues.push(initial);
   }
@@ -1027,12 +1171,22 @@ interface PyToken {
   value: string;
   depth: number;
   lineStart: boolean;
+  indent: number;
   isStaticString?: boolean;
 }
 
 type StaticVarValue =
-  | { kind: "static"; items: string[] }
-  | { kind: "dynamic" };
+  | { kind: "static"; items: string[]; defStart: number; defEnd: number }
+  | { kind: "dynamic"; defStart: number; defEnd: number };
+
+const PACKAGING_SETUP_MODULES = new Set([
+  "setuptools",
+  "distutils.core",
+  "numpy.distutils.core",
+  "skbuild",
+]);
+
+const PACKAGING_IMPORT_PARENTS = new Set(["distutils", "numpy.distutils"]);
 
 const CLOSING_BRACKET: Readonly<Record<string, string>> = {
   "(": ")",
@@ -1075,16 +1229,25 @@ function tokenizePython(src: string): PyToken[] | undefined {
   const bracketStack: string[] = [];
   let pos = 0;
   let atLineStart = true;
+  let lineIndent = 0;
+  let readingIndent = true;
 
   while (pos < src.length) {
     const ch = src[pos]!;
     if (ch === " " || ch === "\t") {
+      if (readingIndent && bracketStack.length === 0) {
+        lineIndent += ch === "\t" ? 4 : 1;
+      }
       pos += 1;
       continue;
     }
     if (ch === "\r" || ch === "\n") {
       pos += 1;
-      atLineStart = bracketStack.length === 0;
+      if (bracketStack.length === 0) {
+        atLineStart = true;
+        lineIndent = 0;
+        readingIndent = true;
+      }
       continue;
     }
     if (ch === "#") {
@@ -1097,7 +1260,9 @@ function tokenizePython(src: string): PyToken[] | undefined {
     }
 
     const lineStart = atLineStart;
+    const indent = lineIndent;
     atLineStart = false;
+    readingIndent = false;
 
     const strMatch = src.slice(pos).match(/^([rRuUbBfF]{0,2})("""|'''|"|')/);
     if (strMatch) {
@@ -1119,6 +1284,7 @@ function tokenizePython(src: string): PyToken[] | undefined {
               value: decodePythonStringBody(body, isRaw),
               depth: bracketStack.length,
               lineStart,
+              indent,
               isStaticString,
             });
             closed = true;
@@ -1140,6 +1306,7 @@ function tokenizePython(src: string): PyToken[] | undefined {
               value: decodePythonStringBody(body, isRaw),
               depth: bracketStack.length,
               lineStart,
+              indent,
               isStaticString,
             });
             closed = true;
@@ -1158,7 +1325,7 @@ function tokenizePython(src: string): PyToken[] | undefined {
 
     if (/[A-Za-z_]/.test(ch)) {
       const match = src.slice(pos).match(/^[A-Za-z_][A-Za-z0-9_]*/)!;
-      tokens.push({ kind: "ident", value: match[0], depth: bracketStack.length, lineStart });
+      tokens.push({ kind: "ident", value: match[0], depth: bracketStack.length, lineStart, indent });
       pos += match[0].length;
       continue;
     }
@@ -1166,7 +1333,7 @@ function tokenizePython(src: string): PyToken[] | undefined {
     if (ch === "(" || ch === "[" || ch === "{") {
       const depth = bracketStack.length;
       bracketStack.push(CLOSING_BRACKET[ch]!);
-      tokens.push({ kind: "punct", value: ch, depth, lineStart });
+      tokens.push({ kind: "punct", value: ch, depth, lineStart, indent });
       pos += 1;
       continue;
     }
@@ -1174,26 +1341,26 @@ function tokenizePython(src: string): PyToken[] | undefined {
     if (ch === ")" || ch === "]" || ch === "}") {
       const expected = bracketStack.pop();
       if (expected !== ch) return undefined;
-      tokens.push({ kind: "punct", value: ch, depth: bracketStack.length, lineStart });
+      tokens.push({ kind: "punct", value: ch, depth: bracketStack.length, lineStart, indent });
       pos += 1;
       continue;
     }
 
     const twoChar = src.slice(pos, pos + 2);
     if (twoChar === "==" || twoChar === "!=" || twoChar === "<=" || twoChar === ">=" || twoChar === "+=" || twoChar === "**") {
-      tokens.push({ kind: "punct", value: twoChar, depth: bracketStack.length, lineStart });
+      tokens.push({ kind: "punct", value: twoChar, depth: bracketStack.length, lineStart, indent });
       pos += 2;
       continue;
     }
 
     if (",=:;.+*".includes(ch)) {
-      tokens.push({ kind: "punct", value: ch, depth: bracketStack.length, lineStart });
+      tokens.push({ kind: "punct", value: ch, depth: bracketStack.length, lineStart, indent });
       pos += 1;
       if (ch === ";" && bracketStack.length === 0) atLineStart = true;
       continue;
     }
 
-    tokens.push({ kind: "other", value: ch, depth: bracketStack.length, lineStart });
+    tokens.push({ kind: "other", value: ch, depth: bracketStack.length, lineStart, indent });
     pos += 1;
   }
 
@@ -1244,6 +1411,33 @@ function parseStaticStringSequence(
   return { kind: "static", items, endIdx: closeIdx };
 }
 
+function isPyKeywordArgName(tokens: readonly PyToken[], index: number): boolean {
+  const token = tokens[index];
+  if (!token || token.kind !== "ident" || token.depth === 0 || index === 0) return false;
+  const prev = tokens[index - 1]!;
+  const next = tokens[index + 1];
+  const prevMatches =
+    (prev.value === "(" && prev.depth === token.depth - 1) ||
+    (prev.value === "," && prev.depth === token.depth);
+  return prevMatches && next?.kind === "punct" && next.value === "=";
+}
+
+function readPyDottedName(
+  tokens: readonly PyToken[],
+  start: number,
+  end: number,
+): { name: string; next: number } | undefined {
+  let cursor = start;
+  if (cursor >= end || tokens[cursor]?.kind !== "ident") return undefined;
+  const parts = [tokens[cursor]!.value];
+  cursor += 1;
+  while (cursor + 1 < end && tokens[cursor]?.value === "." && tokens[cursor + 1]?.kind === "ident") {
+    parts.push(tokens[cursor + 1]!.value);
+    cursor += 2;
+  }
+  return { name: parts.join("."), next: cursor };
+}
+
 function parseSetupPy(excerpt: string): ParsedDependencyManifest {
   const entries: ParsedDependencyEntry[] = [];
   const limitations: string[] = [];
@@ -1254,69 +1448,150 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
   }
 
   const topLevelVars = new Map<string, StaticVarValue>();
-  const mutatedVars = new Set<string>();
+  const unsafeVars = new Set<string>();
+  const packagingSetupAliases = new Set<string>();
+  const moduleAliases = new Map<string, string>([
+    ["setuptools", "setuptools"],
+    ["skbuild", "skbuild"],
+    ["distutils.core", "distutils.core"],
+    ["numpy.distutils.core", "numpy.distutils.core"],
+  ]);
+  let unqualifiedSetupShadowed = false;
 
+  const statements: Array<{ start: number; end: number }> = [];
   for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index]!;
-    if (token.depth !== 0) continue;
+    if (tokens[index]!.depth === 0 && tokens[index]!.lineStart) {
+      if (statements.length > 0) statements[statements.length - 1]!.end = index;
+      statements.push({ start: index, end: tokens.length });
+    }
+  }
 
-    if (
-      token.kind === "ident" &&
-      tokens[index + 1]?.kind === "punct" &&
-      tokens[index + 1]?.value === "+="
-    ) {
-      mutatedVars.add(token.value);
+  const inDefOrClass = new Array<boolean>(tokens.length).fill(false);
+  const defClassIndents: number[] = [];
+
+  const shadowBinding = (name: string) => {
+    if (name === "setup") unqualifiedSetupShadowed = true;
+    packagingSetupAliases.delete(name);
+    moduleAliases.delete(name);
+  };
+
+  for (const stmt of statements) {
+    const first = tokens[stmt.start]!;
+    while (defClassIndents.length > 0 && first.indent <= defClassIndents.at(-1)!) {
+      defClassIndents.pop();
+    }
+    const isDefOrClassHeader = first.kind === "ident" && (first.value === "def" || first.value === "class");
+    if (isDefOrClassHeader) {
+      defClassIndents.push(first.indent);
+      if (tokens[stmt.start + 1]?.kind === "ident" && tokens[stmt.start + 1]?.value === "setup") {
+        unqualifiedSetupShadowed = true;
+        packagingSetupAliases.delete("setup");
+      }
+    }
+    const insideDef = defClassIndents.length > 0;
+    for (let index = stmt.start; index < stmt.end; index += 1) {
+      inDefOrClass[index] = insideDef;
+    }
+
+    if (insideDef || first.indent > 0) continue;
+
+    // Track module-level imports so we recognize aliases and detect shadowing.
+    if (first.kind === "ident" && first.value === "import") {
+      let cursor = stmt.start + 1;
+      while (cursor < stmt.end) {
+        const mod = readPyDottedName(tokens, cursor, stmt.end);
+        if (!mod) break;
+        cursor = mod.next;
+        let bound = mod.name.split(".")[0]!;
+        if (tokens[cursor]?.kind === "ident" && tokens[cursor]?.value === "as" && tokens[cursor + 1]?.kind === "ident") {
+          bound = tokens[cursor + 1]!.value;
+          cursor += 2;
+        }
+        if (PACKAGING_SETUP_MODULES.has(mod.name)) {
+          moduleAliases.set(bound, mod.name);
+        } else {
+          shadowBinding(bound);
+        }
+        if (tokens[cursor]?.value === ",") cursor += 1;
+        else break;
+      }
       continue;
     }
 
-    if (
-      token.kind === "ident" &&
-      tokens[index + 1]?.value === "." &&
-      tokens[index + 2]?.kind === "ident" &&
-      ["append", "extend", "insert", "clear", "pop"].includes(tokens[index + 2]!.value) &&
-      tokens[index + 3]?.value === "("
-    ) {
-      mutatedVars.add(token.value);
+    if (first.kind === "ident" && first.value === "from") {
+      const mod = readPyDottedName(tokens, stmt.start + 1, stmt.end);
+      if (mod && tokens[mod.next]?.kind === "ident" && tokens[mod.next]?.value === "import") {
+        let cursor = mod.next + 1;
+        const limit = tokens[cursor]?.value === "(" ? findMatchingClose(tokens, cursor) : stmt.end;
+        if (tokens[cursor]?.value === "(" && limit !== -1) cursor += 1;
+        while (cursor < limit) {
+          const item = tokens[cursor];
+          if (!item || item.value === "," || item.value === "*") {
+            cursor += 1;
+            continue;
+          }
+          if (item.kind !== "ident") {
+            cursor += 1;
+            continue;
+          }
+          const importedName = item.value;
+          cursor += 1;
+          let bound = importedName;
+          if (cursor < limit && tokens[cursor]?.kind === "ident" && tokens[cursor]?.value === "as" && tokens[cursor + 1]?.kind === "ident") {
+            bound = tokens[cursor + 1]!.value;
+            cursor += 2;
+          }
+          if (PACKAGING_SETUP_MODULES.has(mod.name)) {
+            if (importedName === "setup") {
+              packagingSetupAliases.add(bound);
+              if (bound === "setup") unqualifiedSetupShadowed = false;
+            }
+          } else if (PACKAGING_IMPORT_PARENTS.has(mod.name) && importedName === "core") {
+            moduleAliases.set(bound, `${mod.name}.core`);
+          } else {
+            shadowBinding(bound);
+          }
+        }
+      }
       continue;
     }
 
+    // Track unconditional top-level static assignments.
     if (
-      token.lineStart &&
-      token.kind === "ident" &&
-      tokens[index + 1]?.kind === "punct" &&
-      tokens[index + 1]?.value === "="
+      first.kind === "ident" &&
+      tokens[stmt.start + 1]?.kind === "punct" &&
+      tokens[stmt.start + 1]?.value === "="
     ) {
-      const varName = token.value;
+      const varName = first.value;
+      if (varName === "setup") {
+        unqualifiedSetupShadowed = true;
+        packagingSetupAliases.delete("setup");
+      }
       if (topLevelVars.has(varName)) {
-        mutatedVars.add(varName);
-        topLevelVars.set(varName, { kind: "dynamic" });
+        const prev = topLevelVars.get(varName)!;
+        unsafeVars.add(varName);
+        topLevelVars.set(varName, { kind: "dynamic", defStart: prev.defStart, defEnd: stmt.end });
         continue;
       }
 
-      let stmtEnd = tokens.length;
-      for (let scan = index + 2; scan < tokens.length; scan += 1) {
-        if (tokens[scan]!.depth === 0 && (tokens[scan]!.lineStart || tokens[scan]!.value === ";")) {
-          stmtEnd = scan;
-          break;
-        }
-      }
-
-      const rhsStart = index + 2;
+      const rhsStart = stmt.start + 2;
       const firstRhs = tokens[rhsStart];
       if (firstRhs && (firstRhs.value === "[" || firstRhs.value === "(")) {
         const seq = parseStaticStringSequence(tokens, rhsStart);
-        if (seq.kind === "static" && seq.endIdx + 1 === stmtEnd) {
-          topLevelVars.set(varName, { kind: "static", items: seq.items });
+        if (seq.kind === "static" && seq.endIdx + 1 === stmt.end) {
+          topLevelVars.set(varName, { kind: "static", items: seq.items, defStart: stmt.start, defEnd: stmt.end });
         } else {
-          topLevelVars.set(varName, { kind: "dynamic" });
+          topLevelVars.set(varName, { kind: "dynamic", defStart: stmt.start, defEnd: stmt.end });
         }
-      } else if (rhsStart < stmtEnd && tokens.slice(rhsStart, stmtEnd).every((item) => item.kind === "string" && item.isStaticString)) {
+      } else if (rhsStart < stmt.end && tokens.slice(rhsStart, stmt.end).every((item) => item.kind === "string" && item.isStaticString)) {
         topLevelVars.set(varName, {
           kind: "static",
-          items: [tokens.slice(rhsStart, stmtEnd).map((item) => item.value).join("")],
+          items: [tokens.slice(rhsStart, stmt.end).map((item) => item.value).join("")],
+          defStart: stmt.start,
+          defEnd: stmt.end,
         });
       } else {
-        topLevelVars.set(varName, { kind: "dynamic" });
+        topLevelVars.set(varName, { kind: "dynamic", defStart: stmt.start, defEnd: stmt.end });
       }
     }
   }
@@ -1337,40 +1612,121 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
     }
   };
 
+  const isPackagingCallAt = (openIdx: number): boolean => {
+    if (openIdx <= 0) return false;
+    const callDepth = tokens[openIdx]!.depth;
+    let cursor = openIdx - 1;
+    if (tokens[cursor]?.kind !== "ident" || tokens[cursor]!.depth !== callDepth) return false;
+    const parts = [tokens[cursor]!.value];
+    while (
+      cursor >= 2 &&
+      tokens[cursor - 1]?.value === "." &&
+      tokens[cursor - 1]!.depth === callDepth &&
+      tokens[cursor - 2]?.kind === "ident" &&
+      tokens[cursor - 2]!.depth === callDepth
+    ) {
+      cursor -= 2;
+      parts.unshift(tokens[cursor]!.value);
+    }
+    const beforeChain = cursor > 0 ? tokens[cursor - 1] : undefined;
+    if (beforeChain?.value === "." || (beforeChain?.kind === "ident" && (beforeChain.value === "def" || beforeChain.value === "class"))) {
+      return false;
+    }
+    if (parts.length === 1) {
+      const fn = parts[0]!;
+      return packagingSetupAliases.has(fn) || (fn === "setup" && !unqualifiedSetupShadowed);
+    }
+    if (parts.at(-1) !== "setup") return false;
+    const prefix = parts.slice(0, -1).join(".");
+    if (PACKAGING_SETUP_MODULES.has(prefix)) return true;
+    const resolvedBase = moduleAliases.get(parts[0]!);
+    if (!resolvedBase) return false;
+    const fullModule = parts.length === 2 ? resolvedBase : `${resolvedBase}.${parts.slice(1, -1).join(".")}`;
+    return PACKAGING_SETUP_MODULES.has(fullModule);
+  };
+
+  const packagingCalls: Array<{
+    openIdx: number;
+    closeIdx: number;
+    insideDef: boolean;
+    directInstallRequires: Array<{ rhsStart: number; argEnd: number }>;
+  }> = [];
+
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index]!;
-    if (token.kind === "punct" && token.value === "(" && index > 0 && tokens[index - 1]?.kind === "ident" && tokens[index - 1]?.value === "setup") {
-      const closeCall = findMatchingClose(tokens, index);
-      const argDepth = token.depth + 1;
-      for (let scan = index + 1; scan < closeCall; scan += 1) {
-        if (tokens[scan]!.depth === argDepth && tokens[scan]!.value === "**") {
-          sawUnpackedKwargs = true;
+    if (token.kind !== "punct" || token.value !== "(" || !isPackagingCallAt(index)) continue;
+    const closeCall = findMatchingClose(tokens, index);
+    if (closeCall === -1) continue;
+    const argDepth = token.depth + 1;
+    const directInstallRequires: Array<{ rhsStart: number; argEnd: number }> = [];
+
+    for (let scan = index + 1; scan < closeCall; scan += 1) {
+      const cur = tokens[scan]!;
+      if (cur.depth === argDepth && cur.value === "**") {
+        sawUnpackedKwargs = true;
+      }
+      if (
+        cur.depth === argDepth &&
+        cur.kind === "ident" &&
+        cur.value === "install_requires" &&
+        (tokens[scan - 1]!.value === "(" || tokens[scan - 1]!.value === ",") &&
+        tokens[scan - 1]!.depth === (tokens[scan - 1]!.value === "(" ? argDepth - 1 : argDepth) &&
+        tokens[scan + 1]?.kind === "punct" &&
+        tokens[scan + 1]?.value === "="
+      ) {
+        let argEnd = closeCall;
+        for (let endScan = scan + 2; endScan < closeCall; endScan += 1) {
+          const inner = tokens[endScan]!;
+          if (inner.depth === argDepth && inner.value === ",") {
+            argEnd = endScan;
+            break;
+          }
         }
+        directInstallRequires.push({ rhsStart: scan + 2, argEnd });
       }
     }
+    packagingCalls.push({
+      openIdx: index,
+      closeIdx: closeCall,
+      insideDef: inDefOrClass[index] === true,
+      directInstallRequires,
+    });
+  }
 
-    if (
-      token.depth >= 1 &&
-      token.kind === "ident" &&
-      token.value === "install_requires" &&
-      index > 0 &&
-      (tokens[index - 1]!.value === "(" || tokens[index - 1]!.value === ",") &&
-      tokens[index - 1]!.depth === (tokens[index - 1]!.value === "(" ? token.depth - 1 : token.depth) &&
-      tokens[index + 1]?.kind === "punct" &&
-      tokens[index + 1]?.value === "="
-    ) {
-      foundInstallRequires = true;
-      const argDepth = token.depth;
-      let argEnd = tokens.length;
-      for (let scan = index + 2; scan < tokens.length; scan += 1) {
-        const cur = tokens[scan]!;
-        if ((cur.depth === argDepth && cur.value === ",") || (cur.depth === argDepth - 1 && cur.value === ")")) {
-          argEnd = scan;
-          break;
-        }
+  const allowedVarRhsIndices = new Set<number>();
+  for (const call of packagingCalls) {
+    if (call.insideDef) continue;
+    for (const arg of call.directInstallRequires) {
+      if (arg.argEnd - arg.rhsStart === 1 && tokens[arg.rhsStart]?.kind === "ident") {
+        allowedVarRhsIndices.add(arg.rhsStart);
       }
+    }
+  }
 
-      const rhsStart = index + 2;
+  const hasSafeStaticVar = (varName: string, callOpenIdx: number): StaticVarValue & { kind: "static" } | undefined => {
+    if (unsafeVars.has(varName)) return undefined;
+    const resolved = topLevelVars.get(varName);
+    if (!resolved || resolved.kind !== "static") return undefined;
+    if (resolved.defEnd > callOpenIdx) return undefined;
+    for (let idx = 0; idx < tokens.length; idx += 1) {
+      const t = tokens[idx]!;
+      if (t.kind !== "ident" || t.value !== varName) continue;
+      if (idx === resolved.defStart || allowedVarRhsIndices.has(idx) || isPyKeywordArgName(tokens, idx)) {
+        continue;
+      }
+      return undefined;
+    }
+    return resolved;
+  };
+
+  for (const call of packagingCalls) {
+    if (call.insideDef) {
+      incompleteCoverage = true;
+      addUnique(limitations, "setup.py invokes packaging setup() inside a function or class; static inspection cannot determine full dependency coverage.");
+      continue;
+    }
+    for (const { rhsStart, argEnd } of call.directInstallRequires) {
+      foundInstallRequires = true;
       const rhsCount = argEnd - rhsStart;
       const firstRhs = tokens[rhsStart];
       if (rhsCount > 0 && firstRhs && (firstRhs.value === "[" || firstRhs.value === "(")) {
@@ -1384,8 +1740,8 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
       } else if (rhsCount > 0 && tokens.slice(rhsStart, argEnd).every((item) => item.kind === "string" && item.isStaticString)) {
         pushStaticItems([tokens.slice(rhsStart, argEnd).map((item) => item.value).join("")]);
       } else if (rhsCount === 1 && firstRhs?.kind === "ident") {
-        const resolved = !mutatedVars.has(firstRhs.value) ? topLevelVars.get(firstRhs.value) : undefined;
-        if (resolved?.kind === "static") {
+        const resolved = hasSafeStaticVar(firstRhs.value, call.openIdx);
+        if (resolved) {
           pushStaticItems(resolved.items);
         } else {
           incompleteCoverage = true;
