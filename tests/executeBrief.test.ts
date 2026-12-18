@@ -740,7 +740,9 @@ describe("executeBrief", () => {
         getRepoMetadata: async ({ repo }) => ({ repo, owner: "acme", name: repo.split("/")[1]!, defaultBranch: "main", language: "TypeScript" }),
         getRepoTree: async ({ repo }) => ({
           repo,
-          paths: repo === "acme/promoted" ? ["package.json", "pyproject.toml"] : ["README.md"],
+          paths: repo === "acme/promoted"
+            ? ["package.json", "a/package.json", "b/package.json", "c/package.json", "pyproject.toml"]
+            : ["README.md"],
         }),
         getFile: async ({ repo, path }) => {
           reads.push(`${repo}:${path}`);

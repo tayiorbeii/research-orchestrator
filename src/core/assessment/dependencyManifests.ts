@@ -151,6 +151,7 @@ export function selectManifestPathsFromTree(
   ecosystems: readonly DependencyEcosystem[] = [],
   maxPaths = 3,
   excludePaths?: ReadonlySet<string>,
+  options?: { diversifyFromExcluded?: boolean },
 ): string[] {
   if (maxPaths <= 0) return [];
   const uniquePaths = [...new Set(treePaths)];
@@ -186,6 +187,32 @@ export function selectManifestPathsFromTree(
     }
     return left.path < right.path ? -1 : left.path > right.path ? 1 : 0;
   });
+
+  if (options?.diversifyFromExcluded && excludePaths && excludePaths.size > 0) {
+    const excludedEcosystems = new Set<DependencyEcosystem>();
+    for (const excludedPath of excludePaths) {
+      const fmt = detectManifestFormat(excludedPath);
+      if (fmt) excludedEcosystems.add(manifestEcosystem(fmt));
+    }
+    if (excludedEcosystems.size > 0) {
+      const selected: string[] = [];
+      const seenEcos = new Set<DependencyEcosystem>();
+      for (const item of recognized) {
+        if (selected.length >= maxPaths) break;
+        if (!excludedEcosystems.has(item.ecosystem) && !seenEcos.has(item.ecosystem)) {
+          seenEcos.add(item.ecosystem);
+          selected.push(item.path);
+        }
+      }
+      for (const item of recognized) {
+        if (selected.length >= maxPaths) break;
+        if (!selected.includes(item.path)) {
+          selected.push(item.path);
+        }
+      }
+      return selected;
+    }
+  }
 
   return recognized.slice(0, maxPaths).map((item) => item.path);
 }
@@ -780,6 +807,9 @@ class TomlParser {
         if (this.inlineTables.has(existing)) {
           throw new TomlSyntaxError(`Cannot modify TOML inline table at ${seg}`);
         }
+        if (mode === "dotted" && this.explicitTables.has(existing)) {
+          throw new TomlSyntaxError(`Cannot extend explicitly defined TOML table via dotted key at ${seg}`);
+        }
         curr = existing;
       } else {
         throw new TomlSyntaxError(`TOML path conflict at ${seg}`);
@@ -1312,13 +1342,13 @@ function tokenizePython(src: string): PyToken[] | undefined {
     isSameLineContinuation = false;
     readingIndent = false;
 
-    const strMatch = src.slice(pos).match(/^([rRuUbBfF]{0,2})("""|'''|"|')/);
+    const strMatch = src.slice(pos).match(/^([rRuUbBfFtT]{0,2})("""|'''|"|')/);
     if (strMatch) {
       const prefix = strMatch[1]!;
       const quote = strMatch[2]!;
       const isTriple = quote.length === 3;
       const isRaw = /r/i.test(prefix);
-      const isFString = /f/i.test(prefix);
+      const isFString = /[fFtT]/.test(prefix);
       const isStaticString = !isFString && !/b/i.test(prefix);
       pos += prefix.length + quote.length;
       const bodyStart = pos;
@@ -1515,6 +1545,8 @@ const PY_CONTROL_HEADERS = new Set([
   "except",
   "finally",
   "with",
+  "match",
+  "case",
 ]);
 
 function isMainGuardHeader(tokens: readonly PyToken[], start: number, end: number): boolean {
@@ -1962,8 +1994,10 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
             }
             if (PACKAGING_SETUP_MODULES.has(mod.name)) {
               if (importedName === "setup") {
-                packagingSetupAliases.add(bound);
                 everBoundPackagingAliases.add(bound);
+                if (!packagingModuleAttrTainted) {
+                  packagingSetupAliases.add(bound);
+                }
               }
             } else if (PACKAGING_IMPORT_PARENTS.has(mod.name) && importedName === "core") {
               moduleAliases.set(bound, `${mod.name}.core`);

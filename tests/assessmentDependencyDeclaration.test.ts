@@ -573,6 +573,30 @@ _ = f"{REQS.clear()}"
 setup(name="x", install_requires=REQS)
 `;
     expect(dependencyDeclarationAssessor(unfiledClaim("ghost", ">=1.0"), [observation({ path: "setup.py", excerpt: fstringMutatedVars })]).status).toBe("partial");
+
+    const reimportedAfterAttrTaint = `
+import setuptools
+setuptools.setup = dict
+from setuptools import setup as s
+s(name="x", install_requires=["ghost>=1.0"])
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("ghost", ">=1.0"), [observation({ path: "setup.py", excerpt: reimportedAfterAttrTaint })]).status).toBe("partial");
+
+    const matchCaseSetup = `
+from setuptools import setup
+match 0:
+    case 1:
+        setup(name="x", install_requires=["ghost>=1.0"])
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("ghost", ">=1.0"), [observation({ path: "setup.py", excerpt: matchCaseSetup })]).status).toBe("partial");
+
+    const tstringMutatedVars = `
+from setuptools import setup
+REQS = ["ghost>=1.0"]
+_ = t"{REQS.clear()}"
+setup(name="x", install_requires=REQS)
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("ghost", ">=1.0"), [observation({ path: "setup.py", excerpt: tstringMutatedVars })]).status).toBe("partial");
   });
 
   it("retains limitations from other incomplete manifests alongside partial matches and bounds TOML traversal and validity", () => {
@@ -636,5 +660,14 @@ dependencies = [2026-01-01]
     expect(dateParsed.entries).toEqual([]);
     expect(dateParsed.limitations.join(" ")).toMatch(/non-string/i);
     expect(dependencyDeclarationAssessor(unfiledClaim("2026-01-01"), [observation({ path: "pyproject.toml", excerpt: tomlDateDep })]).status).toBe("partial");
+
+    const explicitTableDottedExtension = `
+[project.optional-dependencies]
+
+[project]
+optional-dependencies.dev = ["textstat>=0.7.3"]
+`;
+    expect(parseDependencyManifest("pyproject_toml", explicitTableDottedExtension).parseable).toBe(false);
+    expect(dependencyDeclarationAssessor(unfiledClaim("textstat", ">=0.7.3"), [observation({ path: "pyproject.toml", excerpt: explicitTableDottedExtension })]).status).toBe("partial");
   });
 });

@@ -324,7 +324,13 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
           ...(candidate.defaultBranch ? { ref: candidate.defaultBranch } : {}),
         });
         const maxPerRepo = 3;
-        const selected = selectManifestPathsFromTree(tree.paths, repoEcosystems, maxPerRepo, excluded);
+        const selected = selectManifestPathsFromTree(
+          tree.paths,
+          repoEcosystems,
+          maxPerRepo,
+          excluded,
+          { diversifyFromExcluded: options?.ignoreExistingManifests === true },
+        );
         if (tree.truncated && selected.length < maxPerRepo && repoEcosystems.length > 0) {
           for (const candidateDefault of repoEcosystems.flatMap(defaultManifestsForEcosystem)) {
             if (selected.length >= maxPerRepo) break;
