@@ -224,7 +224,7 @@ describe("executeBrief", () => {
     const provider = {
       name: "github" as const,
       searchCapabilities: () => ({ capabilityVersion: "test", revisionPinning: false, supportedQualifiers: { codeSearch: [], repoSearch: [] }, codeSearch: true, repoSearch: true, issues: false, batch: { codeSearch: true, repoSearch: false } }),
-      searchCode: async () => [], searchRepos: async () => [], getRepoTree: async () => ({ repo: "", paths: [] }),
+      searchCode: async () => [], searchRepos: async () => [], getRepoTree: async ({ repo }: { repo: string }) => ({ repo, paths: ["package.json"] }),
       getRepoMetadata: async ({ repo }: { repo: string }) => ({ repo, owner: "owner", name: repo.split("/")[1]! }),
       getFile: async ({ repo, path }: { repo: string; path: string }) => ({ provider: "github" as const, repo, path, readStatus: "complete" as const, content: JSON.stringify({ dependencies: repo.endsWith("one") ? { "package-one": "1.0.0" } : { "package-two": "2.0.0" } }) }),
     } as EvidenceProvider;
@@ -471,6 +471,171 @@ describe("executeBrief", () => {
       vi.spyOn(provider, "searchCode").mockResolvedValue([]);
       const run = await executeBrief({ ...guardBrief, vocabulary: [] }, { provider, validateBrief: fakeValidation, deterministic: true });
       expect(run.warnings).toContain("Probe guard could not compile: not_attempted: this required question has no associated search vocabulary");
+    });
+  });
+
+  describe("ecosystem-aware dependency manifest discovery", () => {
+    const depBrief = (packageName: string, extra: Partial<ResearchBrief> = {}): ResearchBrief => ({
+      ...baseBrief,
+      id: `dep-${packageName}`,
+      goal: `Find ${packageName} usage`,
+      questions: [{
+        id: "q1",
+        statement: `Does the repo declare ${packageName}?`,
+        intentHints: ["library_usage"],
+        required: true,
+        answerScope: "One manifest.",
+        obligations: [{ facts: [{ kind: "dependency", packageName }], combine: "all", scope: "same_repository" }],
+      }],
+      vocabulary: [{ id: "t1", text: packageName, questionIds: ["q1"], kind: "package", origin: "user_supplied", status: "proposed" }],
+      seeds: [],
+      ...extra,
+    });
+
+    it("discovers Python manifests via getRepoTree and RepoMetadata.language without reading package.json", async () => {
+      const reads: string[] = [];
+      const provider: EvidenceProvider = {
+        name: "github",
+        searchCapabilities: () => ({ capabilityVersion: "test", revisionPinning: false, supportedQualifiers: { codeSearch: [], repoSearch: [] }, codeSearch: true, repoSearch: false, issues: false, batch: { codeSearch: false, repoSearch: false } }),
+        searchCode: async () => [{ repo: "acme/pytool", path: "README.md", probeId: "p1" }],
+        searchRepos: async () => [],
+        getRepoMetadata: async ({ repo }) => ({ repo, owner: "acme", name: "pytool", defaultBranch: "main", language: "Python", visibility: "public" }),
+        getRepoTree: async ({ repo }) => ({ repo, paths: ["README.md", "src/style.py", "pyproject.toml", "requirements-base.txt"] }),
+        getFile: async ({ repo, path }) => {
+          reads.push(path);
+          if (path === "pyproject.toml") {
+            return { provider: "github", repo, path, readStatus: "complete", content: '[project]\ndependencies = ["textstat>=0.7.3"]\n' };
+          }
+          if (path === "requirements-base.txt") {
+            return { provider: "github", repo, path, readStatus: "complete", content: "textstat>=0.7.3\n" };
+          }
+          return { provider: "github", repo, path, readStatus: "complete", content: "# pytool" };
+        },
+      };
+      const run = await executeBrief(depBrief("textstat"), { provider, deterministic: true, validateBrief: fakeValidation, compileProbes: fakeCompile });
+      expect(reads).not.toContain("package.json");
+      expect(reads).toContain("pyproject.toml");
+      expect(run.budgetLedger?.consumed.metadataCallBreakdown?.repoTree).toBe(1);
+      expect(run.coverage[0]?.status).toBe("satisfied");
+      expect(run.selectedRepos).toEqual(["acme/pytool"]);
+    });
+
+    it("discovers R DESCRIPTION via getRepoTree and RepoMetadata.language", async () => {
+      const reads: string[] = [];
+      const provider: EvidenceProvider = {
+        name: "github",
+        searchCapabilities: () => ({ capabilityVersion: "test", revisionPinning: false, supportedQualifiers: { codeSearch: [], repoSearch: [] }, codeSearch: true, repoSearch: false, issues: false, batch: { codeSearch: false, repoSearch: false } }),
+        searchCode: async () => [{ repo: "acme/rtool", path: "R/analyze.R", probeId: "p1" }],
+        searchRepos: async () => [],
+        getRepoMetadata: async ({ repo }) => ({ repo, owner: "acme", name: "rtool", defaultBranch: "main", language: "R", visibility: "public" }),
+        getRepoTree: async ({ repo }) => ({ repo, paths: ["R/analyze.R", "DESCRIPTION"] }),
+        getFile: async ({ repo, path }) => {
+          reads.push(path);
+          if (path === "DESCRIPTION") {
+            return { provider: "github", repo, path, readStatus: "complete", content: "Package: rtool\nImports:\n    quanteda.textstats (>= 0.96)\n" };
+          }
+          return { provider: "github", repo, path, readStatus: "complete", content: "quanteda.textstats::textstat_readability(x)" };
+        },
+      };
+      const run = await executeBrief(depBrief("quanteda.textstats"), { provider, deterministic: true, validateBrief: fakeValidation, compileProbes: fakeCompile });
+      expect(reads).toEqual(["DESCRIPTION", "R/analyze.R"]);
+      expect(run.coverage[0]?.status).toBe("satisfied");
+      expect(run.selectedRepos).toEqual(["acme/rtool"]);
+    });
+
+    it("supports static setup.py discovery and marks dynamic setup.py partial without executing anything", async () => {
+      const runWithSetupPy = async (content: string) => {
+        const provider: EvidenceProvider = {
+          name: "github",
+          searchCapabilities: () => ({ capabilityVersion: "test", revisionPinning: false, supportedQualifiers: { codeSearch: [], repoSearch: [] }, codeSearch: true, repoSearch: false, issues: false, batch: { codeSearch: false, repoSearch: false } }),
+          searchCode: async () => [{ repo: "acme/setup-repo", path: "src/run.py", probeId: "p1" }],
+          searchRepos: async () => [],
+          getRepoMetadata: async ({ repo }) => ({ repo, owner: "acme", name: "setup-repo", defaultBranch: "main", language: "Python" }),
+          getRepoTree: async ({ repo }) => ({ repo, paths: ["src/run.py", "setup.py"] }),
+          getFile: async ({ repo, path }) => ({
+            provider: "github", repo, path, readStatus: "complete",
+            content: path === "setup.py" ? content : "import textstat",
+          }),
+        };
+        return executeBrief(depBrief("textstat"), { provider, deterministic: true, validateBrief: fakeValidation, compileProbes: fakeCompile });
+      };
+
+      const staticRun = await runWithSetupPy('from setuptools import setup\nsetup(name="x", install_requires=["textstat>=0.7.3"])\n');
+      expect(staticRun.coverage[0]?.status).toBe("satisfied");
+
+      const dynamicRun = await runWithSetupPy('from setuptools import setup\nsetup(name="x", install_requires=open("requirements.txt").read().splitlines())\n');
+      expect(dynamicRun.coverage[0]?.status).toBe("partial");
+      expect(dynamicRun.assessments.some((item) => item.status === "partial" && item.limitations.join(" ").includes("dynamic"))).toBe(true);
+    });
+
+    it("adds zero manifest reads when getRepoTree succeeds with zero manifests or when ecosystem is unknown", async () => {
+      const treeReads: string[] = [];
+      const emptyTreeProvider: EvidenceProvider = {
+        name: "github",
+        searchCapabilities: () => ({ capabilityVersion: "test", revisionPinning: false, supportedQualifiers: { codeSearch: [], repoSearch: [] }, codeSearch: true, repoSearch: false, issues: false, batch: { codeSearch: false, repoSearch: false } }),
+        searchCode: async () => [{ repo: "acme/docs-only", path: "docs/guide.md", probeId: "p1" }],
+        searchRepos: async () => [],
+        getRepoMetadata: async ({ repo }) => ({ repo, owner: "acme", name: "docs-only", defaultBranch: "main" }),
+        getRepoTree: async ({ repo }) => ({ repo, paths: ["docs/guide.md", "README.md"] }),
+        getFile: async ({ repo, path }) => {
+          treeReads.push(path);
+          return { provider: "github", repo, path, readStatus: "complete", content: "textstat mention" };
+        },
+      };
+      const emptyTreeRun = await executeBrief(depBrief("textstat"), { provider: emptyTreeProvider, deterministic: true, validateBrief: fakeValidation, compileProbes: fakeCompile });
+      expect(treeReads).toEqual(["docs/guide.md"]);
+      expect(emptyTreeRun.warnings.some((w) => w.includes("package.json"))).toBe(false);
+
+      const unknownReads: string[] = [];
+      const noTreeUnknownProvider: EvidenceProvider = {
+        name: "github",
+        searchCapabilities: () => ({ capabilityVersion: "test", revisionPinning: false, supportedQualifiers: { codeSearch: [], repoSearch: [] }, codeSearch: true, repoSearch: false, issues: false, batch: { codeSearch: false, repoSearch: false } }),
+        searchCode: async () => [{ repo: "acme/unknown", path: "docs/guide.md", probeId: "p1" }],
+        searchRepos: async () => [],
+        getRepoMetadata: async ({ repo }) => ({ repo, owner: "acme", name: "unknown", defaultBranch: "main" }),
+        getFile: async ({ repo, path }) => {
+          unknownReads.push(path);
+          return { provider: "github", repo, path, readStatus: "complete", content: "textstat mention" };
+        },
+      };
+      await executeBrief(depBrief("textstat"), { provider: noTreeUnknownProvider, deterministic: true, validateBrief: fakeValidation, compileProbes: fakeCompile });
+      expect(unknownReads).toEqual(["docs/guide.md"]);
+    });
+
+    it("falls back to ecosystem defaults when getRepoTree fails and skips tree when a manifest is already matched", async () => {
+      const fallbackReads: string[] = [];
+      const failingTreeProvider: EvidenceProvider = {
+        name: "github",
+        searchCapabilities: () => ({ capabilityVersion: "test", revisionPinning: false, supportedQualifiers: { codeSearch: [], repoSearch: [] }, codeSearch: true, repoSearch: false, issues: false, batch: { codeSearch: false, repoSearch: false } }),
+        searchCode: async () => [{ repo: "acme/py", path: "src/app.py", probeId: "p1" }],
+        searchRepos: async () => [],
+        getRepoMetadata: async ({ repo }) => ({ repo, owner: "acme", name: "py", defaultBranch: "main", language: "Python" }),
+        getRepoTree: async () => { throw new Error("tree unavailable"); },
+        getFile: async ({ repo, path }) => {
+          fallbackReads.push(path);
+          return path === "requirements.txt"
+            ? { provider: "github", repo, path, readStatus: "complete", content: "textstat>=0.7.3\n" }
+            : { provider: "github", repo, path, readStatus: "unavailable", unavailableReason: "404" };
+        },
+      };
+      const fallbackRun = await executeBrief(depBrief("textstat"), { provider: failingTreeProvider, deterministic: true, validateBrief: fakeValidation, compileProbes: fakeCompile });
+      expect(fallbackReads).toEqual(expect.arrayContaining(["pyproject.toml", "requirements.txt", "setup.cfg", "setup.py", "Pipfile"]));
+      expect(fallbackReads).not.toContain("package.json");
+      expect(fallbackRun.coverage[0]?.status).toBe("satisfied");
+
+      const getRepoTreeSpy = vi.fn(async ({ repo }: { repo: string }) => ({ repo, paths: ["requirements.txt"] }));
+      const alreadyMatchedProvider: EvidenceProvider = {
+        name: "github",
+        searchCapabilities: () => ({ capabilityVersion: "test", revisionPinning: false, supportedQualifiers: { codeSearch: [], repoSearch: [] }, codeSearch: true, repoSearch: false, issues: false, batch: { codeSearch: false, repoSearch: false } }),
+        searchCode: async () => [{ repo: "acme/already", path: "requirements.txt", probeId: "p1" }],
+        searchRepos: async () => [],
+        getRepoMetadata: async ({ repo }) => ({ repo, owner: "acme", name: "already", defaultBranch: "main", language: "Python" }),
+        getRepoTree: getRepoTreeSpy,
+        getFile: async ({ repo, path }) => ({ provider: "github", repo, path, readStatus: "complete", content: "textstat>=0.7.3\n" }),
+      };
+      const alreadyRun = await executeBrief(depBrief("textstat"), { provider: alreadyMatchedProvider, deterministic: true, validateBrief: fakeValidation, compileProbes: fakeCompile });
+      expect(getRepoTreeSpy).not.toHaveBeenCalled();
+      expect(alreadyRun.coverage[0]?.status).toBe("satisfied");
     });
   });
 });

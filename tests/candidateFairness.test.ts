@@ -59,6 +59,7 @@ describe("declaration files join the read set", () => {
     class Provider extends MockEvidenceProvider {
       reads: string[] = [];
       override async searchCode(probes: Parameters<MockEvidenceProvider["searchCode"]>[0]) { return [{ repo: "acme/app", path: "docs/setup.md", snippet: "alpha-pkg", probeId: probes[0]!.id }]; }
+      override async getRepoTree({ repo }: { repo: string }) { return { repo, paths: ["docs/setup.md", "package.json"] }; }
       override async getFile(input: Parameters<MockEvidenceProvider["getFile"]>[0]) {
         this.reads.push(input.path);
         return { provider: "mock" as const, repo: input.repo, path: input.path, readStatus: "complete" as const, content: input.path === "package.json" ? JSON.stringify({ dependencies: { "alpha-pkg": "^1.0.0" } }) : "install alpha-pkg" };

@@ -1,6 +1,7 @@
 import type { FeatureSpec, ProofRequirement } from "../../schemas/index.js";
 import type { ResearchBrief } from "../../schemas/researchBrief.js";
 import { factLabel } from "../assessment/briefCoverage.js";
+import { defaultManifestsForEcosystem, inferEcosystemsFromHints } from "../assessment/dependencyManifests.js";
 import type { ProofTargets } from "../collectEvidence.js";
 import { normalizeFeatureSpec } from "../normalizeFeatureSpec.js";
 
@@ -19,8 +20,12 @@ export function briefProofRequirements(brief: ResearchBrief): ProofRequirement[]
 
 /** Files the brief names outright: manifests, config/workflow files, quotation paths. */
 export function briefDeclaredPaths(brief: ResearchBrief): string[] {
+  const fallbackManifests = inferEcosystemsFromHints([
+    ...(brief.ecosystems ?? []),
+    ...(brief.languages ?? []),
+  ]).flatMap(defaultManifestsForEcosystem);
   const paths = brief.questions.flatMap((question) => question.obligations.flatMap((obligation) => obligation.facts.flatMap((fact) => {
-    if (fact.kind === "dependency") return [fact.file ?? "package.json"];
+    if (fact.kind === "dependency") return fact.file ? [fact.file] : fallbackManifests;
     if (fact.kind === "quotation") return fact.path ? [fact.path] : [];
     return fact.file ? [fact.file] : [];
   })));

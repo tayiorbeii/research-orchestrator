@@ -18,7 +18,7 @@ const probe = { id: "p1", questionIds: ["q1"], mechanismIds: [], termIds: ["v1"]
   providerArgs: { query: "auth" }, expectedSourceKinds: ["repository_file"], expectedPaths: ["src/auth.ts"], capabilityVersion: "provider-v1", rationale: "Question-scoped source lookup.", alternativesLeftOpen: [], predecessorProbeIds: [] };
 const outcome = { probeId: "p1", status: "succeeded", resultClass: "relevant_leads", basis: "One result matched the requested source path.", truncated: false, resultIds: ["org/repo:src/auth.ts"], queryUnits: 1, requestCount: 1, durationMs: 12, predecessorProbeIds: [] };
 const ledger = { limits: { maxQuestions: 6, queryUnits: 16, reconnaissanceReads: 4, fileReads: 48, fileReadsPerRepo: 12, refinementRounds: 1, refinementProbes: 4, deadlineMs: 60000 },
-  consumed: { queryUnits: 1, rpcCount: 1, reconnaissanceReads: 0, fileReads: 0, fileReadsByRepo: {}, refinementRounds: 0, refinementProbes: 0 }, cancelled: false };
+  consumed: { queryUnits: 1, rpcCount: 1, unbudgetedMetadataCalls: 1, metadataCallBreakdown: { repoTree: 1 }, reconnaissanceReads: 0, fileReads: 0, fileReadsByRepo: {}, refinementRounds: 0, refinementProbes: 0 }, cancelled: false };
 
 describe("Phase 3 contracts", () => {
   it("keeps the legacy probe shape and accepts the needs_input brief", () => {

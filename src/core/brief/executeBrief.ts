@@ -14,6 +14,13 @@ import { draftBriefFromGoal } from "./draftBriefFromGoal.js";
 import { briefFeatureSpec, legacyFeatureKey, proofTargetsFromBrief } from "./proofTargets.js";
 import { validateBrief } from "./validateBrief.js";
 import { deriveBriefCoverage, factLabel, obligationSatisfied } from "../assessment/briefCoverage.js";
+import {
+  defaultManifestsForEcosystem,
+  inferEcosystemsFromHints,
+  inferEcosystemsFromPaths,
+  isDependencyManifestPath,
+  selectManifestPathsFromTree,
+} from "../assessment/dependencyManifests.js";
 
 export interface ExecuteBriefDeps {
   provider: EvidenceProvider;
@@ -253,19 +260,84 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
     limit: deps.maxCandidates ?? 25,
   });
   const candidates: CandidateRepo[] = [];
+  const repoLanguages = new Map<string, string>();
   for (const repo of repoNames) {
     if (now().getTime() >= Date.parse(ledger.deadlineAt ?? createdAt)) {
       ledger.cancelled = true;
       break;
     }
-    candidates.push(await describeCandidate(repo, associations, [...(paths.get(repo) ?? [])], deps.provider, ledger, warnings, brief));
+    candidates.push(await describeCandidate(repo, associations, [...(paths.get(repo) ?? [])], deps.provider, ledger, warnings, brief, repoLanguages));
   }
   const observations = [] as Awaited<ReturnType<typeof collectEvidence>>["observations"];
   const anchors = [] as Awaited<ReturnType<typeof collectEvidence>>["anchors"];
   const readProvider = budgetedReadProvider(deps.provider, ledger, now);
   const targets = proofTargetsFromBrief(brief);
+  const readsLeft = () => ledger.limits.fileReads - ledger.consumed.fileReads;
+  const unfiledDependencyQuestionIds = new Set(
+    brief.questions
+      .filter((question) => question.obligations.some((obligation) =>
+        obligation.facts.some((fact) => fact.kind === "dependency" && !fact.file)))
+      .map((question) => question.id),
+  );
+  const unscopedSeedRepos = new Set(
+    brief.seeds.filter((seed) => !seed.paths).map((seed) => seed.repo),
+  );
+  const briefEcosystems = inferEcosystemsFromHints([
+    ...(brief.ecosystems ?? []),
+    ...(brief.languages ?? []),
+  ]);
+  const manifestDiscoveryAttempted = new Set<string>();
+  const discoverDependencyManifests = async (
+    candidate: CandidateRepo,
+    currentPaths: readonly string[],
+  ): Promise<string[]> => {
+    if (manifestDiscoveryAttempted.has(candidate.repo)) return [];
+    if (!brief.allowedSourceKinds.includes("repository_file")) return [];
+    if (unfiledDependencyQuestionIds.size === 0) return [];
+    const isUnscopedSeed = unscopedSeedRepos.has(candidate.repo);
+    const hasUnfiledDepProbe = [...(associations.get(candidate.repo) ?? [])].some((probeId) =>
+      (probeQuestions.get(probeId) ?? []).some((questionId) => unfiledDependencyQuestionIds.has(questionId)));
+    if (!isUnscopedSeed && !hasUnfiledDepProbe) return [];
+
+    manifestDiscoveryAttempted.add(candidate.repo);
+    if (currentPaths.some(isDependencyManifestPath)) return [];
+
+    const repoSignals = [
+      ...inferEcosystemsFromHints([repoLanguages.get(candidate.repo)]),
+      ...inferEcosystemsFromPaths(currentPaths),
+    ];
+    const repoEcosystems = repoSignals.length > 0 ? [...new Set(repoSignals)] : briefEcosystems;
+
+    if (deps.provider.getRepoTree) {
+      if (now().getTime() >= Date.parse(ledger.deadlineAt ?? createdAt)) {
+        ledger.cancelled = true;
+        return [];
+      }
+      try {
+        ledger.consumed.rpcCount += 1;
+        recordMetadataCall(ledger, "repoTree");
+        const tree = await deps.provider.getRepoTree({
+          repo: candidate.repo,
+          ...(candidate.defaultBranch ? { ref: candidate.defaultBranch } : {}),
+        });
+        return selectManifestPathsFromTree(tree.paths, repoEcosystems, 3);
+      } catch {
+        // Fall back to ecosystem defaults only when tree discovery fails.
+      }
+    }
+
+    if (repoEcosystems.length > 0) {
+      return [...new Set(repoEcosystems.flatMap(defaultManifestsForEcosystem))];
+    }
+    return [];
+  };
   for (const [index, candidate] of candidates.entries()) {
     if (index >= (deps.maxReposToProve ?? candidates.length)) continue;
+    if (readsLeft() > 0 && !ledger.cancelled && now().getTime() < Date.parse(ledger.deadlineAt ?? createdAt)) {
+      const discovered = await discoverDependencyManifests(candidate, candidate.matchedPaths);
+      const fresh = discovered.filter((path) => !candidate.matchedPaths.includes(path));
+      if (fresh.length > 0) candidate.matchedPaths.unshift(...fresh);
+    }
     const collected = await collectEvidence(readProvider, targets, candidate, deps.deterministic ? () => new Date(DEFAULT_TIME) : now, { allowedSourceKinds: brief.allowedSourceKinds, repoVisibility: deps.repoVisibility });
     observations.push(...collected.observations);
     anchors.push(...collected.anchors);
@@ -295,7 +367,6 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
   // questions' probes returned but nobody opened — on known candidates first,
   // then on hit repositories beyond the candidate cap — and reassess.
   const unresolvedRequired = () => coverage.filter((item) => item.status !== "satisfied" && brief.questions.find((question) => question.id === item.questionId)?.required).map((item) => item.questionId);
-  const readsLeft = () => ledger.limits.fileReads - ledger.consumed.fileReads;
   const observed = () => new Set(observations.map((observation) => `${observation.repo}:${observation.path}`));
   const questionOfProbe = (probeId: string) => probeQuestions.get(probeId) ?? [];
   const recordUntouched = (repo: string, untouched: Awaited<ReturnType<typeof collectEvidence>>["untouched"]) => {
@@ -340,12 +411,18 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
       if (!candidate) {
         if (promoted >= promotionCap) continue;
         promoted += 1;
-        candidate = await describeCandidate(repo, associations, paths, deps.provider, ledger, warnings, brief);
+        candidate = await describeCandidate(repo, associations, [...paths], deps.provider, ledger, warnings, brief, repoLanguages);
         candidates.push(candidate);
       }
+      const discovered = (await discoverDependencyManifests(candidate, [...new Set([...candidate.matchedPaths, ...paths])]))
+        .filter((path) => !seen.has(`${repo}:${path}`));
+      for (const path of discovered) {
+        if (!candidate.matchedPaths.includes(path)) candidate.matchedPaths.push(path);
+      }
+      const readPaths = [...new Set([...discovered, ...paths])];
       const existing = observations.filter((observation) => observation.repo === repo).length;
       const collected = await collectEvidence(readProvider, targets, candidate, deps.deterministic ? () => new Date(DEFAULT_TIME) : now, {
-        allowedSourceKinds: brief.allowedSourceKinds, paths, observationOffset: existing, anchorOffset: anchors.filter((anchor) => anchor.repo === repo).length, repoVisibility: deps.repoVisibility,
+        allowedSourceKinds: brief.allowedSourceKinds, paths: readPaths, observationOffset: existing, anchorOffset: anchors.filter((anchor) => anchor.repo === repo).length, repoVisibility: deps.repoVisibility,
       });
       observations.push(...collected.observations);
       anchors.push(...collected.anchors);
@@ -456,14 +533,16 @@ async function describeCandidate(
   ledger: BudgetLedger,
   warnings: string[],
   brief: ResearchBrief,
+  repoLanguages: Map<string, string>,
 ): Promise<CandidateRepo> {
   const discoveredBy = [...(associations.get(repo) ?? [])];
   try {
     ledger.consumed.rpcCount += 1;
     recordMetadataCall(ledger, "repoMetadata");
-    const metadata = await provider.getRepoMetadata({ repo });
+    const { language, ...candidateMetadata } = await provider.getRepoMetadata({ repo });
+    if (language) repoLanguages.set(repo, language);
     const seed = brief.seeds.find((item) => item.repo === repo);
-    return { ...candidateShell(repo), ...metadata, discoveredBy, matchedPaths, candidateSignals: [{ key: "brief_seed_or_probe", label: seed ? `Caller supplied seed (${seed.origin}); discovery bypassed.` : "Found by a compiled brief probe; this is a lead, not proof.", source: "search", confidence: 0.25 }] };
+    return { ...candidateShell(repo), ...candidateMetadata, discoveredBy, matchedPaths, candidateSignals: [{ key: "brief_seed_or_probe", label: seed ? `Caller supplied seed (${seed.origin}); discovery bypassed.` : "Found by a compiled brief probe; this is a lead, not proof.", source: "search", confidence: 0.25 }] };
   } catch (error) {
     warnings.push(`Metadata read failed for ${repo}: ${error instanceof Error ? error.message : String(error)}`);
     const [owner = "unknown", name = repo] = repo.split("/");
@@ -474,7 +553,7 @@ async function describeCandidate(
 /** Files that declare a question's dependency/config/workflow facts. */
 function declarationPaths(question: ResearchBrief["questions"][number]): string[] {
   const paths = question.obligations.flatMap((obligation) => obligation.facts.flatMap((fact) => {
-    if (fact.kind === "dependency") return [fact.file ?? "package.json"];
+    if (fact.kind === "dependency") return fact.file ? [fact.file] : [];
     if ((fact.kind === "config" || fact.kind === "workflow") && fact.file) return [fact.file];
     return [];
   }));
@@ -503,13 +582,13 @@ function seedPathWarnings(brief: ResearchBrief): string[] {
 }
 
 function expectedPaths(brief: ResearchBrief): string[] {
-  const paths = brief.questions.flatMap((question) => question.obligations.flatMap((obligation) => obligation.facts.map((fact) => {
-    if (fact.kind === "dependency") return fact.file ?? "package.json";
-    if (fact.kind === "config") return fact.file ?? "README.md";
-    if (fact.kind === "workflow") return fact.file ?? ".github/workflows/ci.yml";
-    return fact.path ?? "README.md";
+  const paths = brief.questions.flatMap((question) => question.obligations.flatMap((obligation) => obligation.facts.flatMap((fact) => {
+    if (fact.kind === "dependency") return fact.file ? [fact.file] : [];
+    if (fact.kind === "config") return [fact.file ?? "README.md"];
+    if (fact.kind === "workflow") return [fact.file ?? ".github/workflows/ci.yml"];
+    return [fact.path ?? "README.md"];
   })));
-  return [...new Set(paths.length ? paths : ["README.md"])];
+  return [...new Set(paths)];
 }
 
 

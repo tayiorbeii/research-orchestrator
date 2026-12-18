@@ -8,6 +8,7 @@ import type { SourceObservationKind } from "../schemas/researchContracts.js";
 import { selectSourceReads, type SourceRead } from "./sourceSelection.js";
 import type { UntouchedSource } from "./sourceSelection.js";
 import { redactObject } from "./redact.js";
+import { isDependencyManifestPath } from "./assessment/dependencyManifests.js";
 import { QUOTATION_SIGNAL_WINDOW_LINES } from "./assessment/types.js";
 
 export interface CollectedEvidence {
@@ -236,7 +237,7 @@ export async function collectEvidence(
 
     const lines = content.split("\n");
     const isDocs = DOCS_PATH_PATTERN.test(path);
-    const isManifest = MANIFEST_PATH_PATTERN.test(path);
+    const isManifest = isDependencyManifestPath(path) || MANIFEST_PATH_PATTERN.test(path);
 
     for (const req of targets.requirements) {
       const isResearchProof = targets.goalKind === "research" && req.key !== "dependency_proof";

@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest";
 import type { SourceObservation } from "../src/schemas/researchContracts.js";
 import { dependencyDeclarationAssessor } from "../src/core/assessment/dependencyDeclaration.js";
+import {
+  defaultManifestsForEcosystem,
+  detectManifestFormat,
+  inferEcosystemsFromHints,
+  inferEcosystemsFromPaths,
+  isDependencyManifestPath,
+  parseDependencyManifest,
+  selectManifestPathsFromTree,
+} from "../src/core/assessment/dependencyManifests.js";
 import { renderTargetAssertion, type ClaimSpec } from "../src/core/assessment/types.js";
 
 const claim: ClaimSpec = {
@@ -126,5 +135,236 @@ describe("dependency declaration without an asserted file", () => {
 
   it("stays partial when only non-manifest sources were read", () => {
     expect(dependencyDeclarationAssessor(unfiled, [docs]).status).toBe("partial");
+  });
+});
+
+describe("dependency manifest detection and ecosystem helpers", () => {
+  it("detects supported manifest formats and rejects unrelated files", () => {
+    expect(detectManifestFormat("package.json")).toBe("package_json");
+    expect(detectManifestFormat("apps/web/package.json")).toBe("package_json");
+    expect(detectManifestFormat("requirements.txt")).toBe("requirements_txt");
+    expect(detectManifestFormat("requirements-base.txt")).toBe("requirements_txt");
+    expect(detectManifestFormat("requirements-pro.txt")).toBe("requirements_txt");
+    expect(detectManifestFormat("colab_requirements.txt")).toBe("requirements_txt");
+    expect(detectManifestFormat("requirements/base.txt")).toBe("requirements_txt");
+    expect(detectManifestFormat("pyproject.toml")).toBe("pyproject_toml");
+    expect(detectManifestFormat("setup.cfg")).toBe("setup_cfg");
+    expect(detectManifestFormat("setup.py")).toBe("setup_py");
+    expect(detectManifestFormat("Pipfile")).toBe("pipfile");
+    expect(detectManifestFormat("DESCRIPTION")).toBe("r_description");
+    expect(detectManifestFormat("pkg/DESCRIPTION")).toBe("r_description");
+
+    expect(detectManifestFormat("description")).toBeUndefined();
+    expect(detectManifestFormat("notes.txt")).toBeUndefined();
+    expect(detectManifestFormat("docs/requirements.md")).toBeUndefined();
+    expect(isDependencyManifestPath("requirements/prod.txt")).toBe(true);
+    expect(isDependencyManifestPath("README.md")).toBe(false);
+  });
+
+  it("infers ecosystems from hints without false-positiving R on Rust, Ruby, or React", () => {
+    expect(inferEcosystemsFromHints(["Rust", "Ruby", "React", "TypeScript"])).toEqual(["node"]);
+    expect(inferEcosystemsFromHints(["Python", "uv", "poetry"])).toEqual(["python"]);
+    expect(inferEcosystemsFromHints(["R", "tidyverse"])).toEqual(["r"]);
+    expect(inferEcosystemsFromHints(["Node.js", "Python", "CRAN"])).toEqual(["node", "python", "r"]);
+    expect(inferEcosystemsFromPaths(["src/app.tsx", "tools/check.py", "R/stats.R", "analysis.Rmd"])).toEqual(["node", "python", "r"]);
+    expect(defaultManifestsForEcosystem("node")).toEqual(["package.json"]);
+    expect(defaultManifestsForEcosystem("python")).toEqual(["pyproject.toml", "requirements.txt", "setup.cfg", "setup.py", "Pipfile"]);
+    expect(defaultManifestsForEcosystem("r")).toEqual(["DESCRIPTION"]);
+  });
+
+  it("selects and ranks manifests from repository trees with ecosystem filtering and depth/canonical priority", () => {
+    const mixedTree = [
+      "frontend/package.json",
+      "package.json",
+      "requirements-dev.txt",
+      "requirements.txt",
+      "setup.py",
+      "pyproject.toml",
+      "sub/pyproject.toml",
+      "DESCRIPTION",
+    ];
+    expect(selectManifestPathsFromTree(mixedTree, ["python"], 3)).toEqual([
+      "pyproject.toml",
+      "requirements.txt",
+      "requirements-dev.txt",
+    ]);
+    expect(selectManifestPathsFromTree(["sub/package.json", "README.md"], ["python"], 3)).toEqual([
+      "sub/package.json",
+    ]);
+    expect(selectManifestPathsFromTree(["README.md", "src/main.py"], ["python"], 3)).toEqual([]);
+  });
+});
+
+describe("multi-ecosystem manifest parsing and dependency assessment", () => {
+  const unfiledClaim = (packageName: string, constraint?: string): ClaimSpec => {
+    const target = { kind: "dependency" as const, packageName, ...(constraint !== undefined ? { constraint } : {}) };
+    return { claimId: `c-${packageName}`, questionId: "q1", subject: { repo: "owner/repo", revision: "abc123" }, assertion: renderTargetAssertion(target), target };
+  };
+
+  it("parses PEP 621, optional-dependencies, dependency-groups, and Poetry sections in pyproject.toml", () => {
+    const pyproject = `
+[project]
+name = "style-tool"
+dependencies = [
+  "textstat>=0.7.3", # readability metrics
+  'presidio_analyzer[spacy]>=2.2; python_version >= "3.9"',
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[dependency-groups]
+lint = [{ include-group = "dev" }, "ruff>=0.4.0"]
+
+[tool.poetry.dependencies]
+python = "^3.11"
+httpx = { version = "^0.27.0", optional = true }
+zope.interface = "^6.0"
+
+[tool.poetry.dev-dependencies]
+mypy = "^1.10"
+
+[tool.poetry.group."dev-tools".dependencies]
+black = ">=24.0"
+`;
+    const obs = observation({ path: "pyproject.toml", excerpt: pyproject });
+    expect(dependencyDeclarationAssessor(unfiledClaim("textstat", ">=0.7.3"), [obs]).status).toBe("supported");
+    expect(dependencyDeclarationAssessor(unfiledClaim("presidio-analyzer", ">=2.2"), [obs]).status).toBe("supported");
+    expect(dependencyDeclarationAssessor(unfiledClaim("pytest"), [obs]).status).toBe("supported");
+    expect(dependencyDeclarationAssessor(unfiledClaim("ruff", ">=0.4.0"), [obs]).status).toBe("supported");
+    expect(dependencyDeclarationAssessor(unfiledClaim("httpx", "^0.27.0"), [obs]).status).toBe("supported");
+    expect(dependencyDeclarationAssessor(unfiledClaim("zope-interface", "^6.0"), [obs]).status).toBe("supported");
+    expect(dependencyDeclarationAssessor(unfiledClaim("mypy", "^1.10"), [obs]).status).toBe("supported");
+    expect(dependencyDeclarationAssessor(unfiledClaim("black", ">=24.0"), [obs]).status).toBe("supported");
+    expect(dependencyDeclarationAssessor(unfiledClaim("missing-pkg"), [obs]).status).toBe("unsupported");
+
+    const malformed = observation({ path: "pyproject.toml", excerpt: '[project]\ndependencies = ["unterminated' });
+    expect(dependencyDeclarationAssessor(unfiledClaim("textstat"), [malformed]).status).toBe("partial");
+  });
+
+  it("parses setup.cfg install_requires and extras_require while preserving PEP 508 environment markers", () => {
+    const setupCfg = `
+[metadata]
+name = sample
+
+[options]
+install_requires =
+    textstat>=0.7.3
+    # keep indented comments harmless
+    ; semicolon comment line
+    presidio-analyzer>=2.2; python_version >= "3.9"
+
+[options.extras_require]
+dev :
+    pytest>=8.0 # inline comment
+`;
+    const obs = observation({ path: "setup.cfg", excerpt: setupCfg });
+    expect(dependencyDeclarationAssessor(unfiledClaim("textstat", ">=0.7.3"), [obs]).status).toBe("supported");
+    expect(dependencyDeclarationAssessor(unfiledClaim("presidio-analyzer", ">=2.2"), [obs]).status).toBe("supported");
+    expect(dependencyDeclarationAssessor(unfiledClaim("pytest", ">=8.0"), [obs]).status).toBe("supported");
+    expect(dependencyDeclarationAssessor(unfiledClaim("missing"), [obs]).status).toBe("unsupported");
+
+    const withFileRef = observation({ path: "setup.cfg", excerpt: "[options]\ninstall_requires = file: requirements.txt" });
+    expect(dependencyDeclarationAssessor(unfiledClaim("textstat"), [withFileRef]).status).toBe("partial");
+  });
+
+  it("statically parses setup.py without executing code and flags dynamic expressions as partial", () => {
+    const staticSetupPy = `
+from setuptools import setup
+
+# setup(install_requires=["commented-out"])
+REQUIRES = [
+    r"textstat>=0.7.3",
+    u"presidio-analyzer" ">=2.2",
+]
+
+setup(
+    name="safe-pkg",
+    install_requires=REQUIRES,
+)
+`;
+    const obsStatic = observation({ path: "setup.py", excerpt: staticSetupPy });
+    expect(dependencyDeclarationAssessor(unfiledClaim("textstat", ">=0.7.3"), [obsStatic]).status).toBe("supported");
+    expect(dependencyDeclarationAssessor(unfiledClaim("presidio-analyzer", ">=2.2"), [obsStatic]).status).toBe("supported");
+    expect(dependencyDeclarationAssessor(unfiledClaim("absent-pkg"), [obsStatic]).status).toBe("unsupported");
+
+    const tupleSetupPy = `
+from setuptools import setup
+setup(name="t", install_requires=("click>=8.0",))
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("click", ">=8.0"), [observation({ path: "setup.py", excerpt: tupleSetupPy })]).status).toBe("supported");
+
+    // Must never execute arbitrary Python payloads while inspecting setup.py.
+    const maliciousDynamic = `
+__import__("os").system("touch /tmp/must-never-run")
+from setuptools import setup
+setup(
+    name="unsafe",
+    install_requires=open("requirements.txt").read().splitlines(),
+)
+`;
+    const parsedDynamic = parseDependencyManifest("setup_py", maliciousDynamic);
+    expect(parsedDynamic.parseable).toBe(true);
+    expect(parsedDynamic.incompleteCoverage).toBe(true);
+    expect(parsedDynamic.limitations.join(" ")).toMatch(/dynamic/i);
+    expect(dependencyDeclarationAssessor(unfiledClaim("textstat"), [observation({ path: "setup.py", excerpt: maliciousDynamic })]).status).toBe("partial");
+
+    const listComp = `
+from setuptools import setup
+setup(install_requires=[x.strip() for x in ["textstat>=0.7.3"]])
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("textstat"), [observation({ path: "setup.py", excerpt: listComp })]).status).toBe("partial");
+  });
+
+  it("parses Pipfile packages and dev-packages", () => {
+    const pipfile = `
+[[source]]
+url = "https://pypi.org/simple"
+verify_ssl = true
+name = "pypi"
+
+[packages]
+textstat = "*"
+"presidio-analyzer" = { version = ">=2.2.0", extras = ["spacy"] }
+
+[dev-packages]
+pytest = ">=8.0"
+`;
+    const obs = observation({ path: "Pipfile", excerpt: pipfile });
+    expect(dependencyDeclarationAssessor(unfiledClaim("textstat", "*"), [obs]).status).toBe("supported");
+    expect(dependencyDeclarationAssessor(unfiledClaim("presidio-analyzer", ">=2.2.0"), [obs]).status).toBe("supported");
+    expect(dependencyDeclarationAssessor(unfiledClaim("pytest", ">=8.0"), [obs]).status).toBe("supported");
+    expect(dependencyDeclarationAssessor(unfiledClaim("missing"), [obs]).status).toBe("unsupported");
+  });
+
+  it("parses R DESCRIPTION DCF fields preserving dots in package names and matching constraints with or without parens", () => {
+    const description = `Package: styloTool
+Title: Text Style Analysis
+Version: 0.1.0
+Depends: R (>= 4.1.0),
+    quanteda (>= 3.0.0)
+Imports:
+    quanteda.textstats (>= 0.96),
+    stringi
+Suggests: testthat (>= 3.0.0)
+Enhances: data.table
+LinkingTo: Rcpp
+`;
+    const obs = observation({ path: "DESCRIPTION", excerpt: description });
+    expect(dependencyDeclarationAssessor(unfiledClaim("quanteda.textstats", ">= 0.96"), [obs]).status).toBe("supported");
+    expect(dependencyDeclarationAssessor(unfiledClaim("QUANTEDA.TEXTSTATS", "(>= 0.96)"), [obs]).status).toBe("supported");
+    // R package names must NOT collapse dots into hyphens.
+    expect(dependencyDeclarationAssessor(unfiledClaim("quanteda-textstats"), [obs]).status).toBe("unsupported");
+    expect(dependencyDeclarationAssessor(unfiledClaim("stringi"), [obs]).status).toBe("supported");
+    expect(dependencyDeclarationAssessor(unfiledClaim("Rcpp"), [obs]).status).toBe("supported");
+  });
+
+  it("parses requirements variants and environment markers", () => {
+    const reqs = observation({
+      path: "requirements/base.txt",
+      excerpt: "textstat>=0.7.3; python_version >= '3.8'\npresidio_analyzer[spacy]==2.2.35",
+    });
+    expect(dependencyDeclarationAssessor(unfiledClaim("textstat", ">=0.7.3"), [reqs]).status).toBe("supported");
+    expect(dependencyDeclarationAssessor(unfiledClaim("presidio-analyzer", "==2.2.35"), [reqs]).status).toBe("supported");
   });
 });

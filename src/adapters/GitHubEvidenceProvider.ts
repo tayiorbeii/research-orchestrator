@@ -324,6 +324,7 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
       owner: { login: string };
       name: string;
       default_branch?: string;
+      language?: string | null;
       html_url?: string;
       archived?: boolean;
       stargazers_count?: number;
@@ -331,6 +332,7 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
       private?: boolean;
       visibility?: string;
     }>(endpoint, { resource: "core" });
+    const language = typeof data.language === "string" && data.language.trim() ? data.language.trim() : undefined;
     const visibility = repoVisibility(data);
     return {
       repo: data.full_name,
@@ -341,6 +343,7 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
       archived: data.archived,
       stars: data.stargazers_count,
       pushedAt: data.pushed_at,
+      ...(language ? { language } : {}),
       ...(visibility ? { visibility } : {}),
     };
   }

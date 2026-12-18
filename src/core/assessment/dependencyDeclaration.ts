@@ -1,14 +1,15 @@
 import type { ClaimAssessment, SourceObservation } from "../../schemas/researchContracts.js";
 import { isAssessableObservation } from "../evidencePolicy.js";
+import {
+  detectManifestFormat,
+  isDependencyManifestPath,
+  matchesDependencyEntry,
+  parseDependencyManifest,
+} from "./dependencyManifests.js";
 import { renderTargetAssertion, type ClaimAssessor, type ClaimSpec } from "./types.js";
 import { sameSubject, verdict } from "./verdict.js";
 
 const assertionPattern = /^package\s+(.+?)\s+is declared at constraint\s+(.*?)\s+in file\s+(.+)$/i;
-const sections = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] as const;
-
-function normalizePackageName(name: string): string {
-  return name.toLowerCase().replace(/[-_.]+/g, "-");
-}
 
 const assessment = (claim: ClaimSpec, status: ClaimAssessment["status"], ids: string[], rationale: string, limitations: string[], remaining: string[], observationOrigin?: SourceObservation["origin"]) =>
   verdict(claim, "dependency_declaration", status, ids, rationale, limitations, remaining, observationOrigin);
@@ -30,8 +31,8 @@ export const dependencyDeclarationAssessor: ClaimAssessor = (claim, observations
   // Without an asserted file, only a declaration manifest can prove the
   // claim. Examine manifests first and keep looking until one establishes the
   // declaration: returning on the first observation let a docs page that
-  // merely mentions the package mask the package.json read after it.
-  const isManifest = (item: SourceObservation) => Boolean(item.path?.endsWith("package.json") || item.path?.endsWith("requirements.txt"));
+  // merely mentions the package mask a manifest read after it.
+  const isManifest = (item: SourceObservation) => Boolean(item.path && isDependencyManifestPath(item.path));
   const assessable = matching.filter(isAssessableObservation);
   const ordered = assertedPath === undefined ? [...assessable.filter(isManifest), ...assessable.filter((item) => !isManifest(item))] : assessable;
   let fallback: ClaimAssessment | undefined;
@@ -44,66 +45,44 @@ export const dependencyDeclarationAssessor: ClaimAssessor = (claim, observations
     const limitations: string[] = [];
     let found = false;
     let parseable = false;
+    let incompleteCoverage = false;
 
-    if (assertedPath?.endsWith("package.json") || (assertedPath === undefined && observation.path?.endsWith("package.json"))) {
-      try {
-        const parsed: unknown = JSON.parse(excerpt);
-        if (parsed !== null && typeof parsed === "object") {
-          parseable = true;
-          for (const section of sections) {
-            const entries = (parsed as Record<string, unknown>)[section];
-            if (entries !== null && typeof entries === "object" && !Array.isArray(entries)) {
-              const entry = Object.entries(entries as Record<string, unknown>).find(([name]) => normalizePackageName(name) === normalizePackageName(assertedName));
-              if (entry && typeof entry[1] === "string" && (assertedConstraint === undefined || entry[1] === assertedConstraint)) {
-                found = true;
-                const constraintDescription = assertedConstraint === undefined ? ` at observed constraint ${entry[1]}` : "";
-                limitations.push(`Declaration was found in ${section}${constraintDescription}; this does not prove invocation, installation, or enforcement.`);
-                break;
-              }
-            }
-          }
-        }
-      } catch {
-        limitations.push("package.json excerpt was not complete valid JSON.");
-      }
-    } else if (assertedPath?.endsWith("requirements.txt") || (assertedPath === undefined && observation.path?.endsWith("requirements.txt"))) {
-      const lines = excerpt.split(/\r?\n/);
-      for (const rawLine of lines) {
-        const line = rawLine.trim().split(/\s+#/, 1)[0]!.trim();
-        if (!line || line.startsWith("#")) continue;
-        if (line.startsWith("-") || /^(?:https?:|git\+|file:)/i.test(line)) {
-          limitations.push("requirements.txt includes an ignored include, option, or URL line; coverage may be incomplete.");
-          continue;
-        }
-        const requirement = line.match(/^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[A-Za-z0-9_,.-]+\])?\s*(.*)$/);
-        if (!requirement) {
-          limitations.push("requirements.txt includes a line outside the supported narrow format.");
-          continue;
-        }
-        if (normalizePackageName(requirement[1]!) === normalizePackageName(assertedName) && (assertedConstraint === undefined || requirement[2]!.trim() === assertedConstraint)) {
+    const format = detectManifestFormat(assertedPath ?? observation.path ?? "");
+    if (format) {
+      const parsed = parseDependencyManifest(format, excerpt);
+      parseable = parsed.parseable;
+      incompleteCoverage = parsed.incompleteCoverage;
+      limitations.push(...parsed.limitations);
+      if (parsed.parseable) {
+        const matched = parsed.entries.find((entry) =>
+          matchesDependencyEntry(format, entry, assertedName, assertedConstraint),
+        );
+        if (matched) {
           found = true;
-          if (assertedConstraint === undefined) limitations.push(`Declaration was found at observed constraint ${requirement[2]!.trim() || "(none)"}.`);
+          const constraintDescription = assertedConstraint === undefined
+            ? ` at observed constraint ${matched.constraint || "(none)"}`
+            : "";
+          limitations.push(`Declaration was found in ${matched.section}${constraintDescription}; this does not prove invocation, installation, or enforcement.`);
         }
       }
-      parseable = true;
-      if (observation.readStatus === "partial") limitations.push("Only the returned requirements.txt excerpt was inspected.");
+      if (format === "requirements_txt" && observation.readStatus === "partial") {
+        limitations.push("Only the returned requirements.txt excerpt was inspected.");
+      }
     } else {
-      limitations.push("Only package.json and requirements.txt declarations are parsed.");
+      limitations.push("Only recognized dependency manifest formats (package.json, requirements.txt, pyproject.toml, setup.cfg, setup.py, Pipfile, and R DESCRIPTION) are parsed.");
     }
 
     if (observation.readStatus === "partial") limitations.push("A partial read cannot establish absence outside the excerpt.");
     if (observation.revisionStatus !== "immutable") limitations.push("The observation revision is not established as immutable.");
 
     if (found) {
-      const blocked = limitations.some((item) => item.includes("ignored include") || item.includes("outside the supported"));
-      return assessment(claim, blocked ? "partial" : "supported", [observation.id], blocked
+      return assessment(claim, incompleteCoverage ? "partial" : "supported", [observation.id], incompleteCoverage
         ? "The excerpt contains the requested declaration, but its provenance or parser coverage prevents full engine support."
         : "The parsed declaration matches the package name and literal constraint in the same-subject observation.",
-      limitations.length ? limitations : ["A declaration does not prove invocation, installation, or enforcement."], blocked ? ["Verify the remaining provenance or requirements-file coverage."] : [], observation.origin);
+      limitations.length ? limitations : ["A declaration does not prove invocation, installation, or enforcement."], incompleteCoverage ? ["Verify the remaining provenance or manifest coverage."] : [], observation.origin);
     }
     if (parseable && observation.readStatus === "complete") {
-      const incompleteRequirementsCoverage = limitations.some((item) => item.includes("ignored include") || item.includes("outside the supported"));
-      const status = !incompleteRequirementsCoverage ? "unsupported" : "partial";
+      const status = !incompleteCoverage ? "unsupported" : "partial";
       keep(assessment(claim, status, [observation.id], "The observed declaration file did not establish the asserted package and constraint; unsupported does not mean false.", [...limitations, "Declarations do not establish whether a package is invoked or enforced."], ["Inspect a complete same-revision declaration source or narrow the assertion."], observation.origin));
       continue;
     }

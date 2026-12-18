@@ -51,4 +51,28 @@ describe("selectSourceReads", () => {
     }]);
     expect(result.untouched).toEqual([{ path: "scripts/typecheck.py", reason: "implementation_path" }]);
   });
+
+  it("ranks ecosystem dependency manifests ahead of implementation sources while keeping DESCRIPTION case-sensitive", () => {
+    const result = selectSourceReads({
+      treeSample: [
+        "R/model.R",
+        "description",
+        "DESCRIPTION",
+        "Pipfile",
+        "setup.py",
+        "requirements/base.txt",
+        "src/app.py",
+      ],
+      budget: { total: 6, perRepo: 6 },
+    });
+    expect(result.reads.map(({ path, reason }) => [path, reason])).toEqual([
+      ["DESCRIPTION", "ecosystem_config"],
+      ["Pipfile", "ecosystem_config"],
+      ["setup.py", "ecosystem_config"],
+      ["requirements/base.txt", "ecosystem_config"],
+      ["src/app.py", "implementation_path"],
+      ["R/model.R", "tree_sample"],
+    ]);
+    expect(result.untouched).toEqual([{ path: "description", reason: "tree_sample" }]);
+  });
 });
