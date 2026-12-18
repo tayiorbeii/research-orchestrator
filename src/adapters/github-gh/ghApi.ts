@@ -12,10 +12,13 @@ export interface GhGitHubEvidenceProviderConfig {
   quota?: QuotaCoordinator;
   hostname?: string;
   maxTreeRequests?: number;
+  secondaryCooldownMs?: number;
+  mutableRefTtlMs?: number;
   now?: () => Date;
 }
 
 const CACHE_TTL_MS = 5 * 60_000;
+const DEFAULT_SECONDARY_COOLDOWN_MS = 60_000;
 const AUTH_HINT = "Check GitHub CLI installation and authentication for the configured host.";
 
 export class GhRateLimitError extends ResearchError {
@@ -44,6 +47,7 @@ export class GhApi {
   private readonly runner: GhCommandRunner;
   private readonly cache?: CacheStore;
   private readonly quota?: QuotaCoordinator;
+  private readonly secondaryCooldownMs: number;
   private readonly now: () => Date;
 
   constructor(config: GhGitHubEvidenceProviderConfig) {
@@ -54,7 +58,16 @@ export class GhApi {
     this.runner = config.runner ?? createGhRunner();
     this.cache = config.cache;
     this.quota = config.quota;
+    this.secondaryCooldownMs = config.secondaryCooldownMs ?? DEFAULT_SECONDARY_COOLDOWN_MS;
     this.now = config.now ?? (() => new Date());
+  }
+
+  get quotaCoordinator(): QuotaCoordinator | undefined {
+    return this.quota;
+  }
+
+  nowMs(): number {
+    return this.now().getTime();
   }
 
   async checkAuth(): Promise<void> {
@@ -80,34 +93,61 @@ export class GhApi {
   async request(endpoint: string, args: string[] = [], resource: QuotaResource = "core"): Promise<HttpFrame> {
     const reservation = this.quota ? await Effect.runPromise(this.quota.reserve(resource, 1)) : undefined;
     if (this.quota && !reservation) {
-      throw new GhRateLimitError(await Effect.runPromise(this.quota.snapshot(resource)));
+      const snapshot = await Effect.runPromise(this.quota.snapshot(resource));
+      const cooldownUntil = "cooldownUntil" in snapshot && typeof (snapshot as { cooldownUntil?: unknown }).cooldownUntil === "number"
+        ? (snapshot as { cooldownUntil: number }).cooldownUntil
+        : undefined;
+      throw new GhRateLimitError({
+        ...snapshot,
+        ...(cooldownUntil !== undefined ? { retryAfterMs: Math.max(0, cooldownUntil - this.nowMs()) } : {}),
+      });
     }
+    let result;
     try {
-      const result = await this.command(["api", "--include", "--hostname", this.hostname, endpoint, ...args]);
-      let frame: HttpFrame;
-      try {
-        frame = parseHttpFrame(result.stdout);
-      } catch {
-        const diagnostic = result.stderrDiagnostic ? " gh produced a redacted diagnostic." : "";
-        throw new ResearchError("incomplete_results", `gh did not return a valid GitHub response.${diagnostic}`);
+      result = await this.runner.run(["api", "--include", "--hostname", this.hostname, endpoint, ...args]);
+    } catch (error) {
+      if (reservation && error instanceof GhRunnerError && error.beforeSpawn) {
+        await Effect.runPromise(reservation.release());
       }
-      const update = this.rateLimitUpdate(frame, resource);
-      if (this.quota && (
-        update.limit !== undefined || update.remaining !== undefined || update.resetsAt !== undefined || update.retryAfterMs !== undefined
-      )) {
-        await Effect.runPromise(this.quota.updateFromHeaders(update));
+      if (error instanceof GhRunnerError && error.reason === "launch") {
+        throw providerNotConfigured("GitHub CLI", AUTH_HINT);
       }
-      if (frame.status === 429 || frame.status >= 400 && frame.headers["retry-after"] !== undefined
-          || frame.status === 403 && update.remaining === 0) {
-        throw new GhRateLimitError(update);
-      }
-      if (frame.status >= 200 && frame.status < 300 && result.exitCode !== 0) {
-        throw new ResearchError("incomplete_results", "gh exited before completing the GitHub response.");
-      }
-      return frame;
-    } finally {
-      if (reservation) await Effect.runPromise(reservation.release());
+      const message = error instanceof GhRunnerError ? error.message : "The gh command could not be completed.";
+      throw new ResearchError("incomplete_results", message);
     }
+    let frame: HttpFrame;
+    try {
+      frame = parseHttpFrame(result.stdout);
+    } catch {
+      const diagnostic = result.stderrDiagnostic ? " gh produced a redacted diagnostic." : "";
+      throw new ResearchError("incomplete_results", `gh did not return a valid GitHub response.${diagnostic}`);
+    }
+    const baseUpdate = this.rateLimitUpdate(frame, resource);
+    const isSecondary = frame.status === 429
+      || (frame.status >= 400 && frame.headers["retry-after"] !== undefined)
+      || (frame.status === 403 && hasSecondaryRateLimitBody(frame));
+    const update: RateLimitHeaderUpdate = isSecondary
+      ? {
+          ...baseUpdate,
+          secondary: true,
+          retryAfterMs: baseUpdate.retryAfterMs !== undefined && baseUpdate.retryAfterMs > 0
+            ? baseUpdate.retryAfterMs
+            : this.secondaryCooldownMs,
+        }
+      : baseUpdate;
+    if (this.quota && (
+      update.secondary === true || update.limit !== undefined || update.remaining !== undefined ||
+      update.resetsAt !== undefined || update.retryAfterMs !== undefined
+    )) {
+      await Effect.runPromise(this.quota.updateFromHeaders(update));
+    }
+    if (isSecondary || (frame.status === 403 && update.remaining === 0)) {
+      throw new GhRateLimitError(update);
+    }
+    if (frame.status >= 200 && frame.status < 300 && result.exitCode !== 0) {
+      throw new ResearchError("incomplete_results", "gh exited before completing the GitHub response.");
+    }
+    return frame;
   }
 
   async json<T>(endpoint: string, args?: string[], resource?: QuotaResource): Promise<T> {
@@ -129,7 +169,9 @@ export class GhApi {
     const key = createHash("sha256")
       .update(JSON.stringify(["github-gh-search-v1", this.hostname, endpoint, query, count, options.accept]))
       .digest("hex");
-    const cached = cache ? Option.getOrUndefined(await Effect.runPromise(Effect.option(cache.getSearch(key)))) : undefined;
+    const cached = cache
+      ? Option.getOrUndefined(await Effect.runPromise(Effect.option(cache.getSearch(key, { allowStale: true }))))
+      : undefined;
     const stored = Array.isArray(cached?.value) ? cached.value as Result[] : undefined;
     if (cached && stored && cached.expiresAt > this.now().getTime()) return stored;
 
@@ -144,6 +186,7 @@ export class GhApi {
     const revalidated = frame.status === 304 && stored !== undefined && Boolean(etag || lastModified);
     const data = revalidated ? undefined : jsonResponse<SearchResponse<Item>>(frame);
     const results = data ? options.normalize(data) : stored!;
+    const searchResource = options.resource ?? "search";
     if (cache && (revalidated || data?.incomplete_results !== true && data?.items?.every(options.isPublic))) {
       await Effect.runPromise(Effect.option(cache.putSearch(key, {
         value: results,
@@ -152,7 +195,7 @@ export class GhApi {
           etag: frame.headers.etag ?? (revalidated ? etag : undefined),
           lastModified: frame.headers["last-modified"] ?? (revalidated ? lastModified : undefined),
         },
-      })));
+      }, { resource: searchResource, rawQueries: [query], repoIsPrivate: false })));
     }
     return results;
   }
@@ -221,4 +264,15 @@ function nonNegative(value?: string): number | undefined {
   if (value === undefined || !/^\d+$/.test(value)) return undefined;
   const number = Number(value);
   return Number.isSafeInteger(number) ? number : undefined;
+}
+
+function hasSecondaryRateLimitBody(frame: HttpFrame): boolean {
+  if (!frame.body.length) return false;
+  try {
+    const data = decodeHttpBody(frame) as { message?: unknown } | undefined;
+    const message = typeof data?.message === "string" ? data.message : "";
+    return /secondary rate limit|abuse detection|temporarily throttled|too many requests/i.test(message);
+  } catch {
+    return false;
+  }
 }

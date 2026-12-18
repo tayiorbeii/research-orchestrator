@@ -47,7 +47,8 @@ async function mcpServer(handler: (request: Request, response: ServerResponse) =
   return { endpoint, requests };
 }
 
-const args = { repoName: "example/reader" };
+const args = { repoName: "example/reader", visibility: "public" as const };
+const wireArgs = { repoName: "example/reader" };
 const payload = (text: string) => ({ content: [{ type: "text", text }] });
 
 function json(response: ServerResponse, message: object): void {
@@ -143,11 +144,42 @@ describe("DeepWikiMcpClient", () => {
     await client.close();
   });
 
-  it.each(["ask_wiki_question", "unknown"])("refuses %s before network access", async (name) => {
+  it.each(["ask_wiki_question", "unknown"])("refuses %s and unconfirmed or private repos before network access", async (name) => {
     const { endpoint, requests } = await mcpServer(() => {});
     const client = new DeepWikiMcpClient({ endpoint });
     await expect(client.callTool(name as DeepWikiReadTool, args)).rejects.toMatchObject({ code: "access_denied" });
+    await expect(client.callTool("read_wiki_contents", { repoName: "example/reader" })).rejects.toMatchObject({ code: "access_denied" });
+    await expect(client.callTool("read_wiki_contents", { repoName: "example/reader", visibility: "private" })).rejects.toMatchObject({ code: "access_denied" });
+    const unknownAuthority = new DeepWikiMcpClient({ endpoint, getVisibility: () => "unknown" });
+    await expect(unknownAuthority.callTool("read_wiki_contents", args)).rejects.toMatchObject({ code: "access_denied" });
     expect(requests).toEqual([]);
+  });
+
+  it("matches replies in SSE batch arrays and clears rejected initialization promises", async () => {
+    let attempts = 0;
+    const { endpoint, requests } = await mcpServer((request, response) => {
+      if (request.body?.method === "initialize") {
+        attempts += 1;
+        if (attempts === 1) {
+          response.writeHead(503).end();
+          return;
+        }
+      }
+      if (initialize(request, response)) return;
+      response.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8" });
+      response.write(`data: ${JSON.stringify([
+        { jsonrpc: "2.0", id: 999, result: {} },
+        { jsonrpc: "2.0", id: request.body?.id, result: payload("batched sse") },
+      ])}\n\n`);
+    });
+    const client = new DeepWikiMcpClient({ endpoint, timeoutMs: 2_000 });
+    await expect(client.callTool("read_wiki_structure", args)).rejects.toMatchObject({ code: "deepwiki_unavailable" });
+    await expect(client.callTool("read_wiki_structure", args)).resolves.toEqual(payload("batched sse"));
+    await client.close();
+    expect(requests.filter(({ body }) => body?.method === "tools/call")[0]?.body?.params).toEqual({
+      name: "read_wiki_structure",
+      arguments: wireArgs,
+    });
   });
 });
 
@@ -175,11 +207,11 @@ describe("DeepWikiOrientationExplainer", () => {
     expect(result.answers[1]?.confidence).toBe(0);
     expect(result.answers.every(({ verified, confidence }) => !verified && confidence <= 0.5)).toBe(true);
     expect(requests.filter(({ body }) => body?.method === "tools/call").map(({ body }) => body?.params)).toEqual([
-      { name: "read_wiki_structure", arguments: args }, { name: "read_wiki_contents", arguments: args },
+      { name: "read_wiki_structure", arguments: wireArgs }, { name: "read_wiki_contents", arguments: wireArgs },
     ]);
   });
 
-  it("skips private and unclassified repositories before network access", async () => {
+  it("skips private and unclassified repositories before network access, including authoritative unknown", async () => {
     const { endpoint, requests } = await mcpServer(() => {});
     const explainer = new DeepWikiOrientationExplainer({ endpoint, getVisibility: () => "private" });
     const repo = { repo: args.repoName, private: true };
@@ -188,6 +220,12 @@ describe("DeepWikiOrientationExplainer", () => {
       .resolves.toMatchObject({ available: false });
     await expect(explainer.explain({ repo, questions: [], feature: {} as ExplainInput["feature"] }))
       .rejects.toMatchObject({ code: "access_denied" });
+    const unknownAuthority = new DeepWikiOrientationExplainer({ endpoint, getVisibility: () => "unknown" });
+    await expect(unknownAuthority.explain({
+      repo: { repo: args.repoName, visibility: "public" },
+      questions: [],
+      feature: {} as ExplainInput["feature"],
+    })).rejects.toMatchObject({ code: "access_denied" });
     await expect(new DeepWikiOrientationExplainer({ endpoint }).canExplain({ repo: args.repoName }))
       .resolves.toMatchObject({ available: false });
     expect(requests).toEqual([]);

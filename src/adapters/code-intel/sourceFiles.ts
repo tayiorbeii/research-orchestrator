@@ -1,6 +1,6 @@
 import { lstat, readFile, readdir } from "node:fs/promises";
 import { join, posix } from "node:path";
-import { isFullCommitSha } from "../../core/citations/verifyCitations.js";
+import { createGitBlobSnapshot, isFullCommitSha, type VerifiedFileSnapshot } from "../../core/citations/verifyCitations.js";
 import type { MaterializedRepo } from "../../core/ports/CodeIndex.js";
 import { git } from "./materializer.js";
 
@@ -42,6 +42,33 @@ export async function listRepoPaths(repo: MaterializedRepo): Promise<string[]> {
   return paths.sort();
 }
 
+export async function readCommitFileSnapshot(repo: MaterializedRepo, path: string): Promise<VerifiedFileSnapshot> {
+  if (!isFullCommitSha(repo.revision)) {
+    throw new Error("Commit snapshot requires a full 40-character commit SHA.");
+  }
+  if (!isSafePath(path)) throw new Error("Path must identify a file inside the repository.");
+  const entries = await git(repo.localPath, "ls-tree", "-z", repo.revision, "--", `:(literal)${path}`);
+  let gitBlobOid: string | undefined;
+  for (const entry of entries.toString("utf8").split("\0")) {
+    const match = /^100(?:644|755) blob ([a-f0-9]{40})\t([\s\S]+)$/i.exec(entry);
+    if (match?.[1] && match[2] === path) {
+      gitBlobOid = match[1];
+      break;
+    }
+  }
+  if (!gitBlobOid) throw new Error("File is missing from the commit snapshot.");
+  const bytes = await git(repo.localPath, "cat-file", "blob", `${repo.revision}:${path}`);
+  if (bytes.length > MAX_SOURCE_BYTES) throw new Error("Source file exceeds the code intelligence size limit.");
+  const content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  return createGitBlobSnapshot({
+    repo: repo.repo,
+    sha: repo.revision,
+    path,
+    content,
+    gitBlobOid,
+  });
+}
+
 export async function readRepoFile(repo: MaterializedRepo, path: string): Promise<string> {
   if (!isSafePath(path)) throw new Error("Path must identify a file inside the repository.");
   let bytes: Buffer;
@@ -66,13 +93,23 @@ export async function readRepoFile(repo: MaterializedRepo, path: string): Promis
 export async function readRepoSources(
   repo: MaterializedRepo,
   include: (path: string) => boolean = isSourcePath,
+  options: { bestEffort?: boolean } = {},
 ): Promise<Map<string, string>> {
   const paths = (await listRepoPaths(repo)).filter(include);
   const sources = new Map<string, string>();
   for (let offset = 0; offset < paths.length; offset += 16) {
     const batch = paths.slice(offset, offset + 16);
-    const contents = await Promise.all(batch.map((path) => readRepoFile(repo, path)));
-    for (const [index, path] of batch.entries()) sources.set(path, contents[index]!);
+    const contents = await Promise.all(
+      batch.map((path) =>
+        options.bestEffort
+          ? readRepoFile(repo, path).catch(() => undefined)
+          : readRepoFile(repo, path),
+      ),
+    );
+    for (const [index, path] of batch.entries()) {
+      const content = contents[index];
+      if (content !== undefined) sources.set(path, content);
+    }
   }
   return sources;
 }

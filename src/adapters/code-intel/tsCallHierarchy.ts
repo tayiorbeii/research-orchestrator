@@ -312,12 +312,25 @@ function mergeEdge(edges: Map<string, ResolvedCallEdge>, edge: ResolvedCallEdge)
   } else edges.set(key, edge);
 }
 
+export function isTsConfigOrPackageJson(path: string): boolean {
+  const name = posix.basename(path).toLowerCase();
+  return name === "package.json" || /^(?:ts|js)config(?:[.-].+)?\.json$/.test(name);
+}
+
 export async function tsCallHierarchy(repo: MaterializedRepo): Promise<CallHierarchyResult> {
-  const sources = await readRepoSources(repo, (path) => isSourcePath(path) || path.endsWith(".json"));
+  const sources = await readRepoSources(
+    repo,
+    (path) => isSourcePath(path) || isTsConfigOrPackageJson(path),
+    { bestEffort: true },
+  );
   const indexes = await indexAstSources(new Map([...sources].filter(([path]) => isSourcePath(path))));
   const edges = new Map<string, ResolvedCallEdge>();
   const semanticSites = new Set<string>();
-  collectSemanticEdges(sources, edges, semanticSites);
+  try {
+    collectSemanticEdges(sources, edges, semanticSites);
+  } catch {
+    // Preserve Tier 1 AST fallback edges if semantic analysis fails.
+  }
   for (const edge of fallbackEdges(indexes, semanticSites)) mergeEdge(edges, edge);
   return {
     repo: repo.repo,

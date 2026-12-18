@@ -118,11 +118,11 @@ export class SqliteQuotaCoordinator implements QuotaCoordinator {
       const remaining = bucket.cooldownUntil === undefined ? minDefined(bucket.remaining, windowRemaining) : 0;
       const oldest = bucket.window[0];
       const windowReset = window && oldest ? oldest.at + window.windowMs : undefined;
-      const primaryOrWindowReset = maxDefined(
-        window && windowRemaining === 0 ? windowReset : undefined,
-        bucket.resetsAt,
-      ) ?? windowReset;
-      const resetsAt = maxDefined(primaryOrWindowReset, bucket.cooldownUntil);
+      const primaryExhaustedReset = bucket.remaining === 0 ? bucket.resetsAt : undefined;
+      const windowExhaustedReset = window && windowRemaining === 0 ? windowReset : undefined;
+      const resetsAt = bucket.cooldownUntil !== undefined
+        ? maxDefined(bucket.cooldownUntil, primaryExhaustedReset, windowExhaustedReset)
+        : maxDefined(primaryExhaustedReset, windowExhaustedReset) ?? bucket.resetsAt ?? windowReset;
       return { resource, limit, remaining, resetsAt, cooldownUntil: bucket.cooldownUntil };
     });
   }
@@ -135,20 +135,31 @@ export class SqliteQuotaCoordinator implements QuotaCoordinator {
       const remaining = nonNegativeInteger(update.remaining);
       const limit = nonNegativeInteger(update.limit);
       const retryAfter = nonNegativeInteger(update.retryAfterMs);
-      if (retryAfter) bucket.cooldownUntil = maxDefined(bucket.cooldownUntil, nonNegativeInteger(now + retryAfter));
-      if (resetsAt === undefined || (resetsAt > now && (bucket.resetsAt === undefined || resetsAt >= bucket.resetsAt))) {
+      const isSecondary = update.secondary === true;
+      if (retryAfter || isSecondary) {
+        const cooldownMs = retryAfter && retryAfter > 0 ? retryAfter : 60_000;
+        bucket.cooldownUntil = maxDefined(bucket.cooldownUntil, nonNegativeInteger(now + cooldownMs));
+      }
+      const applyPrimary = !isSecondary || (remaining !== undefined && remaining > 0);
+      if (applyPrimary && (resetsAt === undefined || (resetsAt > now && (bucket.resetsAt === undefined || resetsAt >= bucket.resetsAt)))) {
         // Responses from concurrent requests can arrive out of order within a primary window.
         bucket.remaining = resetsAt !== undefined && resetsAt !== bucket.resetsAt
           ? remaining
           : minDefined(bucket.remaining, remaining);
         bucket.resetsAt = resetsAt ?? bucket.resetsAt;
         bucket.limit = limit ?? bucket.limit;
+      } else if (limit !== undefined) {
+        bucket.limit = limit;
       }
       this.writeBucket(update.resource, bucket, now);
     }));
   }
 
-  recordResponseHeaders(resource: QuotaResource, headers: Headers | Readonly<Record<string, string | undefined>>) {
+  recordResponseHeaders(
+    resource: QuotaResource,
+    headers: Headers | Readonly<Record<string, string | undefined>>,
+    options: { secondary?: boolean } = {},
+  ) {
     const readHeader = (name: string) => headers instanceof Headers
       ? headers.get(name) ?? undefined
       : Object.entries(headers).find(([key]) => key.toLowerCase() === name)?.[1];
@@ -163,6 +174,7 @@ export class SqliteQuotaCoordinator implements QuotaCoordinator {
       retryAfterMs: seconds === undefined
         ? (retryAfter ? Math.max(0, Date.parse(retryAfter) - this.now()) : undefined)
         : seconds * 1_000,
+      secondary: options.secondary,
     }));
   }
 
@@ -228,8 +240,12 @@ function minDefined(left?: number, right?: number): number | undefined {
   return left === undefined ? right : right === undefined ? left : Math.min(left, right);
 }
 
-function maxDefined(left?: number, right?: number): number | undefined {
-  return left === undefined ? right : right === undefined ? left : Math.max(left, right);
+function maxDefined(...values: Array<number | undefined>): number | undefined {
+  let max: number | undefined;
+  for (const value of values) {
+    if (value !== undefined && (max === undefined || value > max)) max = value;
+  }
+  return max;
 }
 
 function nonNegativeInteger(value: number | undefined): number | undefined {

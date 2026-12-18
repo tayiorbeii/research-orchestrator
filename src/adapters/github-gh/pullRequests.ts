@@ -117,23 +117,36 @@ export class GhPullRequests {
         };
       },
       async () => {
-        const pr = await this.api.json<RestDetail>(path);
-        if (!pr.base?.sha || !pr.head?.sha) throw new ResearchError("incomplete_results", "GitHub returned incomplete pull request metadata.");
-        if (pr.changed_files !== undefined && pr.changed_files > MAX_PR_FILES) {
-          throw new ResearchError("incomplete_results", "The pull request exceeds GitHub's 3,000-file REST limit.");
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          const prBefore = await this.api.json<RestDetail>(path);
+          if (!prBefore.base?.sha || !prBefore.head?.sha) {
+            throw new ResearchError("incomplete_results", "GitHub returned incomplete pull request metadata.");
+          }
+          if (prBefore.changed_files !== undefined && prBefore.changed_files > MAX_PR_FILES) {
+            throw new ResearchError("incomplete_results", "The pull request exceeds GitHub's 3,000-file REST limit.");
+          }
+          const files = await this.restPages<RestFile>(`${path}/files`, MAX_PR_FILES);
+          const prAfter = await this.api.json<RestDetail>(path);
+          if (!prAfter.base?.sha || !prAfter.head?.sha
+              || prAfter.base.sha !== prBefore.base.sha
+              || prAfter.head.sha !== prBefore.head.sha
+              || prAfter.changed_files !== prBefore.changed_files) {
+            if (attempt === 0) continue;
+            throw new ResearchError("incomplete_results", "GitHub pull request commits changed while reading changed files.");
+          }
+          if (prAfter.changed_files !== undefined && files.length !== prAfter.changed_files
+              || new Set(files.map((file) => file.filename)).size !== files.length) {
+            throw new ResearchError("incomplete_results", "GitHub returned an incomplete pull request file list.");
+          }
+          return {
+            ...restSummary(prAfter, repo), body: prAfter.body ?? "", baseRef: prAfter.base.ref, headRef: prAfter.head.ref,
+            baseSha: prAfter.base.sha, headSha: prAfter.head.sha,
+            files: files.map(({ filename, previous_filename, status, additions, deletions, patch }) => ({
+              path: filename, previousPath: previous_filename, status, additions, deletions, patch,
+            })),
+          };
         }
-        const files = await this.restPages<RestFile>(`${path}/files`, MAX_PR_FILES);
-        if (pr.changed_files !== undefined && files.length !== pr.changed_files
-            || new Set(files.map((file) => file.filename)).size !== files.length) {
-          throw new ResearchError("incomplete_results", "GitHub returned an incomplete pull request file list.");
-        }
-        return {
-          ...restSummary(pr, repo), body: pr.body ?? "", baseRef: pr.base.ref, headRef: pr.head.ref,
-          baseSha: pr.base.sha, headSha: pr.head.sha,
-          files: files.map(({ filename, previous_filename, status, additions, deletions, patch }) => ({
-            path: filename, previousPath: previous_filename, status, additions, deletions, patch,
-          })),
-        };
+        throw new ResearchError("incomplete_results", "GitHub pull request commits changed while reading changed files.");
       },
     );
   }

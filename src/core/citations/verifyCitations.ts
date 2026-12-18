@@ -1,12 +1,76 @@
 import { createHash } from "node:crypto";
 import { EVIDENCE_POLICY_VERSION } from "../evidencePolicy.js";
-import type { EvidenceAnchor } from "../ports/EvidenceProvider.js";
+import type { EvidenceAnchor, FileEvidence } from "../ports/EvidenceProvider.js";
+
+const TRUSTED_SNAPSHOT = Symbol("research-orchestrator.trustedCommitSnapshot");
+const TRUSTED_SNAPSHOTS = new WeakSet<object>();
+
+export type SnapshotProvenance = "git_blob" | "provider_pinned_read";
 
 export interface VerifiedFileSnapshot {
-  repo: string;
-  sha: string;
-  path: string;
-  content: string;
+  readonly repo: string;
+  readonly sha: string;
+  readonly path: string;
+  readonly content: string;
+  readonly provenance: SnapshotProvenance;
+}
+
+export function isTrustedSnapshot(value: unknown): value is VerifiedFileSnapshot {
+  return typeof value === "object" && value !== null &&
+    TRUSTED_SNAPSHOTS.has(value) &&
+    (value as Record<PropertyKey, unknown>)[TRUSTED_SNAPSHOT] === true;
+}
+
+function registerTrustedSnapshot(snapshot: {
+  readonly repo: string;
+  readonly sha: string;
+  readonly path: string;
+  readonly content: string;
+  readonly provenance: SnapshotProvenance;
+}): VerifiedFileSnapshot {
+  Object.defineProperty(snapshot, TRUSTED_SNAPSHOT, { value: true, enumerable: false, configurable: false });
+  const frozen = Object.freeze(snapshot);
+  TRUSTED_SNAPSHOTS.add(frozen);
+  return frozen;
+}
+
+export function createGitBlobSnapshot(input: {
+  readonly repo: string;
+  readonly sha: string;
+  readonly path: string;
+  readonly content: string;
+  readonly gitBlobOid: string;
+}): VerifiedFileSnapshot {
+  if (!input.repo || !input.path) throw new Error("Git blob snapshot requires a repository and file path.");
+  if (!isFullCommitSha(input.sha)) throw new Error("Git blob snapshot requires a full 40-character commit SHA.");
+  if (!isFullCommitSha(input.gitBlobOid)) throw new Error("Git blob snapshot requires a full 40-character blob OID.");
+  const bytes = Buffer.from(input.content, "utf8");
+  const digest = createHash("sha1").update(`blob ${bytes.byteLength}\0`).update(bytes).digest("hex");
+  if (digest !== input.gitBlobOid.toLowerCase()) {
+    throw new Error("Git blob content does not match the committed blob OID.");
+  }
+  return registerTrustedSnapshot({
+    repo: input.repo,
+    sha: input.sha.toLowerCase(),
+    path: input.path,
+    content: input.content,
+    provenance: "git_blob",
+  });
+}
+
+export function createProviderFileSnapshot(evidence: FileEvidence): VerifiedFileSnapshot | undefined {
+  if (!evidence.repo || !evidence.path || typeof evidence.content !== "string") return undefined;
+  if (evidence.readStatus !== "complete" || evidence.isBinary || evidence.lfsPointer || evidence.unavailableReason) {
+    return undefined;
+  }
+  if (!isFullCommitSha(evidence.resolvedRevision)) return undefined;
+  return registerTrustedSnapshot({
+    repo: evidence.repo,
+    sha: evidence.resolvedRevision.toLowerCase(),
+    path: evidence.path,
+    content: evidence.content,
+    provenance: "provider_pinned_read",
+  });
 }
 
 export interface CitationClaim {
@@ -64,6 +128,7 @@ export function verifyCitation(
   if (!isFullCommitSha(sha)) return mismatch("Citation requires a full 40-character commit SHA.");
   const snapshot = snapshotMap.get(path);
   if (!snapshot || snapshot.path !== path) return mismatch("File is missing from the snapshot.");
+  if (!isTrustedSnapshot(snapshot)) return mismatch("Snapshot must be constructed from a trusted commit-backed source.");
   if (!repo || snapshot.repo !== repo) return mismatch("Snapshot repository does not match the citation.");
   if (!isFullCommitSha(snapshot.sha)) return mismatch("Snapshot requires a full 40-character commit SHA.");
   if (snapshot.sha.toLowerCase() !== sha.toLowerCase()) return mismatch("Snapshot SHA does not match the citation.");
@@ -85,6 +150,9 @@ export function verifyCitation(
   if (claim.expectedText !== undefined &&
     (!claim.expectedText.trim() || !actualExcerpt.includes(claim.expectedText.replace(/\r\n?/g, "\n")))) {
     return { ...excerpt, verified: false, mismatchReason: "Expected text is absent from the cited lines." };
+  }
+  if (claim.expectedText === undefined && claim.expectedContentHash === undefined) {
+    return { ...excerpt, verified: false, mismatchReason: "Citation requires an expected quotation or content hash." };
   }
   return { ...excerpt, verified: true };
 }

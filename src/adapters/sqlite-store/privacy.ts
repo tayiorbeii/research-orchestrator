@@ -35,19 +35,32 @@ export function hashSearchCacheKey(parts: unknown): string {
 }
 
 export function isHashedCacheKey(key: string): boolean {
-  return /^sha256:[a-f0-9]{64}$/.test(key);
+  return /^(?:sha256:)?[a-f0-9]{64}$/.test(key);
 }
 
 export function searchQueryRedactor(rawQueries: readonly string[]): (text: string, field?: string) => string {
   const queryForms = new Set<string>();
   const phrases = new Set<string>();
+  const addCandidate = (value: string) => {
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    const encoded = new URLSearchParams({ q: trimmed }).toString().slice(2);
+    for (const form of [trimmed, encoded, encoded.replaceAll("+", "%20")]) {
+      queryForms.add(form);
+      if (/\s/.test(trimmed)) phrases.add(form);
+    }
+  };
   for (const query of rawQueries) {
     if (!query) continue;
-    const encoded = new URLSearchParams({ q: query }).toString().slice(2);
-    for (const form of [query, encoded, encoded.replaceAll("+", "%20")]) {
-      queryForms.add(form);
-      if (/\s/.test(query)) phrases.add(form);
+    addCandidate(query);
+    for (const quoted of query.matchAll(/"([^"]{3,})"/g)) {
+      if (quoted[1]) addCandidate(quoted[1]);
     }
+    const stripped = query
+      .replace(/\b(?:repo|org|user|language|path|filename|extension|is|in|type|state):(?:"[^"]*"|\S+)/gi, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (stripped.length >= 3 && stripped !== query) addCandidate(stripped);
   }
   const queries = [...queryForms].sort((a, b) => b.length - a.length);
   return (text, field) => {

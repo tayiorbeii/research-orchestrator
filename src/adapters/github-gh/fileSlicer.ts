@@ -1,4 +1,5 @@
 import { isUtf8 } from "node:buffer";
+import { sourceLines } from "../../core/citations/verifyCitations.js";
 import type { FileEvidence, FileReadRequest } from "../../core/ports/EvidenceProvider.js";
 
 type FileView = Omit<FileEvidence, "provider" | "repo" | "path" | "ref" | "resolvedRevision" | "url">;
@@ -50,9 +51,11 @@ export function sliceFile(bytes: Buffer, input: FileReadRequest): FileView {
     || input.startLine !== undefined || input.endLine !== undefined;
   if (!hasSelection) return renderView(text, byteLength, input.maxBytes);
 
-  const lines = text.replaceAll("\r\n", "\n").split("\n");
+  const lines = sourceLines(text);
   let windows: LineRange[];
-  if (input.ranges !== undefined) {
+  if (lines.length === 0) {
+    windows = [];
+  } else if (input.ranges !== undefined) {
     windows = mergeRanges(input.ranges.map(({ startLine, endLine }) => ({
       startLine: integer(startLine, 1, 1),
       endLine: Math.min(lines.length, integer(endLine, lines.length, 1)),
@@ -129,13 +132,12 @@ function renderView(
     content = bytes.toString("utf8", 0, end);
     notice = "The file view was limited by the requested byte budget.";
   }
-  let lineCount = 1;
-  for (let index = content.indexOf("\n"); index !== -1; index = content.indexOf("\n", index + 1)) lineCount += 1;
+  const lineCount = sourceLines(content).length;
   return {
     byteLength, content, readStatus: notice ? "partial" : "complete", truncationNotice: notice,
-    ...(firstLine === undefined ? {} : {
+    ...(firstLine !== undefined && lineCount > 0 ? {
       startLine: firstLine, endLine: firstLine + lineCount - 1, offsetStart: firstLine - 1, offsetSemantics: "line",
-    }),
+    } : {}),
   };
 }
 
@@ -147,7 +149,7 @@ function outline(text: string, path: string): NonNullable<FileEvidence["symbols"
     : /^\s*(?:(?:export|default|declare|abstract|async)\s+)*(function|class|interface|type)\s*\*?\s+([\p{ID_Start}_$][\p{ID_Continue}$]*)/u;
   const exportedConst = /^\s*export\s+(?:declare\s+)?(const)\s+([\p{ID_Start}_$][\p{ID_Continue}$]*)/u;
   const symbols: NonNullable<FileEvidence["symbols"]> = [];
-  for (const [index, line] of text.split("\n").entries()) {
+  for (const [index, line] of sourceLines(text).entries()) {
     const match = declaration.exec(line) ?? (python ? null : exportedConst.exec(line));
     if (match?.[1] && match[2]) symbols.push({ kind: match[1] === "def" ? "function" : match[1], name: match[2], line: index + 1 });
   }

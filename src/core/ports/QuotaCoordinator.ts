@@ -19,6 +19,7 @@ export interface QuotaSnapshot {
 
 export interface RateLimitHeaderUpdate extends QuotaSnapshot {
   readonly retryAfterMs?: number;
+  readonly secondary?: boolean;
 }
 
 export interface QuotaCoordinator {

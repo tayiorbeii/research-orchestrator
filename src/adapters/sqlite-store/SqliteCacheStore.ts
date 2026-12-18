@@ -10,6 +10,8 @@ import {
   type HttpValidatorRecord,
   type PublicBlobRecord,
   type SearchCacheEntry,
+  type SearchCacheGetOptions,
+  type SearchCachePutOptions,
 } from "../../core/ports/CacheStore.js";
 import type { QuotaResource } from "../../core/ports/QuotaCoordinator.js";
 import { scopedResearchDb, sqliteEffect, withImmediateTransaction, type ResearchDb, type ResearchDbOptions } from "./db.js";
@@ -32,7 +34,7 @@ export interface SqliteCacheClearOptions extends CacheClearOptions {
   readonly includeQuota?: boolean;
 }
 
-export interface SqliteSearchOptions {
+export interface SqliteSearchOptions extends SearchCachePutOptions {
   readonly resource?: QuotaResource;
   readonly rawQueries?: readonly string[];
   readonly repoIsPrivate?: boolean;
@@ -62,6 +64,7 @@ interface BlobWrite {
 
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const CAS_DIGEST = /^[a-f0-9]{64}$/;
+const STALE_SEARCH_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 function safeHeader(value: string | undefined, scrubText = redactCacheText): string | null {
   return value === undefined ? null : scrubText(value);
@@ -88,7 +91,7 @@ export class SqliteCacheStore implements CacheStore {
     this.scope = hashAuthScope(options.authScopeHash ?? "gh:github.com:anon");
   }
 
-  getSearch(key: string): Effect.Effect<SearchCacheEntry | undefined, Error> {
+  getSearch(key: string, options: SearchCacheGetOptions = {}): Effect.Effect<SearchCacheEntry | undefined, Error> {
     return sqliteEffect(() => {
       if (this.privacyPolicy === "disabled") return;
       const cacheKey = this.searchKey(key);
@@ -97,14 +100,15 @@ export class SqliteCacheStore implements CacheStore {
         SELECT expires_at_ms, etag, last_modified, payload_json FROM search_cache WHERE cache_key = ?
       `).get(cacheKey);
       if (!row) return;
+      const expiresAt = row.expires_at_ms as number;
       const now = this.now();
-      if ((row.expires_at_ms as number) <= now) {
+      if (expiresAt <= now && (!options.allowStale || expiresAt + STALE_SEARCH_RETENTION_MS <= now)) {
         db.prepare("DELETE FROM search_cache WHERE cache_key = ? AND expires_at_ms <= ?").run(cacheKey, now);
         return;
       }
       return {
         value: JSON.parse(row.payload_json as string),
-        expiresAt: row.expires_at_ms as number,
+        expiresAt,
         validators: row.etag || row.last_modified ? this.validators(row) : undefined,
       };
     });
@@ -159,11 +163,11 @@ export class SqliteCacheStore implements CacheStore {
   getPublicBlob(repo: string, sha: string): Effect.Effect<PublicBlobRecord | undefined, Error> {
     return sqliteEffect(() => {
       if (this.privacyPolicy === "disabled" || !this.persistPublicShaBlobs || !isImmutableSha(sha)) return;
-      const row = this.handle.db.prepare("SELECT blob_sha256, repo_is_private FROM public_blobs WHERE repo = ? AND sha = ?")
+      const row = this.handle.db.prepare("SELECT blob_sha256, repo_is_private, redacted FROM public_blobs WHERE repo = ? AND sha = ?")
         .get(redactCacheText(repo), sha.toLowerCase());
       if (typeof row?.blob_sha256 !== "string" || !CAS_DIGEST.test(row.blob_sha256) || !this.canPersist(row.repo_is_private === 1)) return;
       try {
-        return { repo, sha, bytes: readFileSync(this.blobPath(row.blob_sha256)) };
+        return { repo, sha, bytes: readFileSync(this.blobPath(row.blob_sha256)), redacted: row.redacted === 1 };
       } catch (error) {
         if (!missingFile(error)) throw error;
       }

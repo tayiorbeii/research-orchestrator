@@ -3,10 +3,19 @@ import { ResearchError } from "../../core/errors.js";
 const PROTOCOL_VERSION = "2025-03-26";
 
 export type DeepWikiReadTool = "read_wiki_structure" | "read_wiki_contents";
+export type DeepWikiRepoVisibility = "public" | "private" | "unknown";
 
 export interface DeepWikiMcpClientOptions {
   endpoint?: string;
   timeoutMs?: number;
+  allowPrivate?: boolean;
+  getVisibility?: (repoName: string) => DeepWikiRepoVisibility | Promise<DeepWikiRepoVisibility>;
+}
+
+export interface DeepWikiCallToolArgs {
+  repoName: string;
+  visibility?: DeepWikiRepoVisibility;
+  private?: boolean;
 }
 
 function unavailable(message: string): ResearchError {
@@ -28,16 +37,31 @@ function repliesTo(value: unknown, id: number): value is Record<string, unknown>
     (Object.hasOwn(value, "result") || Object.hasOwn(value, "error"));
 }
 
+function findReply(value: unknown, id: number): Record<string, unknown> | undefined {
+  if (Array.isArray(value)) return value.find((entry: unknown) => repliesTo(entry, id));
+  return repliesTo(value, id) ? value : undefined;
+}
+
 async function readSse(response: Response, id: number): Promise<Record<string, unknown> | undefined> {
   const reader = response.body?.getReader();
   if (!reader) return;
   const decoder = new TextDecoder();
   let buffer = "";
   let data: string[] = [];
+  const flushEvent = () => {
+    if (data.length === 0) return undefined;
+    const raw = data.join("\n");
+    data = [];
+    return findReply(JSON.parse(raw) as unknown, id);
+  };
   try {
     while (true) {
       const chunk = await reader.read();
-      if (chunk.done) return;
+      if (chunk.done) {
+        const trailing = (buffer + decoder.decode()).replace(/\r$/, "");
+        if (trailing.startsWith("data:")) data.push(trailing.slice(5).replace(/^ /, ""));
+        return flushEvent();
+      }
       buffer += decoder.decode(chunk.value, { stream: true });
       let newline: number;
       while ((newline = buffer.indexOf("\n")) !== -1) {
@@ -45,9 +69,8 @@ async function readSse(response: Response, id: number): Promise<Record<string, u
         buffer = buffer.slice(newline + 1);
         if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
         if (line !== "" || data.length === 0) continue;
-        const message: unknown = JSON.parse(data.join("\n"));
-        data = [];
-        if (repliesTo(message, id)) return message;
+        const matched = flushEvent();
+        if (matched) return matched;
       }
     }
   } finally {
@@ -58,6 +81,8 @@ async function readSse(response: Response, id: number): Promise<Record<string, u
 export class DeepWikiMcpClient {
   private readonly endpoint: string;
   private readonly timeoutMs: number;
+  private readonly allowPrivate: boolean;
+  private readonly getVisibility?: (repoName: string) => DeepWikiRepoVisibility | Promise<DeepWikiRepoVisibility>;
   private nextId = 0;
   private sessionId?: string;
   private initialization?: Promise<void>;
@@ -66,6 +91,8 @@ export class DeepWikiMcpClient {
   constructor(options: DeepWikiMcpClientOptions = {}) {
     this.endpoint = options.endpoint ?? "https://mcp.deepwiki.com/mcp";
     this.timeoutMs = options.timeoutMs ?? 15_000;
+    this.allowPrivate = options.allowPrivate ?? false;
+    this.getVisibility = options.getVisibility;
   }
 
   private headers(): Record<string, string> {
@@ -75,6 +102,27 @@ export class DeepWikiMcpClient {
       "MCP-Protocol-Version": PROTOCOL_VERSION,
       ...(this.sessionId ? { "Mcp-Session-Id": this.sessionId } : {}),
     };
+  }
+
+  private async checkRepoAccess(args: DeepWikiCallToolArgs): Promise<void> {
+    if (!/^[\w.-]+\/[\w.-]+$/.test(args.repoName) || args.repoName.split("/").some((part) => part === "." || part === "..")) {
+      throw new ResearchError("access_denied", "DeepWiki requires a GitHub owner/name repository identifier.");
+    }
+    const reported: DeepWikiRepoVisibility = args.private === true
+      ? "private"
+      : args.visibility ?? (args.private === false ? "public" : "unknown");
+    const visibility: DeepWikiRepoVisibility = reported === "private"
+      ? "private"
+      : this.getVisibility
+        ? await this.getVisibility(args.repoName)
+        : reported;
+    if (visibility === "public" || (visibility === "private" && this.allowPrivate)) return;
+    throw new ResearchError(
+      "access_denied",
+      visibility === "private"
+        ? "DeepWiki access to private repositories requires explicit opt-in."
+        : "DeepWiki requires a confirmed public repository.",
+    );
   }
 
   private async post(method: string, params?: object, notification = false): Promise<unknown> {
@@ -98,15 +146,15 @@ export class DeepWikiMcpClient {
       }
 
       const mediaType = response.headers.get("Content-Type")?.split(";")[0]?.trim().toLowerCase();
-      let reply: unknown;
-      if (mediaType === "text/event-stream") reply = await readSse(response, id);
-      else if (mediaType === "application/json") reply = await response.json();
+      let rawReply: unknown;
+      if (mediaType === "text/event-stream") rawReply = await readSse(response, id);
+      else if (mediaType === "application/json") rawReply = await response.json();
       else {
         void response.body?.cancel().catch(() => undefined);
         throw unavailable(`DeepWiki MCP returned an unsupported response type for ${method}.`);
       }
-      if (Array.isArray(reply)) reply = reply.find((entry: unknown) => repliesTo(entry, id));
-      if (!repliesTo(reply, id)) throw unavailable(`DeepWiki MCP returned no matching reply for ${method}.`);
+      const reply = findReply(rawReply, id);
+      if (!reply) throw unavailable(`DeepWiki MCP returned no matching reply for ${method}.`);
       if (Object.hasOwn(reply, "error")) {
         const code = isRecord(reply.error) && typeof reply.error.code === "number" ? ` ${reply.error.code}` : "";
         throw unavailable(`DeepWiki MCP JSON-RPC error${code} for ${method}.`);
@@ -120,24 +168,40 @@ export class DeepWikiMcpClient {
   }
 
   private async initialize(): Promise<void> {
-    const result = await this.post("initialize", {
-      protocolVersion: PROTOCOL_VERSION,
-      capabilities: {},
-      clientInfo: { name: "research-orchestrator", version: "0.1.0" },
-    });
-    if (!isRecord(result) || result.protocolVersion !== PROTOCOL_VERSION) {
-      throw unavailable(`DeepWiki MCP did not negotiate protocol ${PROTOCOL_VERSION}.`);
+    try {
+      const result = await this.post("initialize", {
+        protocolVersion: PROTOCOL_VERSION,
+        capabilities: {},
+        clientInfo: { name: "research-orchestrator", version: "0.1.0" },
+      });
+      if (!isRecord(result) || result.protocolVersion !== PROTOCOL_VERSION) {
+        throw unavailable(`DeepWiki MCP did not negotiate protocol ${PROTOCOL_VERSION}.`);
+      }
+      await this.post("notifications/initialized", undefined, true);
+    } catch (error) {
+      this.sessionId = undefined;
+      throw error;
     }
-    await this.post("notifications/initialized", undefined, true);
   }
 
-  async callTool(name: DeepWikiReadTool, args: { repoName: string }): Promise<unknown> {
+  private ensureInitialized(force = false): Promise<void> {
+    if (force || !this.initialization) {
+      const pending = this.initialize().catch((error) => {
+        if (this.initialization === pending) this.initialization = undefined;
+        throw error;
+      });
+      this.initialization = pending;
+    }
+    return this.initialization;
+  }
+
+  async callTool(name: DeepWikiReadTool, args: DeepWikiCallToolArgs): Promise<unknown> {
     if (name !== "read_wiki_structure" && name !== "read_wiki_contents") {
       throw new ResearchError("access_denied", "DeepWiki MCP permits only wiki structure and contents reads.");
     }
     if (this.closing) throw unavailable("DeepWiki MCP client is closed.");
-    this.initialization ??= this.initialize();
-    await this.initialization;
+    await this.checkRepoAccess(args);
+    await this.ensureInitialized();
     const session = this.sessionId;
     const params = { name, arguments: { repoName: args.repoName } };
     let result: unknown;
@@ -147,9 +211,10 @@ export class DeepWikiMcpClient {
       if (!session || this.closing || !(error instanceof DeepWikiHttpError) || error.status !== 404) throw error;
       if (this.sessionId === session) {
         this.sessionId = undefined;
-        this.initialization = this.initialize();
+        await this.ensureInitialized(true);
+      } else {
+        await this.ensureInitialized();
       }
-      await this.initialization;
       result = await this.post("tools/call", params);
     }
     if (isRecord(result) && result.isError === true) {

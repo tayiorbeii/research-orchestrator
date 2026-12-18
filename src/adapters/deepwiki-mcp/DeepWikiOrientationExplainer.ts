@@ -8,14 +8,18 @@ import {
   type ExplainOutput,
   type RepoExplainer,
 } from "../../core/ports/RepoExplainer.js";
-import { DeepWikiMcpClient, type DeepWikiMcpClientOptions } from "./DeepWikiMcpClient.js";
+import {
+  DeepWikiMcpClient,
+  type DeepWikiCallToolArgs,
+  type DeepWikiMcpClientOptions,
+  type DeepWikiRepoVisibility,
+} from "./DeepWikiMcpClient.js";
 
-type Visibility = "public" | "private" | "unknown";
-export type DeepWikiRepoRef = RepoRef & { visibility?: Visibility; private?: boolean };
+export type DeepWikiRepoRef = RepoRef & { visibility?: DeepWikiRepoVisibility; private?: boolean };
 
-export interface DeepWikiOrientationOptions extends DeepWikiMcpClientOptions {
+export interface DeepWikiOrientationOptions extends Omit<DeepWikiMcpClientOptions, "getVisibility"> {
   allowPrivate?: boolean;
-  getVisibility?: (repo: RepoRef) => Visibility | Promise<Visibility>;
+  getVisibility?: (repo: RepoRef) => DeepWikiRepoVisibility | Promise<DeepWikiRepoVisibility>;
   now?: () => Date;
 }
 
@@ -93,25 +97,30 @@ function excerptForQuestion(question: string, sections: ReturnType<typeof wikiSe
 export class DeepWikiOrientationExplainer implements RepoExplainer {
   constructor(private readonly options: DeepWikiOrientationOptions = {}) {}
 
-  private async checkAccess(repo: DeepWikiRepoRef): Promise<void> {
-    if (!/^[\w.-]+\/[\w.-]+$/.test(repo.repo) || repo.repo.split("/").some((part) => part === "." || part === "..")) {
-      throw new ResearchError("access_denied", "DeepWiki requires a GitHub owner/name repository identifier.");
-    }
-    const reported = repo.private === true ? "private" : repo.visibility ?? (repo.private === false ? "public" : "unknown");
-    const classified = reported === "private" ? reported : await this.options.getVisibility?.(repo);
-    const visibility = classified && classified !== "unknown" ? classified : reported;
-    if (visibility === "public" || (visibility === "private" && this.options.allowPrivate)) return;
-    throw new ResearchError("access_denied", visibility === "private"
-      ? "DeepWiki access to private repositories requires explicit opt-in."
-      : "DeepWiki requires a confirmed public repository.");
+  private clientFor(repo: DeepWikiRepoRef): { client: DeepWikiMcpClient; args: DeepWikiCallToolArgs } {
+    let checked: Promise<DeepWikiRepoVisibility> | undefined;
+    const getVisibility = this.options.getVisibility;
+    return {
+      client: new DeepWikiMcpClient({
+        endpoint: this.options.endpoint,
+        timeoutMs: this.options.timeoutMs,
+        allowPrivate: this.options.allowPrivate,
+        getVisibility: getVisibility
+          ? (repoName) => {
+              checked ??= Promise.resolve(getVisibility(repoName === repo.repo ? repo : { repo: repoName }));
+              return checked;
+            }
+          : undefined,
+      }),
+      args: { repoName: repo.repo, visibility: repo.visibility, private: repo.private },
+    };
   }
 
   async canExplain(repo: DeepWikiRepoRef): Promise<CapabilityResult> {
     try {
-      await this.checkAccess(repo);
-      const client = new DeepWikiMcpClient(this.options);
+      const { client, args } = this.clientFor(repo);
       try {
-        const structure = textBlocks(await client.callTool("read_wiki_structure", { repoName: repo.repo }));
+        const structure = textBlocks(await client.callTool("read_wiki_structure", args));
         return structure.length
           ? { provider: "deepwiki", available: true, indexed: true }
           : { provider: "deepwiki", available: false, indexed: false, reason: "DeepWiki returned no wiki structure." };
@@ -125,9 +134,7 @@ export class DeepWikiOrientationExplainer implements RepoExplainer {
   }
 
   async explain(input: ExplainInput & { repo: DeepWikiRepoRef }): Promise<DeepWikiOrientationOutput> {
-    await this.checkAccess(input.repo);
-    const client = new DeepWikiMcpClient(this.options);
-    const args = { repoName: input.repo.repo };
+    const { client, args } = this.clientFor(input.repo);
     try {
       const structure = textBlocks(await client.callTool("read_wiki_structure", args));
       const contents = textBlocks(await client.callTool("read_wiki_contents", args));

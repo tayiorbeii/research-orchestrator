@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect } from "effect";
@@ -7,12 +7,19 @@ import {
   createGhRunner,
   decodeHttpBody,
   GhGitHubEvidenceProvider,
+  GhRunnerError,
   makeGhEvidenceProviderLayer,
   parseHttpFrame,
   sliceFile,
   type GhCommandResult,
   type GhCommandRunner,
 } from "../src/adapters/github-gh/index.js";
+import {
+  CachedEvidenceProvider,
+  openResearchDb,
+  SqliteCacheStore,
+  SqliteQuotaCoordinator,
+} from "../src/adapters/sqlite-store/index.js";
 import type { CacheStore, SearchCacheEntry } from "../src/core/ports/CacheStore.js";
 import { EvidenceProviderPort } from "../src/core/ports/EvidenceProvider.js";
 import type { QuotaCoordinator, QuotaResource, RateLimitHeaderUpdate } from "../src/core/ports/QuotaCoordinator.js";
@@ -158,10 +165,11 @@ describe("gh process runner", () => {
         "  fail) printf 'account sample-login echoed query sample-query and sample-secret' >&2; exit 1 ;;",
         "  discard) printf 'account sample-login'; printf 'account sample-login' >&2 ;;",
         "  slow) exec sleep 30 ;;",
+        "  grandchild) (sleep 30) & exec sleep 30 ;;",
         "esac", "",
       ].join("\n"), { mode: 0o755 });
       vi.stubEnv("PATH", directory + ":" + process.env.PATH);
-      const runner = createGhRunner({ timeoutMs: 2_000 });
+      const runner = createGhRunner({ timeoutMs: 2_000, killGraceMs: 20 });
       const large = await runner.run(["large"]);
       expect(large.stdout.length).toBe(2 * 1024 * 1024);
       await expect(createGhRunner({ maxStdoutBytes: 1_500_000 }).run(["large"])).rejects.toMatchObject({ reason: "stdout_limit" });
@@ -173,6 +181,9 @@ describe("gh process runner", () => {
         exitCode: 0, stdout: Buffer.alloc(0), stderrDiagnostic: undefined,
       });
       await expect(runner.run(["slow"], { timeoutMs: 20 })).rejects.toMatchObject({ reason: "timeout" });
+      const started = Date.now();
+      await expect(runner.run(["grandchild"], { timeoutMs: 20 })).rejects.toMatchObject({ reason: "timeout" });
+      expect(Date.now() - started).toBeLessThan(2_000);
       const controller = new AbortController();
       const running = runner.run(["slow"], { signal: controller.signal });
       controller.abort();
@@ -232,10 +243,22 @@ describe("provider auth, search, cache, and quota", () => {
     expect(results[0]).toMatchObject({ path: "src/file.ts", snippet: "first match\nsecond line\n…\nanother match", truncated: true });
     expect(results[0]).not.toHaveProperty("line");
     expect(reserve.mock.calls).toEqual([["code_search", 1], ["code_search", 1]]);
-    expect(release).toHaveBeenCalledTimes(2);
+    expect(release).not.toHaveBeenCalled();
     expect(updateFromHeaders).toHaveBeenCalledWith({
       resource: "code_search", limit: 10, remaining: 9, resetsAt: 120_000, retryAfterMs: undefined,
     });
+  });
+
+  it("releases quota reservations only for pre-spawn failures", async () => {
+    const { quota, release } = makeQuota();
+    const runner: GhCommandRunner = {
+      run: vi.fn(async () => {
+        throw new GhRunnerError("launch", "missing binary", true);
+      }),
+    };
+    await expect(new GhGitHubEvidenceProvider({ runner, quota }).searchCode([probe("id", "needle")]))
+      .rejects.toMatchObject({ code: "provider_not_configured" });
+    expect(release).toHaveBeenCalledOnce();
   });
 
   it("reuses fresh public search records and revalidates an expired entry on exit-1 304", async () => {
@@ -294,7 +317,80 @@ describe("provider auth, search, cache, and quota", () => {
     const { quota, release } = makeQuota();
     await expect(new GhGitHubEvidenceProvider({ runner, quota, now: () => new Date(1_000) }).searchCode([probe("id", "needle")]))
       .rejects.toMatchObject({ code: "rate_limited", resetsAt: 120_000, retryAfterMs });
-    expect(release).toHaveBeenCalledOnce();
+    expect(release).not.toHaveBeenCalled();
+  });
+
+  it("classifies secondary 403 bodies and headerless 429 responses with bounded fallback cooldowns", async () => {
+    const { runner } = fixture(
+      json({ message: "You have exceeded a secondary rate limit." }, { "X-Ratelimit-Remaining": "9", "X-Ratelimit-Reset": "3600" }, "403 Forbidden", 1),
+      json({ message: "Too many requests" }, {}, "429 Too Many Requests", 1),
+    );
+    const { quota, updateFromHeaders } = makeQuota();
+    const provider = new GhGitHubEvidenceProvider({ runner, quota, secondaryCooldownMs: 45_000, now: () => new Date(1_000) });
+    await expect(provider.searchCode([probe("sec-403", "needle")]))
+      .rejects.toMatchObject({ code: "rate_limited", retryAfterMs: 45_000 });
+    await expect(provider.searchCode([probe("sec-429", "needle2")]))
+      .rejects.toMatchObject({ code: "rate_limited", retryAfterMs: 45_000 });
+    expect(updateFromHeaders).toHaveBeenNthCalledWith(1, expect.objectContaining({ secondary: true, retryAfterMs: 45_000, remaining: 9 }));
+    expect(updateFromHeaders).toHaveBeenNthCalledWith(2, expect.objectContaining({ secondary: true, retryAfterMs: 45_000 }));
+  });
+
+  it("enforces SQLite sliding window, public-only privacy, query redaction, and stale ETag revalidation end to end", async () => {
+    const root = mkdtempSync(join(tmpdir(), "github-gh-sqlite-"));
+    const handle = openResearchDb({ rootDir: root });
+    try {
+      let now = 1_800_000_000_000;
+      const cache = new SqliteCacheStore(handle, { now: () => now });
+      const quota = new SqliteQuotaCoordinator(handle, { now: () => now });
+      const secretPhrase = "ultra secret phrase";
+      const qualified = `"${secretPhrase}" repo:${REPO}`;
+      const etag = `"tag-${secretPhrase}"`;
+
+      const { runner } = fixture(
+        // 1. Private search hit: must never reach SQLite
+        json({ items: [{ repository: { full_name: "private/repo", private: true }, path: "secret.ts" }] }),
+        // 2. Public qualified search hit echoing secret phrase in fragment & ETag
+        json({
+          items: [{
+            repository: { full_name: REPO, private: false }, path: "src/index.ts",
+            text_matches: [{ property: "content", fragment: `contains ${secretPhrase}` }],
+          }],
+        }, { Etag: etag }),
+        // 3. Revalidation after 300s via exit-1 304
+        { ...NOT_MODIFIED, stdout: Buffer.from(`HTTP/2.0 304 Not Modified\r\nEtag: ${etag}\r\n\r\n`) },
+        // 4..12. Remaining 9 uncached headerless code searches succeed (1+9=10 in window); next blocks
+        ...Array.from({ length: 10 }, (_, idx) => json({
+          items: [{ repository: { full_name: REPO, private: false }, path: `src/f${idx}.ts` }],
+        })),
+      );
+
+      const provider = new GhGitHubEvidenceProvider({ runner, cache, quota, now: () => new Date(now) });
+      const wrapped = new CachedEvidenceProvider(provider, cache, quota);
+
+      const privateHits = await wrapped.searchCode([probe("priv", "private-needle")]);
+      expect(privateHits[0]).toMatchObject({ repo: "private/repo", visibility: "private" });
+      expect(handle.db.prepare("SELECT * FROM search_cache").all()).toHaveLength(0);
+
+      const pubHits = await wrapped.searchCode([probe("pub", qualified)]);
+      expect(pubHits[0]).toMatchObject({ repo: REPO, visibility: "public" });
+      handle.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+      expect(readFileSync(handle.dbPath).includes(secretPhrase)).toBe(false);
+
+      now += 300_001;
+      // Direct GhGitHubEvidenceProvider revalidates stale entry using preserved ETag and charges only 1 unit
+      const revalidated = await provider.searchCode([probe("pub", qualified)]);
+      expect(revalidated[0]).toMatchObject({ repo: REPO, path: "src/index.ts" });
+
+      // Total dispatched in the current 60s window: 1 (304) + 9 = 10 out of 10-per-minute window
+      for (let i = 0; i < 9; i += 1) {
+        await wrapped.searchCode([probe(`q-${i}`, `term-${i}`)]);
+      }
+      await expect(wrapped.searchCode([probe("q-overflow", "overflow-term")]))
+        .rejects.toMatchObject({ code: "rate_limited" });
+    } finally {
+      handle.close();
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("honors denied reservations before starting gh", async () => {
@@ -322,6 +418,21 @@ describe("commit-pinned trees and files", () => {
     expect(await provider.getRepoTree({ repo: REPO })).toMatchObject({ sha: COMMIT, paths: ["src/index.ts"], truncated: false });
     expect(endpoints()).toEqual([ROOT, `${ROOT}/commits/release%2Fmain`, `${ROOT}/git/trees/${COMMIT}?recursive=1`]);
     expect(run.mock.calls[1]?.[0]).toContain("Accept: application/vnd.github.sha");
+  });
+
+  it("expires memoized mutable branches after mutableRefTtlMs", async () => {
+    let now = 10_000;
+    const secondSha = "d".repeat(40);
+    const { runner } = fixture(
+      frame(COMMIT + "\n", { "Content-Type": "application/vnd.github.sha" }),
+      frame(secondSha + "\n", { "Content-Type": "application/vnd.github.sha" }),
+    );
+    const provider = new GhGitHubEvidenceProvider({ runner, mutableRefTtlMs: 5_000, now: () => new Date(now) });
+    expect(await provider.resolveRevision({ repo: REPO, ref: "main" })).toMatchObject({ sha: COMMIT });
+    now += 4_999;
+    expect(await provider.resolveRevision({ repo: REPO, ref: "main" })).toMatchObject({ sha: COMMIT });
+    now += 2;
+    expect(await provider.resolveRevision({ repo: REPO, ref: "main" })).toMatchObject({ sha: secondSha });
   });
 
   it("walks nonrecursive trees and reports incomplete traversal at the request cap", async () => {
@@ -468,6 +579,8 @@ describe("commit-pinned trees and files", () => {
     expect(sliceFile(bytes, { ...python, view: "symbols" }).symbols).toEqual([{ name: "target", kind: "function", line: 6 }]);
     expect(sliceFile(Buffer.from("éa"), { ...input, maxBytes: 1 })).toMatchObject({ content: "", readStatus: "partial", byteLength: 3 });
     expect(sliceFile(bytes, { ...python, matchString: "absent" })).toMatchObject({ readStatus: "unavailable" });
+    expect(sliceFile(Buffer.from("one\n"), input)).toMatchObject({ content: "one\n", startLine: 1, endLine: 1, readStatus: "complete" });
+    expect(sliceFile(Buffer.from("one\n"), { ...input, startLine: 2, endLine: 2 })).toMatchObject({ readStatus: "unavailable" });
   });
 });
 
@@ -518,18 +631,43 @@ describe("pull request GraphQL and REST routes", () => {
       response, json(restPr),
       json([first], { Link: '<https://example.com/ignored>; rel="next", <https://example.com/ignored>; rel="last"' }),
       json([second]),
+      json(restPr),
     );
     const result = await new GhGitHubEvidenceProvider({ runner }).getPullRequest({ repo: REPO, number: 5 });
     expect(result).toMatchObject({
       baseSha: COMMIT, headSha: TREE,
       files: [{ path: first.filename, patch: first.patch }, { path: second.filename, previousPath: second.previous_filename }],
     });
-    expect(endpoints()).toEqual(["graphql", `${ROOT}/pulls/5`, `${ROOT}/pulls/5/files`, `${ROOT}/pulls/5/files`]);
+    expect(endpoints()).toEqual(["graphql", `${ROOT}/pulls/5`, `${ROOT}/pulls/5/files`, `${ROOT}/pulls/5/files`, `${ROOT}/pulls/5`]);
     expect(run.mock.calls[3]?.[0]).toContain("page=2");
   });
 
+  it("retries once when REST pull request SHAs move mid-pagination and fails if they move again", async () => {
+    const updatedHead = "e".repeat(40);
+    const movedRestPr = { ...restPr, head: { ref: "feature", sha: updatedHead } };
+    const { runner } = fixture(
+      graphPr([], false),
+      json(restPr),
+      json([first, second]),
+      json(movedRestPr),
+      json(movedRestPr),
+      json([first, second]),
+      json(movedRestPr),
+    );
+    const retried = await new GhGitHubEvidenceProvider({ runner }).getPullRequest({ repo: REPO, number: 5 });
+    expect(retried.headSha).toBe(updatedHead);
+
+    const unstable = fixture(
+      graphPr([], false),
+      json(restPr), json([first, second]), json(movedRestPr),
+      json(movedRestPr), json([first, second]), json({ ...restPr, head: { ref: "feature", sha: "f".repeat(40) } }),
+    );
+    await expect(new GhGitHubEvidenceProvider({ runner: unstable.runner }).getPullRequest({ repo: REPO, number: 5 }))
+      .rejects.toMatchObject({ code: "incomplete_results" });
+  });
+
   it("does not claim complete files when even REST returns fewer changes than GitHub reports", async () => {
-    const { runner } = fixture(graphPr([], false), json(restPr), json([first]));
+    const { runner } = fixture(graphPr([], false), json(restPr), json([first]), json(restPr));
     await expect(new GhGitHubEvidenceProvider({ runner }).getPullRequest({ repo: REPO, number: 5 }))
       .rejects.toMatchObject({ code: "incomplete_results" });
   });

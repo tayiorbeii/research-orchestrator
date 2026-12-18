@@ -10,7 +10,7 @@ import {
 import { indexAstFile } from "./astIndex.js";
 import { codeIntelEffect } from "./materializer.js";
 import { mapRepo, type RepoMapOptions } from "./repoMap.js";
-import { readRepoFile } from "./sourceFiles.js";
+import { readCommitFileSnapshot } from "./sourceFiles.js";
 import { tsCallHierarchy } from "./tsCallHierarchy.js";
 
 export class DefaultCodeIndex implements CodeIndex {
@@ -34,10 +34,8 @@ export class DefaultCodeIndex implements CodeIndex {
       if (anchor.ref.toLowerCase() !== repo.revision.toLowerCase()) {
         return { verified: false, reason: "Snapshot SHA does not match the citation." };
       }
-      const content = await readRepoFile(repo, anchor.path).catch(() => undefined);
-      const snapshots = new Map(content === undefined ? [] : [[anchor.path, {
-        path: anchor.path, repo: repo.repo, sha: repo.revision, content,
-      }]]);
+      const snapshot = await readCommitFileSnapshot(repo, anchor.path).catch(() => undefined);
+      const snapshots = new Map(snapshot === undefined ? [] : [[anchor.path, snapshot]]);
       const result = verifyAnchor(anchor, snapshots);
       return result.verified ? { verified: true } : { verified: false, reason: result.mismatchReason ?? "Citation verification failed." };
     });
@@ -54,5 +52,6 @@ export { makeRepoMaterializerLayer, materializePinnedRepo, tarballArchiveWarning
 export type { MaterializerOptions, MaterializerRepoRef, PinnedRepo } from "./materializer.js";
 export { mapRepo } from "./repoMap.js";
 export type { RankedRepoMapResult, RepoMapOptions } from "./repoMap.js";
+export { readCommitFileSnapshot } from "./sourceFiles.js";
 export { tsCallHierarchy } from "./tsCallHierarchy.js";
 export type { CallHierarchyResult, ResolvedCallEdge } from "./tsCallHierarchy.js";

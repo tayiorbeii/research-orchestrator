@@ -184,7 +184,15 @@ export async function indexAstSources(sources: ReadonlyMap<string, string>): Pro
   const files: IndexedAstFile[] = [];
   const paths = [...sources.keys()];
   for (let offset = 0; offset < paths.length; offset += 16) {
-    files.push(...await Promise.all(paths.slice(offset, offset + 16).map((path) => indexAstSource(path, sources.get(path)!))));
+    files.push(
+      ...(await Promise.all(
+        paths.slice(offset, offset + 16).map((path) =>
+          indexAstSource(path, sources.get(path)!).catch(
+            (): IndexedAstFile => ({ path, symbols: [], imports: [], callSites: [], identifiers: [] }),
+          ),
+        ),
+      )),
+    );
   }
   return files;
 }

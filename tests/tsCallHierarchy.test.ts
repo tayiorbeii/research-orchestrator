@@ -2,7 +2,7 @@ import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Effect } from "effect";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { hashSourceExcerpt } from "../src/core/citations/verifyCitations.js";
 import { DefaultCodeIndex, materializePinnedRepo, tsCallHierarchy } from "../src/adapters/code-intel/index.js";
 
@@ -94,5 +94,25 @@ describe("TypeScript semantic call hierarchy", () => {
       callee: expect.objectContaining({ name: "execute", path: "worker.ts" }),
       callSiteLines: [3], resolutionTier: "tier2a_ts_semantic",
     })]);
+  });
+
+  it("ignores oversized unrelated JSON files and missing python3 when extracting TS edges", async () => {
+    await write("worker.ts", "export function work() { return 1; }");
+    await write("app.ts", 'import { work } from "./worker.js";\nexport const run = () => work();');
+    await write("package-lock.json", " ".repeat(4 * 1024 * 1024 + 64));
+    await write("tools/helper.py", "def helper():\n    return 1\n\ndef caller():\n    return helper()");
+    const emptyBin = await mkdtemp(join(tmpdir(), "empty-python-bin-"));
+    try {
+      vi.stubEnv("PATH", emptyBin);
+      const graph = await tsCallHierarchy(await repo());
+      expect(graph.edges).toEqual([expect.objectContaining({
+        caller: expect.objectContaining({ path: "app.ts", name: "run" }),
+        callee: expect.objectContaining({ path: "worker.ts", name: "work" }),
+        callSiteLines: [2], resolutionTier: "tier2a_ts_semantic",
+      })]);
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(emptyBin, { recursive: true, force: true });
+    }
   });
 });

@@ -23,6 +23,7 @@ export interface NormalizedSearchResult {
   probeId: string;
   snippet?: string;
   truncated?: boolean;
+  visibility?: "public" | "private" | "internal";
   raw?: unknown;
 }
 
@@ -39,6 +40,7 @@ export interface RepoSearchResult {
   stars?: number;
   archived?: boolean;
   pushedAt?: string;
+  visibility?: "public" | "private" | "internal";
 }
 
 export interface RepoMetadata {
@@ -50,6 +52,7 @@ export interface RepoMetadata {
   archived?: boolean;
   stars?: number;
   pushedAt?: string;
+  visibility?: "public" | "private" | "internal";
 }
 
 export type RevisionResolution =

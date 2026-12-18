@@ -1,7 +1,7 @@
 import { posix } from "node:path";
 import type { MaterializedRepo, RepoMapResult } from "../../core/ports/CodeIndex.js";
 import { indexAstSources, type IndexedAstFile } from "./astIndex.js";
-import { readRepoSources } from "./sourceFiles.js";
+import { isSourcePath, readRepoSources } from "./sourceFiles.js";
 
 export interface RepoMapOptions {
   focusPaths?: readonly string[];
@@ -117,7 +117,7 @@ function pageRank(graph: Map<string, Map<string, number>>, weights: Map<string, 
 }
 
 export async function mapRepo(repo: MaterializedRepo, options: RepoMapOptions = {}): Promise<RankedRepoMapResult> {
-  const files = await indexAstSources(await readRepoSources(repo));
+  const files = await indexAstSources(await readRepoSources(repo, isSourcePath, { bestEffort: true }));
   const focuses = new Set(options.focusPaths ?? []);
   const terms = [...new Set(options.queryTerms?.map((term) => term.trim().toLowerCase()).filter(Boolean))];
   const matchCount = (value: string) => terms.filter((term) => value.toLowerCase().includes(term)).length;

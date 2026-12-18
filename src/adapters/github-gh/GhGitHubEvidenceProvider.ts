@@ -82,8 +82,9 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
   private readonly api: GhApi;
   private readonly pullRequests: GhPullRequests;
   private readonly maxTreeRequests: number;
-  private readonly metadata = new Map<string, Promise<RepoMetadata>>();
-  private readonly revisions = new Map<string, Promise<RevisionResolution>>();
+  private readonly mutableRefTtlMs: number;
+  private readonly metadata = new Map<string, TimedMemo<RepoMetadata>>();
+  private readonly revisions = new Map<string, TimedMemo<RevisionResolution>>();
 
   constructor(config: GhGitHubEvidenceProviderConfig = {}) {
     this.api = new GhApi(config);
@@ -91,6 +92,11 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
     const budget = config.maxTreeRequests ?? 25;
     if (!Number.isSafeInteger(budget) || budget < 1) throw new Error("maxTreeRequests must be a positive integer.");
     this.maxTreeRequests = budget;
+    this.mutableRefTtlMs = config.mutableRefTtlMs ?? 60_000;
+  }
+
+  get quotaCoordinator() {
+    return this.api.quotaCoordinator;
   }
 
   checkAuth(): Promise<void> {
@@ -124,11 +130,13 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
             const fragments = new Set(item.text_matches?.flatMap(({ fragment, property }) =>
               fragment && (property === undefined || property === "content") ? [fragment] : [],
             ));
+            const visibility = repoVisibility(item.repository);
             return [{
               repo: item.repository.full_name,
               path: item.path,
               snippet: fragments.size > 0 ? [...fragments].join("\n…\n") : undefined,
               truncated: data.incomplete_results === true || (data.total_count ?? 0) > (data.items?.length ?? 0),
+              ...(visibility ? { visibility } : {}),
             }];
           }),
         },
@@ -144,23 +152,29 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
     const query = [input.query.trim(), input.language ? `language:${quoteQualifier(input.language)}` : ""].filter(Boolean).join(" ");
     return this.api.search<GitHubRepo, RepoSearchResult>("search/repositories", query, count, {
       isPublic: isPublicRepo,
-      normalize: ({ items }) => (items ?? []).slice(0, count).map((item) => ({
-        repo: item.full_name, url: item.html_url, description: item.description ?? undefined,
-        stars: item.stargazers_count, archived: item.archived, pushedAt: item.pushed_at,
-      })),
+      normalize: ({ items }) => (items ?? []).slice(0, count).map((item) => {
+        const visibility = repoVisibility(item);
+        return {
+          repo: item.full_name, url: item.html_url, description: item.description ?? undefined,
+          stars: item.stargazers_count, archived: item.archived, pushedAt: item.pushed_at,
+          ...(visibility ? { visibility } : {}),
+        };
+      }),
     });
   }
 
   async getRepoMetadata(input: RepoRef): Promise<RepoMetadata> {
     const endpoint = repositoryPath(input.repo);
-    return memoize(this.metadata, input.repo.toLowerCase(), async () => {
+    return memoizeWithTtl(this.metadata, input.repo.toLowerCase(), this.mutableRefTtlMs, () => this.api.nowMs(), async () => {
       const data = await this.api.json<GitHubRepo>(endpoint);
       if (!data.full_name || !data.owner?.login || !data.name) {
         throw new ResearchError("incomplete_results", "GitHub returned incomplete repository metadata.");
       }
+      const visibility = repoVisibility(data);
       return {
         repo: data.full_name, owner: data.owner.login, name: data.name, defaultBranch: data.default_branch,
         url: data.html_url, archived: data.archived, stars: data.stargazers_count, pushedAt: data.pushed_at,
+        ...(visibility ? { visibility } : {}),
       };
     });
   }
@@ -172,7 +186,7 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
     if (ref === "." || ref === "..") return { unavailableReason: "The GitHub revision is invalid." };
     if (COMMIT_SHA.test(ref)) return { sha: ref.toLowerCase(), ref, source: "provider" };
     const requestedRef = ref;
-    return memoize(this.revisions, `${input.repo.toLowerCase()}:${requestedRef}`, async () => {
+    return memoizeWithTtl(this.revisions, `${input.repo.toLowerCase()}:${requestedRef}`, this.mutableRefTtlMs, () => this.api.nowMs(), async () => {
       const frame = await this.api.request(`${endpoint}/commits/${encodeURIComponent(requestedRef)}`, ["-H", "Accept: application/vnd.github.sha"]);
       requireSuccess(frame);
       const sha = frame.body.toString("utf8").trim();
@@ -344,8 +358,16 @@ function decodeBlob(frame: HttpFrame, sha: string): Buffer {
   return frame.body;
 }
 
+function repoVisibility(repo?: { private?: boolean; visibility?: string }): "public" | "private" | "internal" | undefined {
+  if (!repo) return undefined;
+  if (repo.visibility === "internal") return "internal";
+  if (repo.private === true || repo.visibility === "private") return "private";
+  if (repo.private === false && (repo.visibility === undefined || repo.visibility === "public")) return "public";
+  return undefined;
+}
+
 function isPublicRepo(repo?: { private?: boolean; visibility?: string }): boolean {
-  return repo?.private === false && (repo.visibility === undefined || repo.visibility === "public");
+  return repoVisibility(repo) === "public";
 }
 
 function reportsOversizedFile(frame: HttpFrame): boolean {
@@ -360,16 +382,37 @@ function reportsOversizedFile(frame: HttpFrame): boolean {
   }
 }
 
-function memoize<T>(cache: Map<string, Promise<T>>, key: string, fetch: () => Promise<T>, usable = (_result: T) => true): Promise<T> {
+interface TimedMemo<T> {
+  readonly promise: Promise<T>;
+  expiresAt: number;
+}
+
+function memoizeWithTtl<T>(
+  cache: Map<string, TimedMemo<T>>,
+  key: string,
+  ttlMs: number,
+  nowMs: () => number,
+  fetch: () => Promise<T>,
+  usable = (_result: T) => true,
+): Promise<T> {
+  const now = nowMs();
   const cached = cache.get(key);
-  if (cached) return cached;
-  const promise = fetch().then((result) => {
-    if (!usable(result)) cache.delete(key);
-    return result;
-  }, (error: unknown) => {
-    cache.delete(key);
-    throw error;
-  });
-  cache.set(key, promise);
-  return promise;
+  if (cached && cached.expiresAt > now) return cached.promise;
+  cache.delete(key);
+  const entry: TimedMemo<T> = {
+    expiresAt: now + ttlMs,
+    promise: fetch().then((result) => {
+      if (!usable(result)) {
+        if (cache.get(key) === entry) cache.delete(key);
+      } else {
+        entry.expiresAt = nowMs() + ttlMs;
+      }
+      return result;
+    }, (error: unknown) => {
+      if (cache.get(key) === entry) cache.delete(key);
+      throw error;
+    }),
+  };
+  if (ttlMs > 0) cache.set(key, entry);
+  return entry.promise;
 }
