@@ -142,3 +142,303 @@ describe("GitHubEvidenceProvider authentication", () => {
     }
   });
 });
+
+describe("GitHubEvidenceProvider REST parity", () => {
+  const SHA = "ABCDEF0123456789ABCDEF0123456789ABCDEF01";
+  const LOWER_SHA = SHA.toLowerCase();
+
+  it("short-circuits full commit SHAs in resolveRevision with zero HTTP calls and resolves HEAD / omitted refs", async () => {
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/repos/acme/tool")) {
+        return Response.json({ full_name: "acme/tool", owner: { login: "acme" }, name: "tool", default_branch: "trunk" });
+      }
+      if (url.endsWith("/repos/acme/tool/commits/trunk")) {
+        return new Response(`${SHA}\n`, { status: 200 });
+      }
+      if (url.endsWith("/repos/acme/no-branch")) {
+        return Response.json({ full_name: "acme/no-branch", owner: { login: "acme" }, name: "no-branch" });
+      }
+      if (url.endsWith("/repos/acme/broken/commits/main")) {
+        return new Response("not a sha", { status: 200 });
+      }
+      return new Response("missing", { status: 500 });
+    });
+
+    const provider = new GitHubEvidenceProvider({ token: "token", fetchImpl });
+    expect(await provider.resolveRevision({ repo: "acme/tool", ref: SHA })).toEqual({
+      sha: LOWER_SHA,
+      ref: SHA,
+      source: "provider",
+    });
+    expect(fetchImpl).not.toHaveBeenCalled();
+
+    expect(await provider.resolveRevision({ repo: "acme/tool" })).toEqual({
+      sha: LOWER_SHA,
+      ref: "trunk",
+      source: "provider",
+    });
+    expect(await provider.resolveRevision({ repo: "acme/tool", ref: "HEAD" })).toEqual({
+      sha: LOWER_SHA,
+      ref: "trunk",
+      source: "provider",
+    });
+    expect(await provider.resolveRevision({ repo: "acme/no-branch" })).toMatchObject({
+      unavailableReason: expect.stringContaining("default branch is unknown"),
+    });
+    expect(await provider.resolveRevision({ repo: "acme/broken", ref: "main" })).toMatchObject({
+      unavailableReason: expect.stringContaining("40-character commit SHA"),
+    });
+    expect(await provider.resolveRevision({ repo: "acme/tool", ref: ".." })).toMatchObject({
+      unavailableReason: expect.stringContaining("invalid"),
+    });
+  });
+
+  it("auto-pins getFile reads, populates resolvedRevision and blob url, and validates paths", async () => {
+    const body = "line 1\nline 2\n";
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/repos/acme/tool")) {
+        return Response.json({ full_name: "acme/tool", owner: { login: "acme" }, name: "tool", default_branch: "main" });
+      }
+      if (url.endsWith("/repos/acme/tool/commits/main")) {
+        return new Response(LOWER_SHA, { status: 200 });
+      }
+      if (url.endsWith(`/repos/acme/tool/contents/src/a%20b.ts?ref=${LOWER_SHA}`)) {
+        return Response.json({
+          path: "src/a b.ts",
+          type: "file",
+          encoding: "base64",
+          size: Buffer.byteLength(body),
+          content: Buffer.from(body).toString("base64"),
+        });
+      }
+      if (url.endsWith("/repos/acme/fail-ref/commits/main")) {
+        return new Response("server error", { status: 500 });
+      }
+      return new Response("unexpected", { status: 404 });
+    });
+
+    const provider = new GitHubEvidenceProvider({ token: "token", fetchImpl });
+    const file = await provider.getFile({ repo: "acme/tool", path: "src/a b.ts" });
+    expect(file).toMatchObject({
+      provider: "github",
+      repo: "acme/tool",
+      path: "src/a b.ts",
+      resolvedRevision: LOWER_SHA,
+      readStatus: "complete",
+      content: body,
+      url: `https://github.com/acme/tool/blob/${LOWER_SHA}/src/a%20b.ts`,
+    });
+
+    for (const invalidPath of ["", ".", "src/../secret.ts", "/abs/path.ts"]) {
+      const callsBefore = fetchImpl.mock.calls.length;
+      const bad = await provider.getFile({ repo: "acme/tool", path: invalidPath, ref: LOWER_SHA });
+      expect(bad).toMatchObject({ readStatus: "unavailable", unavailableReason: expect.stringContaining("repository file") });
+      expect(fetchImpl.mock.calls.length).toBe(callsBefore);
+    }
+
+    const unpinned = await provider.getFile({ repo: "acme/fail-ref", path: "README.md", ref: "main" });
+    expect(unpinned).toMatchObject({
+      readStatus: "unavailable",
+      unavailableReason: expect.stringContaining("GitHub revision resolution failed"),
+    });
+
+    vi.stubEnv("GITHUB_TOKEN", "");
+    vi.stubEnv("GH_TOKEN", "");
+    const unconfigured = new GitHubEvidenceProvider({ getGhToken: () => undefined });
+    await expect(unconfigured.getFile({ repo: "acme/tool", path: "README.md", ref: LOWER_SHA })).rejects.toMatchObject({
+      code: "provider_not_configured",
+    });
+  });
+
+  it("requests text-match+json in searchCode and extracts deduplicated content snippets", async () => {
+    const fetchImpl = vi.fn(async () =>
+      Response.json({
+        incomplete_results: true,
+        items: [
+          {
+            repository: { full_name: "acme/tool", private: false },
+            path: "src/index.ts",
+            text_matches: [
+              { property: "content", fragment: "const a = 1;" },
+              { property: "path", fragment: "src/index.ts" },
+              { property: "content", fragment: "const a = 1;" },
+              { fragment: "const b = 2;" },
+            ],
+          },
+        ],
+      }),
+    );
+
+    const provider = new GitHubEvidenceProvider({ token: "token", fetchImpl });
+    const hits = await provider.searchCode([
+      { id: "p1", kind: "high_precision", query: "const a", rationale: "r", expectedSignals: [] },
+    ]);
+
+    expect(fetchImpl).toHaveBeenCalledWith(
+      "https://api.github.com/search/code?q=const%20a&per_page=10",
+      expect.objectContaining({
+        headers: expect.objectContaining({ Accept: "application/vnd.github.text-match+json" }),
+      }),
+    );
+    expect(hits).toEqual([
+      {
+        repo: "acme/tool",
+        path: "src/index.ts",
+        probeId: "p1",
+        snippet: "const a = 1;\n…\nconst b = 2;",
+        truncated: true,
+        visibility: "public",
+      },
+    ]);
+  });
+
+  it("appends language qualifier in searchRepos without duplicating an existing qualifier", async () => {
+    const fetchImpl = vi.fn(async () => Response.json({ items: [] }));
+    const provider = new GitHubEvidenceProvider({ token: "token", fetchImpl });
+
+    await provider.searchRepos({ query: "state machine", language: "TypeScript", maxResults: 5 });
+    expect(fetchImpl).toHaveBeenNthCalledWith(
+      1,
+      "https://api.github.com/search/repositories?q=state%20machine%20language%3ATypeScript&per_page=5",
+      expect.anything(),
+    );
+
+    await provider.searchRepos({ query: "state machine language:rust", language: "TypeScript", maxResults: 5 });
+    expect(fetchImpl).toHaveBeenNthCalledWith(
+      2,
+      "https://api.github.com/search/repositories?q=state%20machine%20language%3Arust&per_page=5",
+      expect.anything(),
+    );
+  });
+
+  it("fetches and normalizes getRepoTree entries and blob paths", async () => {
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/repos/acme/tool/commits/main")) return new Response(LOWER_SHA, { status: 200 });
+      if (url.endsWith(`/repos/acme/tool/git/trees/${LOWER_SHA}?recursive=1`)) {
+        return Response.json({
+          truncated: true,
+          tree: [
+            { path: "src", type: "tree", sha: "t1" },
+            { path: "src/index.ts", type: "blob", sha: "b1", size: 42 },
+            { path: "", type: "blob", sha: "ignored" },
+            { path: "submodule", type: "commit", sha: "c1" },
+          ],
+        });
+      }
+      return new Response("missing", { status: 500 });
+    });
+
+    const provider = new GitHubEvidenceProvider({ token: "token", fetchImpl });
+    const tree = await provider.getRepoTree({ repo: "acme/tool", ref: "main" });
+    expect(tree).toEqual({
+      repo: "acme/tool",
+      sha: LOWER_SHA,
+      paths: ["src/index.ts"],
+      entries: [
+        { path: "src", type: "tree", sha: "t1" },
+        { path: "src/index.ts", type: "blob", sha: "b1", size: 42 },
+      ],
+      truncated: true,
+    });
+
+    await expect(provider.getRepoTree({ repo: "acme/broken", ref: "main" })).rejects.toMatchObject({
+      code: "incomplete_results",
+    });
+  });
+
+  it("reads paginated pull requests with commit SHA consistency verification", async () => {
+    const baseSha = "1".repeat(40);
+    const headSha1 = "2".repeat(40);
+    const headSha2 = "3".repeat(40);
+    let prCall = 0;
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/repos/acme/tool/pulls/7")) {
+        prCall += 1;
+        // Simulate head SHA moving during attempt 1, then stabilizing on attempt 2.
+        const currentHead = prCall === 1 ? headSha1 : headSha2;
+        return Response.json({
+          number: 7,
+          title: "Improve parser",
+          body: "Details",
+          state: "closed",
+          html_url: "https://github.com/acme/tool/pull/7",
+          created_at: "2026-01-01T00:00:00Z",
+          updated_at: "2026-01-02T00:00:00Z",
+          merged_at: "2026-01-02T01:00:00Z",
+          base: { ref: "main", sha: baseSha },
+          head: { ref: "feat", sha: currentHead },
+          changed_files: 2,
+        });
+      }
+      if (url.endsWith("/repos/acme/tool/pulls/7/files?per_page=100&page=1")) {
+        return Response.json(
+          [{ filename: "a.ts", status: "modified", additions: 3, deletions: 1, patch: "@@ -1 +1 @@" }],
+          { headers: { Link: '<https://api.github.com/repos/acme/tool/pulls/7/files?per_page=100&page=2>; rel="next"' } },
+        );
+      }
+      if (url.endsWith("/repos/acme/tool/pulls/7/files?per_page=100&page=2")) {
+        return Response.json(
+          [{ filename: "b.ts", previous_filename: "old-b.ts", status: "renamed", additions: 0, deletions: 0 }],
+        );
+      }
+      return new Response("unexpected", { status: 404 });
+    });
+
+    const provider = new GitHubEvidenceProvider({ token: "token", fetchImpl });
+    const pr = await provider.getPullRequest({ repo: "acme/tool", number: 7 });
+    expect(pr).toEqual({
+      repo: "acme/tool",
+      number: 7,
+      title: "Improve parser",
+      state: "closed",
+      url: "https://github.com/acme/tool/pull/7",
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-02T00:00:00Z",
+      mergedAt: "2026-01-02T01:00:00Z",
+      body: "Details",
+      baseRef: "main",
+      headRef: "feat",
+      baseSha,
+      headSha: headSha2,
+      files: [
+        { path: "a.ts", previousPath: undefined, status: "modified", additions: 3, deletions: 1, patch: "@@ -1 +1 @@" },
+        { path: "b.ts", previousPath: "old-b.ts", status: "renamed", additions: 0, deletions: 0, patch: undefined },
+      ],
+    });
+    expect(prCall).toBe(4);
+
+    await expect(provider.getPullRequest({ repo: "acme/tool", number: 0 })).rejects.toMatchObject({
+      code: "access_denied",
+    });
+
+    // Reject if changed_files disagrees with returned file count.
+    const mismatchProvider = new GitHubEvidenceProvider({
+      token: "token",
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith("/pulls/8")) {
+          return Response.json({
+            number: 8,
+            title: "Mismatch",
+            state: "open",
+            html_url: "https://github.com/acme/tool/pull/8",
+            created_at: "2026-01-01T00:00:00Z",
+            updated_at: "2026-01-02T00:00:00Z",
+            base: { ref: "main", sha: baseSha },
+            head: { ref: "feat", sha: headSha1 },
+            changed_files: 3,
+          });
+        }
+        return Response.json([{ filename: "only-one.ts", status: "added", additions: 1, deletions: 0 }]);
+      },
+    });
+    await expect(mismatchProvider.getPullRequest({ repo: "acme/tool", number: 8 })).rejects.toMatchObject({
+      code: "incomplete_results",
+    });
+  });
+});

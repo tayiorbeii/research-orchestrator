@@ -67,7 +67,7 @@ incoming confidence do not verify claims.
 5. Score candidates cheaply
 6. Read exact evidence for promising candidates
 7. Enrich with DeepWiki if useful
-8. Fall back to Octocode/local proof
+8. Fall back to exact GitHub/local proof
 9. Extract implementation pattern
 10. Write artifacts
 11. Run skeptic pass
@@ -194,7 +194,7 @@ For top candidates:
 1. Check whether DeepWiki page exists.
 2. Check freshness/index metadata if available.
 3. Ask/extract high-level repo explanation if stable.
-4. Verify any critical implementation claim with Octocode exact file reads.
+4. Verify any critical implementation claim with exact GitHub file reads.
 
 ## Stage 8: Fallback explainer
 

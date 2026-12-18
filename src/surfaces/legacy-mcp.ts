@@ -36,7 +36,7 @@ export function legacyTools(options: LiveLayerOptions = {}) {
   register(
     tools,
     "research.findImplementations",
-    "Find, score, and optionally prove repositories that implement a requested feature. Defaults to mock mode; pass mode:'octocode'|'github' when those providers are configured.",
+    "Find, score, and optionally prove repositories that implement a requested feature. Defaults to github mode; pass mode:'mock' for deterministic offline fixtures or mode:'gh' to require the GitHub CLI.",
     findImplementationsBaseInputSchema,
     findImplementationsInputSchema,
     (input) => findImplementations(input, {}, options),

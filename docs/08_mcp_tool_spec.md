@@ -21,11 +21,12 @@ type FindImplementationsInput = {
   language?: string;
   maxCandidates?: number;
   maxReposToProve?: number;
-  mode?: "mock" | "octocode" | "github" | "hybrid";
+  mode?: "mock" | "github" | "gh";
+  pinRevisions?: boolean;
   deepwiki?: {
     enabled?: boolean;
     maxAgeDays?: number;
-    fallbackToOctocode?: boolean;
+    fallbackToExactEvidence?: boolean;
   };
 };
 ```
@@ -34,16 +35,16 @@ Supply exactly one of `goal` or `brief`. Goal input uses the same conservative
 brief adapter as the CLI. A resume requires a brief revision and carries prior
 engine consumption forward; any larger limit must be explicit in that brief or
 in `budgetOverrides`. The returned run includes its brief, compiled probes,
-per-probe outcomes, and budget ledger. Mock mode is the default and produces
-synthetic fixture evidence; request `octocode` or `github` explicitly for live
-providers. Provider selection is never silently changed.
+per-probe outcomes, and budget ledger. Live `github` mode is the default; request
+`mock` explicitly for offline synthetic fixture evidence or `gh` to require the
+GitHub CLI. Provider selection is never silently changed.
 
 ### Output
 
 ```ts
 type FindImplementationsOutput = {
   runId: string;
-  mode: "mock" | "octocode" | "github" | "hybrid";
+  mode: "mock" | "github" | "gh";
   provider: string;
   evidenceOrigin: "repository_observation" | "synthetic_mock" | "legacy_unvalidated";
   featureSpec: FeatureSpec;
@@ -147,8 +148,9 @@ type ExplainRepoPatternInput = {
   repos: string[];
   questions?: string[];
   preferDeepWiki?: boolean;
-  fallbackToOctocode?: boolean;
+  fallbackToExactEvidence?: boolean;
   maxFiles?: number;
+  mode?: "mock" | "github" | "gh";
 };
 ```
 
@@ -211,6 +213,7 @@ type ResearchError = {
     | "no_results"
     | "incomplete_results"
     | "deepwiki_unavailable"
+    | "invalid_mode"
     | "invalid_feature_spec"
     | "artifact_write_failed";
   message: string;

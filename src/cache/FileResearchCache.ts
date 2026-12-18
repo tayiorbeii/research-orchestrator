@@ -14,6 +14,117 @@ import { ResearchCacheReadError, type RepoVisibilityState, type SaveRunOptions }
 
 export { ResearchCacheReadError } from "../core/ports/ResearchRuntime.js";
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function migrateLegacyProvider(value: unknown): unknown {
+  return value === "octocode" ? "github" : value;
+}
+
+function migrateLegacyExplanationSource(value: unknown): unknown {
+  return value === "octocode_fallback" ? "github_fallback" : value;
+}
+
+function migrateLegacyAnchor(anchor: unknown): unknown {
+  if (!isRecord(anchor)) return anchor;
+  const provider = migrateLegacyProvider(anchor.provider);
+  return provider === anchor.provider ? anchor : { ...anchor, provider };
+}
+
+function migrateLegacyAnchors(anchors: unknown): unknown {
+  return Array.isArray(anchors) ? anchors.map(migrateLegacyAnchor) : anchors;
+}
+
+function migrateLegacySignals(signals: unknown, field: "evidence"): unknown {
+  if (!Array.isArray(signals)) return signals;
+  return signals.map((signal) => {
+    if (!isRecord(signal) || !(field in signal)) return signal;
+    return { ...signal, [field]: migrateLegacyAnchors(signal[field]) };
+  });
+}
+
+function migrateLegacyExplanation(explanation: unknown): unknown {
+  if (!isRecord(explanation)) return explanation;
+  const source = migrateLegacyExplanationSource(explanation.source);
+  const answers = Array.isArray(explanation.answers)
+    ? explanation.answers.map((answer) => {
+        if (!isRecord(answer) || !("evidence" in answer)) return answer;
+        return { ...answer, evidence: migrateLegacyAnchors(answer.evidence) };
+      })
+    : explanation.answers;
+  const implementationMap = isRecord(explanation.implementationMap) && Array.isArray(explanation.implementationMap.files)
+    ? {
+        ...explanation.implementationMap,
+        files: explanation.implementationMap.files.map((file) => {
+          if (!isRecord(file) || !("evidence" in file)) return file;
+          return { ...file, evidence: migrateLegacyAnchors(file.evidence) };
+        }),
+      }
+    : explanation.implementationMap;
+  return {
+    ...explanation,
+    source,
+    ...("answers" in explanation ? { answers } : {}),
+    ...("implementationMap" in explanation ? { implementationMap } : {}),
+  };
+}
+
+/**
+ * Pure, non-mutating read-time migration for legacy cached runs created before
+ * Octocode removal. Maps `"octocode"` -> `"github"` and `"octocode_fallback"`
+ * -> `"github_fallback"` in memory without touching files on disk.
+ */
+export function migrateLegacyCachedRun(raw: unknown): unknown {
+  if (!isRecord(raw)) return raw;
+  const out: Record<string, unknown> = { ...raw };
+  if ("providerName" in raw) {
+    out.providerName = migrateLegacyProvider(raw.providerName);
+  }
+  if (Array.isArray(raw.observations)) {
+    out.observations = raw.observations.map((observation) => {
+      if (!isRecord(observation)) return observation;
+      return {
+        ...observation,
+        ...("provider" in observation ? { provider: migrateLegacyProvider(observation.provider) } : {}),
+        ...("anchor" in observation ? { anchor: migrateLegacyAnchor(observation.anchor) } : {}),
+      };
+    });
+  }
+  if (Array.isArray(raw.candidates)) {
+    out.candidates = raw.candidates.map((candidate) => {
+      if (!isRecord(candidate) || !("candidateSignals" in candidate)) return candidate;
+      return {
+        ...candidate,
+        candidateSignals: migrateLegacySignals(candidate.candidateSignals, "evidence"),
+      };
+    });
+  }
+  if (Array.isArray(raw.scoredCandidates)) {
+    out.scoredCandidates = raw.scoredCandidates.map((scored) => {
+      if (!isRecord(scored)) return scored;
+      return {
+        ...scored,
+        ...("positiveSignals" in scored ? { positiveSignals: migrateLegacySignals(scored.positiveSignals, "evidence") } : {}),
+        ...("negativeSignals" in scored ? { negativeSignals: migrateLegacySignals(scored.negativeSignals, "evidence") } : {}),
+      };
+    });
+  }
+  if (Array.isArray(raw.explanations)) {
+    out.explanations = raw.explanations.map(migrateLegacyExplanation);
+  }
+  if (Array.isArray(raw.explanationResults)) {
+    out.explanationResults = raw.explanationResults.map((entry) => {
+      if (!isRecord(entry) || !isRecord(entry.explanation)) return entry;
+      return {
+        ...entry,
+        explanation: migrateLegacyExplanation(entry.explanation),
+      };
+    });
+  }
+  return out;
+}
+
 /**
  * File-based research-run cache (docs/01_architecture.md §9).
  *
@@ -81,14 +192,15 @@ export class FileResearchCache {
     }
     const version = detectRunVersion(decoded);
     if (version === "unknown") return { status: "unknown_schema_version", message: `Cached run ${runId} has an unknown schema version or envelope.` };
+    const migrated = migrateLegacyCachedRun(decoded);
     try {
-      const parsed = version === "v2" ? decodeSync(ResearchRunV2Schema, decoded) : decodeSync(ResearchRunSchema, decoded);
+      const parsed = version === "v2" ? decodeSync(ResearchRunV2Schema, migrated) : decodeSync(ResearchRunSchema, migrated);
       const currentRun = version === "v2" || (version === "v1" && parsed.evidencePolicyVersion === EVIDENCE_POLICY_VERSION);
       // Trust boundary: cache records are engine-written; caller inputs are downgraded at MCP boundaries (§5.5).
       // Legacy normalization is a read-only view; never rewrite original bytes.
       const run = {
         ...parsed,
-        ...(typeof (decoded as Record<string, unknown>).parentRunId === "string" ? { parentRunId: (decoded as Record<string, unknown>).parentRunId } : {}),
+        ...(typeof (migrated as Record<string, unknown>).parentRunId === "string" ? { parentRunId: (migrated as Record<string, unknown>).parentRunId } : {}),
         evidencePolicyVersion: currentRun ? parsed.evidencePolicyVersion : LEGACY_EVIDENCE_POLICY_VERSION,
         evidenceOrigin: parsed.evidenceOrigin ?? LEGACY_EVIDENCE_POLICY_VERSION,
         scoredCandidates: currentRun

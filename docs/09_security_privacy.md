@@ -14,7 +14,7 @@ This tool may process:
 - optional local code evidence
 
 It must not persist secrets or private source by default. Mock mode is offline
-synthetic replay; it does not contact GitHub, Octocode, or DeepWiki. Live modes
+synthetic replay; it does not contact GitHub or DeepWiki. Live modes
 are selected explicitly and must not silently fall back to mock.
 
 ## Local artifact fingerprints
@@ -125,7 +125,6 @@ JWT_PRIVATE_KEY
 AUTH_SECRET
 GITHUB_TOKEN
 GH_TOKEN
-OCTOCODE_TOKEN
 RESEND_KEY
 ```
 
@@ -139,7 +138,7 @@ shape; it is not a separate audit-log facility:
 {
   "runId": "run_...",
   "createdAt": "...",
-  "providersUsed": ["octocode", "deepwiki"],
+  "providersUsed": ["github", "deepwiki"],
   "reposAnalyzed": ["owner/repo"],
   "artifactsWritten": ["research.md", "plan.md"],
   "warnings": []

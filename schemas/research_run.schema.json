@@ -20,7 +20,7 @@
       "type": "string"
     },
     "parentRunId": { "type": "string", "minLength": 1 },
-    "providerName": { "enum": ["octocode", "github", "deepwiki", "local", "mock"] },
+    "providerName": { "enum": ["github", "deepwiki", "local", "mock"] },
     "schemaVersion": { "const": 2 },
     "evidencePolicyVersion": {
       "type": "string",
@@ -91,7 +91,7 @@
           },
           "source": {
             "type": "string",
-            "enum": ["deepwiki", "octocode_fallback", "hybrid", "mock"]
+            "enum": ["deepwiki", "github_fallback", "hybrid", "mock"]
           },
           "freshness": {
             "type": "object",

@@ -22,7 +22,6 @@
   "keywords": [
     "research",
     "code-search",
-    "octocode",
     "github",
     "evidence",
     "planning",
@@ -40,9 +39,8 @@
     "templates"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json && npm run build:bridges",
+    "build": "tsc -p tsconfig.json",
     "build:core": "tsc -p tsconfig.json",
-    "build:bridges": "tsc -p bridges/tsconfig.json",
     "pretest": "npm run build",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -50,7 +48,6 @@
     "mcp": "tsx src/cli.ts mcp",
     "eval": "tsx src/cli.ts eval",
     "eval:receipts": "tsx scripts/generate-phase6-receipts.ts",
-    "smoke:octocode": "tsx scripts/smoke-octocode-bridge.ts",
     "lint:boundaries": "tsx scripts/check-boundaries.ts"
   },
   "dependencies": {

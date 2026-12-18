@@ -2,7 +2,13 @@
 
 These notes summarize the external research used to create the plan. They are not required reading for implementation, but they explain the reasoning behind key design decisions.
 
-## Octocode capabilities
+## Octocode capabilities (historical design reference)
+
+Octocode originally informed Research Orchestrator's thin-interface/engine-split
+design (`EvidenceProvider` seam separated from core orchestration, claim
+assessment, and artifact generation). Its MCP adapter and bridge were later
+retired and replaced directly by the owned `GitHubEvidenceProvider` (REST) and
+`GhGitHubEvidenceProvider` (`gh` CLI) adapters.
 
 Octocode is positioned as an evidence-first code research platform with local workspace and external GitHub/npm capabilities. It exposes GitHub code/repo/file/tree/history/clone tools, local search/file/tree/binary tools, npm search, LSP semantic navigation, and OQL.
 

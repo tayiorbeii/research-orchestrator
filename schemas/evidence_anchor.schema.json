@@ -17,7 +17,6 @@
     "provider": {
       "type": "string",
       "enum": [
-        "octocode",
         "github",
         "deepwiki",
         "local",

@@ -8,10 +8,12 @@ import type {
   FileEvidence,
   FileReadRequest,
   NormalizedSearchResult,
+  PullRequestDetail,
   RepoMetadata,
   RepoRef,
   RepoSearchQuery,
   RepoSearchResult,
+  RepoTree,
   ProviderSearchCapabilities,
   IssueProposal,
   IssueReadRequest,
@@ -35,15 +37,17 @@ export interface GitHubEvidenceProviderConfig {
 }
 
 const DEFAULT_SECONDARY_COOLDOWN_MS = 60_000;
+const MAX_PR_FILES = 3_000;
+const PR_FILES_PAGE_SIZE = 100;
 const SECONDARY_RATE_LIMIT_RE = /secondary rate limit|abuse detection|temporarily throttled|too many requests/i;
 
 const NOT_CONFIGURED_HINT =
   "Run `gh auth login` or set GITHUB_TOKEN/GH_TOKEN, then retry; alternatively pass { token } or use --mock.";
 
 /**
- * Direct GitHub REST provider — a fallback evidence engine when Octocode is
- * unavailable. Not-configured calls throw structured errors instead of
- * guessing.
+ * Direct GitHub REST provider with native commit-SHA pinning, repository tree
+ * listing, and pull request diff reads. Not-configured calls throw structured
+ * errors instead of guessing.
  */
 export class GitHubEvidenceProvider implements EvidenceProvider {
   readonly name = "github" as const;
@@ -97,10 +101,10 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
     if (!this.configured) throw providerNotConfigured("GitHub", NOT_CONFIGURED_HINT);
   }
 
-  private async request<T>(
+  private async requestWithHeaders<T>(
     path: string,
     options: { accept?: string; signal?: AbortSignal; resource?: QuotaResource } = {},
-  ): Promise<T> {
+  ): Promise<{ data: T; headers: Headers }> {
     this.assertConfigured();
     const safePath = path.split("?")[0]!;
     const resource = options.resource ?? "core";
@@ -121,7 +125,7 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
     const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
       signal: options.signal ?? AbortSignal.timeout(30_000),
       headers: {
-        Authorization: `Bearer ${this.token}`,
+        ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
         Accept: options.accept ?? "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
       },
@@ -168,8 +172,17 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
       });
     }
     await this.recordRateLimit(baseUpdate);
-    if (options.accept === "application/vnd.github.sha") return (await response.text()) as T;
-    return (await response.json()) as T;
+    const data = options.accept === "application/vnd.github.sha"
+      ? (await response.text()) as T
+      : (await response.json()) as T;
+    return { data, headers: response.headers };
+  }
+
+  private async request<T>(
+    path: string,
+    options: { accept?: string; signal?: AbortSignal; resource?: QuotaResource } = {},
+  ): Promise<T> {
+    return (await this.requestWithHeaders<T>(path, options)).data;
   }
 
   private async recordRateLimit(update: RateLimitHeaderUpdate): Promise<void> {
@@ -189,14 +202,30 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
       if (probe.kind === "repo_search") continue;
       const q = encodeURIComponent(toGitHubQuery(probe.query));
       const data = await this.request<{
-        items?: Array<{ repository?: { full_name?: string; private?: boolean; visibility?: string }; path?: string }>;
+        items?: Array<{
+          repository?: { full_name?: string; private?: boolean; visibility?: string };
+          path?: string;
+          text_matches?: Array<{ property?: string; fragment?: string }>;
+        }>;
         incomplete_results?: boolean;
-      }>(`/search/code?q=${q}&per_page=${Math.min(options?.limit ?? 10, 100)}`, { resource: "code_search" });
+      }>(`/search/code?q=${q}&per_page=${Math.min(options?.limit ?? 10, 100)}`, {
+        accept: "application/vnd.github.text-match+json",
+        resource: "code_search",
+      });
       for (const item of data.items ?? []) {
         if (!item.repository?.full_name || !item.path) continue;
+        const fragments = new Set(
+          item.text_matches?.flatMap(({ fragment, property }) =>
+            fragment && (property === undefined || property === "content") ? [fragment] : [],
+          ),
+        );
         const visibility = repoVisibility(item.repository);
         results.push({
-          repo: item.repository.full_name, path: item.path, probeId: probe.id, truncated: data.incomplete_results === true,
+          repo: item.repository.full_name,
+          path: item.path,
+          probeId: probe.id,
+          ...(fragments.size > 0 ? { snippet: [...fragments].join("\n…\n") } : {}),
+          truncated: data.incomplete_results === true,
           ...(visibility ? { visibility } : {}),
         });
       }
@@ -205,6 +234,11 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
   }
 
   async searchRepos(query: RepoSearchQuery): Promise<RepoSearchResult[]> {
+    const trimmedQuery = query.query.trim();
+    const trimmedLanguage = query.language?.trim();
+    const q = trimmedLanguage && !/(?:^|\s)language:/i.test(trimmedQuery)
+      ? `${trimmedQuery} language:${quoteQualifier(trimmedLanguage)}`.trim()
+      : trimmedQuery;
     const data = await this.request<{
       items?: Array<{
         full_name: string;
@@ -216,7 +250,7 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
         private?: boolean;
         visibility?: string;
       }>;
-    }>(`/search/repositories?q=${encodeURIComponent(query.query)}&per_page=${query.maxResults ?? 10}`, { resource: "search" });
+    }>(`/search/repositories?q=${encodeURIComponent(q)}&per_page=${query.maxResults ?? 10}`, { resource: "search" });
     return (data.items ?? []).map((item) => {
       const visibility = repoVisibility(item);
       return {
@@ -269,25 +303,103 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
   }
 
   async resolveRevision(input: RepoRef): Promise<RevisionResolution> {
-    if (!input.ref) return { unavailableReason: "The repository default branch is unknown; no revision was fabricated." };
+    this.assertConfigured();
+    if (input.ref === "." || input.ref === "..") {
+      return { unavailableReason: "The GitHub revision is invalid." };
+    }
+    if (isFullCommitSha(input.ref)) {
+      return { sha: input.ref.toLowerCase(), ref: input.ref, source: "provider" };
+    }
     try {
-      const sha = await this.request<string>(`/repos/${input.repo}/commits/${encodeURIComponent(input.ref)}`, {
+      const ref = !input.ref || input.ref === "HEAD"
+        ? (await this.getRepoMetadata({ repo: input.repo })).defaultBranch
+        : input.ref;
+      if (!ref) {
+        return { unavailableReason: "The repository default branch is unknown; no revision was fabricated." };
+      }
+      if (ref === "." || ref === "..") {
+        return { unavailableReason: "The GitHub revision is invalid." };
+      }
+      if (isFullCommitSha(ref)) {
+        return { sha: ref.toLowerCase(), ref, source: "provider" };
+      }
+      const sha = await this.request<string>(`/repos/${input.repo}/commits/${encodeURIComponent(ref)}`, {
         accept: "application/vnd.github.sha",
         resource: "core",
       });
-      if (!/^[a-f0-9]{40}$/i.test(sha.trim())) return { unavailableReason: "GitHub did not return a 40-character commit SHA." };
-      return { sha: sha.trim(), ref: input.ref, source: "provider" };
+      const trimmed = sha.trim();
+      if (!/^[a-f0-9]{40}$/i.test(trimmed)) {
+        return { unavailableReason: "GitHub did not return a 40-character commit SHA." };
+      }
+      return { sha: trimmed.toLowerCase(), ref, source: "provider" };
     } catch (error) {
+      if (error instanceof ResearchError && error.code === "provider_not_configured") throw error;
       return { unavailableReason: `GitHub revision resolution failed: ${(error as Error).message}` };
     }
   }
 
+  async getRepoTree(input: RepoRef): Promise<RepoTree> {
+    this.assertConfigured();
+    const revision = await this.resolveRevision(input);
+    if (!("sha" in revision)) {
+      throw new ResearchError("incomplete_results", revision.unavailableReason, { recoverable: true });
+    }
+    const data = await this.request<{
+      truncated?: boolean;
+      tree?: Array<{ path?: string; type?: string; sha?: string; size?: number }>;
+    }>(`/repos/${input.repo}/git/trees/${revision.sha}?recursive=1`, { resource: "core" });
+    if (!Array.isArray(data.tree)) {
+      throw new ResearchError("incomplete_results", "GitHub did not return a repository tree.", { recoverable: true });
+    }
+    const entries: NonNullable<RepoTree["entries"]> = [];
+    for (const entry of data.tree) {
+      if ((entry.type !== "blob" && entry.type !== "tree") || typeof entry.path !== "string" || entry.path.length === 0) {
+        continue;
+      }
+      entries.push({
+        path: entry.path,
+        type: entry.type,
+        ...(entry.sha !== undefined ? { sha: entry.sha } : {}),
+        ...(entry.size !== undefined ? { size: entry.size } : {}),
+      });
+    }
+    return {
+      repo: input.repo,
+      sha: revision.sha,
+      paths: entries.filter((entry) => entry.type === "blob").map((entry) => entry.path),
+      entries,
+      truncated: Boolean(data.truncated),
+    };
+  }
+
   async getFile(input: FileReadRequest): Promise<FileEvidence> {
+    this.assertConfigured();
+    const pathParts = input.path.split("/");
+    if (pathParts.some((part) => !part || part === "." || part === "..")) {
+      return {
+        provider: "github",
+        repo: input.repo,
+        path: input.path,
+        ref: input.ref,
+        readStatus: "unavailable",
+        unavailableReason: "The requested path must identify a repository file.",
+      };
+    }
+    const revision = await this.resolveRevision({ repo: input.repo, ref: input.ref });
+    if (!("sha" in revision)) {
+      return {
+        provider: "github",
+        repo: input.repo,
+        path: input.path,
+        ref: input.ref,
+        readStatus: "unavailable",
+        unavailableReason: revision.unavailableReason,
+      };
+    }
+    const encodedPath = pathParts.map(encodeURIComponent).join("/");
     try {
       const data = await this.request<{ path?: string; content?: string; encoding?: string; size?: number; type?: string }>(
-        `/repos/${input.repo}/contents/${encodeURIComponent(input.path).replace(/%2F/g, "/")}${
-          input.ref ? `?ref=${encodeURIComponent(input.ref)}` : ""
-        }`,
+        `/repos/${input.repo}/contents/${encodedPath}?ref=${revision.sha}`,
         { resource: "core" },
       );
       const path = data.path ?? input.path;
@@ -300,8 +412,10 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
         return { ...base, readStatus: "unavailable", unavailableReason: "GitHub did not return the full file content." };
       }
       return {
-        ...base, ...sliceFile(bytes, input),
-        ...(path === input.path && isFullCommitSha(input.ref) ? { resolvedRevision: input.ref.toLowerCase() } : {}),
+        ...base,
+        ...sliceFile(bytes, input),
+        ...(path === input.path ? { resolvedRevision: revision.sha } : {}),
+        url: `https://github.com/${input.repo}/blob/${revision.sha}/${encodedPath}`,
       };
     } catch (error) {
       if (error instanceof ResearchError && error.code === "provider_not_configured") throw error;
@@ -309,10 +423,106 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
         provider: "github",
         repo: input.repo,
         path: input.path,
+        ref: input.ref,
+        readStatus: "unavailable",
         unavailableReason: (error as Error).message,
       };
     }
   }
+
+  async getPullRequest(input: { repo: string; number: number }): Promise<PullRequestDetail> {
+    this.assertConfigured();
+    if (!Number.isSafeInteger(input.number) || input.number <= 0) {
+      throw new ResearchError("access_denied", "Invalid GitHub issue or pull request number.", { recoverable: false });
+    }
+    const path = `/repos/${input.repo}/pulls/${input.number}`;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const prBefore = await this.request<GitHubPullRequest>(path, { resource: "core" });
+      if (!prBefore.base?.sha || !prBefore.head?.sha) {
+        throw new ResearchError("incomplete_results", "GitHub returned incomplete pull request metadata.");
+      }
+      if (prBefore.changed_files !== undefined && prBefore.changed_files > MAX_PR_FILES) {
+        throw new ResearchError("incomplete_results", "The pull request exceeds GitHub's 3,000-file REST limit.");
+      }
+      const files = await this.paginatePullRequestFiles(`${path}/files`);
+      const prAfter = await this.request<GitHubPullRequest>(path, { resource: "core" });
+      if (!prAfter.base?.sha || !prAfter.head?.sha
+          || prAfter.base.sha !== prBefore.base.sha
+          || prAfter.head.sha !== prBefore.head.sha
+          || prAfter.changed_files !== prBefore.changed_files) {
+        if (attempt === 0) continue;
+        throw new ResearchError("incomplete_results", "GitHub pull request commits changed while reading changed files.");
+      }
+      if (prAfter.changed_files !== undefined && files.length !== prAfter.changed_files
+          || new Set(files.map((file) => file.filename)).size !== files.length) {
+        throw new ResearchError("incomplete_results", "GitHub returned an incomplete pull request file list.");
+      }
+      return {
+        repo: input.repo,
+        number: prAfter.number,
+        title: prAfter.title,
+        state: prAfter.state,
+        url: prAfter.html_url,
+        createdAt: prAfter.created_at,
+        updatedAt: prAfter.updated_at,
+        mergedAt: prAfter.merged_at ?? undefined,
+        body: prAfter.body ?? "",
+        baseRef: prAfter.base.ref,
+        headRef: prAfter.head.ref,
+        baseSha: prAfter.base.sha,
+        headSha: prAfter.head.sha,
+        files: files.map(({ filename, previous_filename, status, additions, deletions, patch }) => ({
+          path: filename,
+          previousPath: previous_filename,
+          status,
+          additions,
+          deletions,
+          patch,
+        })),
+      };
+    }
+    throw new ResearchError("incomplete_results", "GitHub pull request commits changed while reading changed files.");
+  }
+
+  private async paginatePullRequestFiles(path: string): Promise<GitHubPullRequestFile[]> {
+    const files: GitHubPullRequestFile[] = [];
+    const maxPages = Math.ceil(MAX_PR_FILES / PR_FILES_PAGE_SIZE);
+    for (let page = 1; page <= maxPages; page += 1) {
+      const { data: rows, headers } = await this.requestWithHeaders<GitHubPullRequestFile[]>(
+        `${path}?per_page=${PR_FILES_PAGE_SIZE}&page=${page}`,
+        { resource: "core" },
+      );
+      if (!Array.isArray(rows)) {
+        throw new ResearchError("incomplete_results", "GitHub did not return a list.");
+      }
+      files.push(...rows);
+      if (!hasNextLink(headers.get("link"))) break;
+    }
+    return files.slice(0, MAX_PR_FILES);
+  }
+}
+
+interface GitHubPullRequest {
+  number: number;
+  title: string;
+  body?: string | null;
+  state: "open" | "closed";
+  html_url: string;
+  created_at: string;
+  updated_at: string;
+  merged_at?: string | null;
+  base?: { ref: string; sha: string };
+  head?: { ref: string; sha: string };
+  changed_files?: number;
+}
+
+interface GitHubPullRequestFile {
+  filename: string;
+  previous_filename?: string;
+  status: string;
+  additions: number;
+  deletions: number;
+  patch?: string;
 }
 
 interface GitHubIssue {
@@ -324,6 +534,15 @@ interface GitHubIssue {
   html_url: string;
   created_at: string;
   updated_at: string;
+}
+
+function hasNextLink(link: string | null): boolean {
+  return /;\s*rel="next"(?:\s*[;,]|\s*$)/.test(link ?? "");
+}
+
+function quoteQualifier(value: string): string {
+  const trimmed = value.trim();
+  return /[\s"\\]/.test(trimmed) ? JSON.stringify(trimmed) : trimmed;
 }
 
 function normalizeIssue(issue: GitHubIssue): IssueProposal {

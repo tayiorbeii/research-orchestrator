@@ -87,11 +87,10 @@ the full run.
 `EvidenceProvider` is the seam: search code, search repositories, repository metadata,
 file reads at a ref, optional revision resolution and issue access.
 
-- `OctocodeEvidenceProvider` — Octocode MCP tools through an injected `callTool`
-  (`bridges/octocode-mcp.ts`). Octocode cannot resolve revisions, so the CLI composes a
-  resolver from the GitHub REST provider (`githubRevisionResolver`); reads then pass
-  the pinned SHA as the branch.
-- `GitHubEvidenceProvider` — REST search and reads with native revision pinning.
+- `GhGitHubEvidenceProvider` — `gh` CLI-backed search, commit-pinned file reads,
+  trees, issues, and pull requests.
+- `GitHubEvidenceProvider` — REST search, commit-pinned reads, trees, issues,
+  and pull requests.
 - `MockEvidenceProvider` — fixtures for tests, `--mode mock`, and the eval harness.
 - `HybridRepoExplainer` / `DeepWikiExplainer` — the MCP `explainRepoPattern` tool.
 
@@ -103,8 +102,8 @@ not on the research path.
 
 ## Design rules
 
-- Core logic depends on the `EvidenceProvider` interface, never on Octocode, DeepWiki
-  or GitHub directly.
+- Core logic depends on the `EvidenceProvider` interface, never on GitHub or
+  DeepWiki directly.
 - A supported claim means one same-subject observation states the asserted text; it
   never claims behavior. Documentation and changelog files need an `advertised` fact.
 - Runs are honest about budget: the ledger records every unit spent, the receipt names

@@ -75,7 +75,7 @@ type Signal = {
 ```ts
 type EvidenceAnchor = {
   id: string;
-  provider: "octocode" | "github" | "deepwiki" | "local" | "mock";
+  provider: "github" | "deepwiki" | "local" | "mock";
   repo?: string;
   ref?: string;
   path: string;
@@ -116,7 +116,7 @@ type ScoredCandidate = {
 ```ts
 type RepoPatternExplanation = {
   repo: string;
-  source: "deepwiki" | "octocode_fallback" | "hybrid" | "mock";
+  source: "deepwiki" | "github_fallback" | "hybrid" | "mock";
   freshness?: {
     checkedAt: string;
     lastIndexedAt?: string;

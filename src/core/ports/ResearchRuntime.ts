@@ -18,8 +18,7 @@ export interface RunStore {
 }
 
 export interface EvidenceOptions {
-  mode?: "mock" | "octocode" | "github" | "gh" | "hybrid";
-  pinRevisions?: boolean;
+  mode?: "mock" | "github" | "gh";
   noCache?: boolean;
 }
 

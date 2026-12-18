@@ -18,17 +18,13 @@ export { ResearchError, providerNotConfigured, type ResearchErrorCode } from "./
 export * from "./adapters/EvidenceProvider.js";
 export { MockEvidenceProvider, MOCK_FILE_CONTENTS } from "./adapters/MockEvidenceProvider.js";
 export {
-  OctocodeEvidenceProvider,
-  normalizeSearchResponse,
-  splitQueryTerms,
-  type OctocodeEvidenceProviderConfig,
-  type OctocodeSearchResponse,
-  type OctocodeToolCaller,
-} from "./adapters/OctocodeEvidenceProvider.js";
-export {
   GitHubEvidenceProvider,
   type GitHubEvidenceProviderConfig,
 } from "./adapters/GitHubEvidenceProvider.js";
+export {
+  GhGitHubEvidenceProvider,
+  type GhGitHubEvidenceProviderConfig,
+} from "./adapters/github-gh/index.js";
 export {
   DeepWikiExplainer,
   applyFreshnessPolicy,
@@ -42,18 +38,12 @@ export {
   type HybridRepoExplainerConfig,
 } from "./adapters/HybridRepoExplainer.js";
 export {
-  setOctocodeToolCaller,
-  getOctocodeToolCaller,
   setDeepWikiAskQuestion,
   getDeepWikiAskQuestion,
-  loadOctocodeToolCallerFromEnv,
   loadDeepWikiAskQuestionFromEnv,
-  resolveOctocodeProvider,
   resolveDeepWikiExplainer,
-  OCTOCODE_BRIDGE_ENV,
   DEEPWIKI_BRIDGE_ENV,
   type DeepWikiAskQuestion,
-  type ResolveOctocodeProviderOptions,
   type ResolveDeepWikiExplainerOptions,
 } from "./adapters/bridge.js";
 export { FileResearchCache } from "./cache/FileResearchCache.js";

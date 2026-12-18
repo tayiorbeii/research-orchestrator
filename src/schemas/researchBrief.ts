@@ -102,8 +102,7 @@ export type BudgetLimits = Schema.Schema.Type<typeof BudgetLimitsSchema>;
 
 /** Default brief deadline: suits deterministic mock runs. Live runs get
  * LIVE_DEFAULT_DEADLINE_MS (core/brief/runBudgets.ts) unless the brief or the
- * operator sets another; this is a whole-run limit, not the per-call
- * RESEARCH_OCTOCODE_TIMEOUT_MS. */
+ * operator sets another; this is a whole-run limit, not a per-request timeout. */
 export const DEFAULT_BRIEF_DEADLINE_MS = 60_000;
 
 export const DEFAULT_BRIEF_BUDGETS: Readonly<BudgetLimits> = Object.freeze({

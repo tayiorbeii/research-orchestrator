@@ -481,13 +481,13 @@ function renderRecoveryChecklistMd(run: ResearchRun, status: RunStatus): string 
 - [ ] Confirm the goal was classified correctly (research/migration vs. application build).
 
 ## Verify the evidence provider
-- [ ] Confirm the Octocode bridge is configured (RESEARCH_OCTOCODE_BRIDGE, transport, auth).
+- [ ] Confirm GitHub authentication is configured (\`gh auth status\`, \`GITHUB_TOKEN\`/\`GH_TOKEN\`, or \`research-orchestrator doctor\`).
 - [ ] Distinguish a transport/auth failure from a genuine empty result (see Diagnostics).
 - [ ] Check rate limits / quotas if searches returned nothing.
-- [ ] Re-run with RESEARCH_OCTOCODE_DEBUG=1 and inspect generated probes + provider responses.
+- [ ] Inspect generated probes + provider responses in \`evidence.json\`.
 
 ## Broaden discovery
-- [ ] Run each repo_search probe individually against ghSearchRepos and inspect results.
+- [ ] Run each repo_search probe individually against \`research-orchestrator gh search-repos\` and inspect results.
 - [ ] For migration goals, add the source and target project repos/docs as explicit candidates.
 - [ ] Add official documentation URLs as explicit hints if discovery keeps missing the project.
 
@@ -501,7 +501,7 @@ function renderRecoveryChecklistMd(run: ResearchRun, status: RunStatus): string 
 function recoveryQuestions(status: RunStatus): string[] {
   const q: string[] = [];
   if (status.reasons.includes("provider_search_failed")) {
-    q.push("Is the evidence provider (Octocode bridge) configured and authenticated?");
+    q.push("Is the GitHub evidence provider configured and authenticated?");
   }
   if (status.reasons.includes("no_candidates")) {
     q.push("Did the generated probes match real repositories? Are the product names correct?");
@@ -522,7 +522,7 @@ function recoverySteps(status: RunStatus): string[] {
   return [
     "Inspect research.md \"What was searched\" to confirm probes targeted the right entities.",
     status.reasons.includes("provider_search_failed")
-      ? "Fix the provider/transport: set RESEARCH_OCTOCODE_BRIDGE, verify auth, and re-run."
+      ? "Fix the provider/auth configuration: verify `gh auth status` or `GITHUB_TOKEN`/`GH_TOKEN`, run `research-orchestrator doctor`, and re-run."
       : "If discovery missed the project, add the official repo/docs URL as an explicit hint or candidate.",
     "Provide structured hints (requiredConcepts, likelyFiles, proofRequirements) for novel domains.",
     "Re-run into a new output directory and compare; do not overwrite inconclusive artifacts.",

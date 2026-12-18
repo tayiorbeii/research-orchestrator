@@ -10,7 +10,7 @@ import type { SourceObservation } from "../schemas/researchContracts.js";
  */
 
 const SECRET_KEY_FRAGMENT =
-  "(?:TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE[_-]?KEY|API[_-]?KEY|AUTH[_-]?SECRET|GITHUB[_-]?TOKEN|GH[_-]?TOKEN|OCTOCODE[_-]?TOKEN|RESEND[_-]?KEY|JWT[_-]?PRIVATE[_-]?KEY|ACCESS[_-]?KEY|CLIENT[_-]?SECRET)";
+  "(?:TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE[_-]?KEY|API[_-]?KEY|AUTH[_-]?SECRET|GITHUB[_-]?TOKEN|GH[_-]?TOKEN|RESEND[_-]?KEY|JWT[_-]?PRIVATE[_-]?KEY|ACCESS[_-]?KEY|CLIENT[_-]?SECRET)";
 
 const KEY_NAME = `[A-Za-z0-9_.-]*${SECRET_KEY_FRAGMENT}[A-Za-z0-9_.-]*`;
 

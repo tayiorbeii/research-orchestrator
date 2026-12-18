@@ -1,14 +1,22 @@
 import { FileResearchCache } from "../../cache/FileResearchCache.js";
 import { findImplementations as find, findImplementationsInputSchema, type FindDependencies } from "../../core/contracts/findImplementations.js";
+import { ResearchError } from "../../core/errors.js";
 import type { EvidenceOptions } from "../../core/ports/ResearchRuntime.js";
 import { decodeStrictSync } from "../../schemas/schemaHelpers.js";
 import { resolveManagedEvidenceProvider, type LiveLayerOptions } from "../../surfaces/layers.js";
 
 export { findImplementationsBaseInputSchema, findImplementationsInputSchema, type FindImplementationsInput } from "../../core/contracts/findImplementations.js";
 
-export async function resolveProvider(mode: string | undefined, options: { pinRevisions?: boolean } = {}) {
-  const selected = mode === "octocode" || mode === "github" || mode === "gh" || mode === "hybrid" ? mode : "mock";
-  const managed = await resolveManagedEvidenceProvider({ ...options, mode: selected, noCache: true });
+export async function resolveProvider(mode?: string) {
+  const selected = mode === undefined ? "github" : mode;
+  if (selected !== "mock" && selected !== "github" && selected !== "gh") {
+    throw new ResearchError(
+      "invalid_mode",
+      `Unsupported evidence provider mode '${selected}' (expected mock | github | gh).`,
+      { recoverable: false, suggestedAction: "Pass mode 'github', 'gh', or 'mock'." },
+    );
+  }
+  const managed = await resolveManagedEvidenceProvider({ mode: selected, noCache: true });
   await managed.close();
   return managed.provider;
 }
@@ -19,7 +27,7 @@ export async function findImplementations(
   options: LiveLayerOptions = {},
 ) {
   const parsed = decodeStrictSync(findImplementationsInputSchema, input);
-  const providerOptions: EvidenceOptions = { mode: parsed.mode, pinRevisions: parsed.pinRevisions, noCache: parsed.noCache ?? options.noCache };
+  const providerOptions: EvidenceOptions = { mode: parsed.mode, noCache: parsed.noCache ?? options.noCache };
   const managed = await resolveManagedEvidenceProvider({ ...options, ...providerOptions });
   try {
     return await find(parsed, { ...deps, provider: managed.provider, runs: new FileResearchCache(options.cacheDir), noCache: options.noCache });

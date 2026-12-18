@@ -39,7 +39,7 @@ export function loadKitEnv(root = kitRoot, env = process.env): "missing" | "plac
       }
       // The shipped stdio defaults can work with gh alone. Classify the
       // file independently of the live probe and ignore commented examples.
-      if (/^(?:RESEARCH_OCTOCODE_|GH_TOKEN$|GITHUB_TOKEN$)/.test(key)) {
+      if (/^(?:GH_TOKEN$|GITHUB_TOKEN$|RESEARCH_DEEPWIKI_BRIDGE$)/.test(key)) {
         if (!value || /^(?:replace[-_]|your[-_]|placeholder|changeme|<)/i.test(value)) {
           placeholder = true;
           continue;

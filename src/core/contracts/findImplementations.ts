@@ -33,14 +33,14 @@ export const findImplementationsBaseInputSchema = mutableStruct({
   language: optional(Schema.String),
   maxCandidates: optional(Integer.check(Schema.isGreaterThan(0))),
   maxReposToProve: optional(Integer.check(Schema.isGreaterThan(0))),
-  mode: optional(Schema.Literals(["mock", "octocode", "github", "gh", "hybrid"])).annotate({ description: "Evidence provider mode; defaults to mock." }),
+  mode: optional(Schema.Literals(["mock", "github", "gh"])).annotate({ description: "Evidence provider mode; defaults to github." }),
   outDir: optional(Schema.NonEmptyString),
   noCache: optional(Schema.Boolean),
-  pinRevisions: optional(Schema.Boolean).annotate({ description: "In octocode/hybrid mode, pin each repository to a commit SHA through the GitHub token so observations bind to immutable revisions." }),
+  pinRevisions: optional(Schema.Boolean).annotate({ description: "GitHub mode pins every repository observation to a commit SHA automatically; retained as an optional compatibility flag." }),
   deepwiki: optional(mutableStruct({
     enabled: optional(Schema.Boolean),
     maxAgeDays: optional(JsNumber),
-    fallbackToOctocode: optional(Schema.Boolean),
+    fallbackToExactEvidence: optional(Schema.Boolean),
   })),
 });
 
@@ -90,7 +90,8 @@ export async function findImplementations(parsed: FindImplementationsInput, deps
   if (validation.issues.length > 0) throw new ResearchError("invalid_feature_spec", `Invalid research brief: ${validation.issues.map((issue) => issue.code).join(", ")}`);
   const drafted = validation.brief;
   const brief = parsed.brief ? drafted : withLegacyTerms(drafted, [...(parsed.mustHave ?? []), ...(parsed.shouldHave ?? [])]);
-  const live = (parsed.mode ?? "mock") !== "mock";
+  const effectiveMode = parsed.mode ?? (provider.name === "mock" ? "mock" : "github");
+  const live = effectiveMode !== "mock";
   const budgets = resolveRunBudgets(brief.budgets, { live, overrides: parsed.budgetOverrides });
   deps.onBudgets?.(budgets);
   const run = await (deps.executeBrief ?? executeBrief)({ ...brief, budgets }, {
@@ -113,7 +114,7 @@ export async function findImplementations(parsed: FindImplementationsInput, deps
 
   return {
     runId: run.id,
-    mode: parsed.mode ?? "mock",
+    mode: effectiveMode,
     provider: provider.name,
     evidenceOrigin: run.evidenceOrigin,
     featureSpec: run.featureSpec,

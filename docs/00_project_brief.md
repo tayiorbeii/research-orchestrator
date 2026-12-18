@@ -6,7 +6,7 @@ Research Orchestrator
 
 ## One-sentence summary
 
-A workflow engine that uses Octocode, GitHub, optional DeepWiki enrichment, and local evidence processing to find implementation examples, score repositories, extract patterns, and generate grounded implementation plans.
+A workflow engine that uses owned GitHub adapters, optional DeepWiki enrichment, and local evidence processing to find implementation examples, score repositories, extract patterns, and generate grounded implementation plans.
 
 ## Problem
 
@@ -31,14 +31,13 @@ A developer using AI coding agents and parallel subagents who wants grounded imp
 4. Score candidates with explicit proof requirements.
 5. Read exact file evidence and preserve anchors.
 6. Use DeepWiki when it adds high-level repo explanation.
-7. Fall back to Octocode/local evidence when DeepWiki is unavailable or stale.
+7. Fall back to exact GitHub/local evidence when DeepWiki is unavailable or stale.
 8. Produce artifacts that a coding agent can consume directly.
 
 ## Non-goals
 
 For the initial release, do not build:
 
-- a replacement for Octocode
 - a full code search engine
 - a global GitHub index
 - a vector database
@@ -48,7 +47,7 @@ For the initial release, do not build:
 
 ## Core insight
 
-Octocode is strongest as an evidence engine. What is missing is a task-specific workflow layer that understands research intent, candidate scoring, evidence requirements, and planning artifacts.
+Owned GitHub REST and `gh` CLI adapters handle evidence gathering directly. What makes the pipeline grounded is a task-specific workflow layer that understands research intent, candidate scoring, evidence requirements, and planning artifacts.
 
 ## MVP user story
 

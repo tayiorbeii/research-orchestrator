@@ -8,7 +8,7 @@ DeepWiki is an optional repo-explanation accelerator. It should help answer high
 
 ```text
 DeepWiki explains.
-Octocode verifies.
+Exact GitHub source evidence verifies.
 ```
 
 ## Adapter interface
@@ -52,7 +52,7 @@ type ExplainInput = {
 
 ```ts
 type ExplainOutput = {
-  provider: "deepwiki" | "octocode-fallback" | "hybrid";
+  provider: "deepwiki" | "github-fallback" | "hybrid" | "mock";
   repo: string;
   answers: RepoQuestionAnswer[];
   freshness?: CapabilityResult;
@@ -68,7 +68,7 @@ Default:
 {
   "maxAgeDays": 30,
   "fallbackWhenStale": true,
-  "verifyCriticalClaimsWithOctocode": true
+  "verifyCriticalClaimsWithExactEvidence": true
 }
 ```
 
@@ -87,7 +87,7 @@ Default:
 
 ## Fallback triggers
 
-Use Octocode fallback if:
+Use exact-evidence GitHub fallback if:
 
 - DeepWiki page does not exist.
 - DeepWiki is stale.
@@ -101,11 +101,11 @@ Use Octocode fallback if:
 ## Fallback flow
 
 ```text
-ghViewRepoStructure
-  -> ghSearchCode for anchors
-  -> ghGetFileContent for exact slices
-  -> ghCloneRepo if many files or AST/LSP needed
-  -> localSearchCode / structural / LSP
+getRepoTree
+  -> searchCode for anchors
+  -> getFile for exact slices
+  -> cloneRepo if many files or AST/call-graph needed
+  -> local code-intel / structural analysis
   -> synthesize answers
 ```
 

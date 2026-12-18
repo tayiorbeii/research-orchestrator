@@ -124,7 +124,7 @@ Acceptance:
 
 Implement:
 
-- `OctocodeEvidenceProvider`
+- `GhGitHubEvidenceProvider`
 - `GitHubEvidenceProvider`
 - `DeepWikiExplainer`
 

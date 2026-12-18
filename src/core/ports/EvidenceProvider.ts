@@ -181,7 +181,7 @@ export interface LocalRepoRef {
 
 /**
  * Core evidence interface from docs/01_architecture.md. Core logic depends
- * on this interface only — never on Octocode/GitHub/DeepWiki directly.
+ * on this interface only — never on GitHub or DeepWiki directly.
  */
 export interface EvidenceProvider {
   readonly name: EvidenceProviderName;
@@ -233,7 +233,7 @@ export interface ExplainInput {
 export type CitationEvidenceAnchor = EvidenceAnchor & { verified?: boolean; mismatchReason?: string };
 
 export interface ExplainOutput {
-  provider: "deepwiki" | "octocode-fallback" | "hybrid" | "mock";
+  provider: "deepwiki" | "github-fallback" | "hybrid" | "mock";
   repo: string;
   evidencePolicyVersion?: "phase1_exact_quotation_v1" | "phase2_claim_evidence_v2" | "legacy_unvalidated";
   answers: RepoQuestionAnswer[];
