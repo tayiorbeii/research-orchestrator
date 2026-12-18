@@ -24,10 +24,15 @@ export const LEGACY_MIGRATED_PROVIDER = Symbol("research-orchestrator/legacyMigr
 export const CACHED_VISIBILITY_RESULT = Symbol("research-orchestrator/cachedVisibilityResult");
 /** Non-enumerable marker carrying live visibility observed during a fallback probe (for example, a 404 metadata check). */
 export const OBSERVED_REPO_VISIBILITY = Symbol("research-orchestrator/observedRepoVisibility");
+/** Internal live visibility check symbol bypassing TTL and validator caches before persisting or emitting source evidence. */
+export const VERIFY_REPO_VISIBILITY_LIVE = Symbol("research-orchestrator/verifyRepoVisibilityLive");
 export interface ObservedRepoVisibility {
   readonly repo: string;
   readonly canonicalRepo?: string;
   readonly visibility: RepoVisibilityState;
+}
+export interface LiveVisibilityVerifiableProvider {
+  [VERIFY_REPO_VISIBILITY_LIVE]?(repo: string): Promise<ObservedRepoVisibility>;
 }
 export interface LegacyProviderTagged {
   readonly [LEGACY_MIGRATED_PROVIDER]?: string;
@@ -110,6 +115,25 @@ export function inferRepoVisibility(meta: { visibility?: string; private?: boole
   if (meta.private === true) return "private";
   if (meta.visibility == null && meta.private === false) return "public";
   return "unknown";
+}
+
+export async function verifyLiveRepoVisibility(
+  provider: EvidenceProvider,
+  repo: string,
+): Promise<ObservedRepoVisibility> {
+  try {
+    const verifiable = provider as EvidenceProvider & LiveVisibilityVerifiableProvider;
+    if (typeof verifiable[VERIFY_REPO_VISIBILITY_LIVE] === "function") {
+      return await verifiable[VERIFY_REPO_VISIBILITY_LIVE](repo);
+    }
+    const meta = await provider.getRepoMetadata({ repo });
+    if (isCachedVisibilityResult(meta)) {
+      return { repo, ...(meta.repo ? { canonicalRepo: meta.repo } : {}), visibility: "unknown" };
+    }
+    return { repo, ...(meta.repo ? { canonicalRepo: meta.repo } : {}), visibility: inferRepoVisibility(meta) };
+  } catch {
+    return { repo, visibility: "unknown" };
+  }
 }
 
 export function trackRepoVisibility(provider: EvidenceProvider): {
@@ -204,6 +228,39 @@ export function trackRepoVisibility(provider: EvidenceProvider): {
             return meta;
           } catch (error) {
             recordWithAliases(args[0]?.repo, "unknown", true);
+            throw error;
+          }
+        };
+      }
+      if (prop === VERIFY_REPO_VISIBILITY_LIVE) {
+        return async (repo: string): Promise<ObservedRepoVisibility> => {
+          const observed = await verifyLiveRepoVisibility(target, repo);
+          linkAlias(repo, observed.canonicalRepo);
+          recordWithAliases(repo, observed.visibility, true);
+          if (observed.canonicalRepo) recordWithAliases(observed.canonicalRepo, observed.visibility, true);
+          return observed;
+        };
+      }
+      if (prop === "getRepoTree" || prop === "resolveRevision") {
+        const method = prop === "getRepoTree" ? target.getRepoTree : target.resolveRevision;
+        if (typeof method !== "function") return undefined;
+        return async (...args: [import("./EvidenceProvider.js").RepoRef]) => {
+          try {
+            const out = await (method as (input: import("./EvidenceProvider.js").RepoRef) => Promise<unknown>).apply(target, args);
+            const observed = readObservedRepoVisibility(out);
+            if (observed) {
+              linkAlias(args[0]?.repo, observed.canonicalRepo);
+              recordWithAliases(args[0]?.repo, observed.visibility, true);
+              if (observed.canonicalRepo) recordWithAliases(observed.canonicalRepo, observed.visibility, true);
+            }
+            return out;
+          } catch (error) {
+            const observed = readObservedRepoVisibility(error);
+            if (observed) {
+              linkAlias(args[0]?.repo, observed.canonicalRepo);
+              recordWithAliases(args[0]?.repo, observed.visibility, true);
+              if (observed.canonicalRepo) recordWithAliases(observed.canonicalRepo, observed.visibility, true);
+            }
             throw error;
           }
         };

@@ -10,7 +10,7 @@ import { DeepWikiOrientationExplainer } from "../../adapters/deepwiki-mcp/index.
 import { ResearchError } from "../../core/errors.js";
 import { EVIDENCE_POLICY_VERSION, RESEARCH_RUN_V2_EVIDENCE_POLICY_VERSION } from "../../core/evidencePolicy.js";
 import { FileResearchCache } from "../../cache/FileResearchCache.js";
-import { inferRepoVisibility, trackRepoVisibility } from "../../core/ports/ResearchRuntime.js";
+import { trackRepoVisibility, verifyLiveRepoVisibility } from "../../core/ports/ResearchRuntime.js";
 import { resolveManagedEvidenceProvider, type LiveLayerOptions } from "../../surfaces/layers.js";
 import { deriveCoverage } from "../../core/assessment/coverage.js";
 import type { SourceObservation } from "../../schemas/researchContracts.js";
@@ -122,9 +122,8 @@ export async function explainRepoPattern(input: unknown, options: ExplainRepoPat
       signal: AbortSignal | undefined = options.signal,
     ): Promise<"public" | "private" | "unknown"> => {
       try {
-        const meta = await raceWithAbort(provider.getRepoMetadata({ repo: ref.repo }), signal);
-        const inferred = inferRepoVisibility(meta);
-        return inferred === "internal" ? "private" : inferred;
+        const observed = await raceWithAbort(verifyLiveRepoVisibility(provider, ref.repo), signal);
+        return observed.visibility === "internal" ? "private" : observed.visibility;
       } catch (error) {
         if (error instanceof ResearchError && error.code === "deepwiki_unavailable" && signal?.aborted) {
           throw error;
@@ -250,6 +249,23 @@ export async function explainRepoPattern(input: unknown, options: ExplainRepoPat
       assessments: [], coverage, outcome, candidateStates, explanationResults,
     };
     if (!options.noCache) {
+      if (mode !== "mock") {
+        const reposToVerify = new Map<string, string>();
+        const addRepo = (repo: string | undefined) => {
+          if (!repo) return;
+          const key = repo.toLowerCase();
+          if (!reposToVerify.has(key) && visibility.get(key) === "public") {
+            reposToVerify.set(key, repo);
+          }
+        };
+        for (const candidate of candidates) addRepo(candidate.repo);
+        for (const repo of parsed.repos) addRepo(repo);
+        for (const explanation of explanations) addRepo(explanation.repo);
+        for (const observation of observations) addRepo(observation.repo);
+        for (const repo of reposToVerify.values()) {
+          await raceWithAbort(verifyLiveRepoVisibility(provider, repo), options.signal);
+        }
+      }
       const saved = await new FileResearchCache(options.cacheDir).saveRun(run, { repoVisibility: visibility });
       if (!saved) {
         run.warnings.push("Run was not cached locally because repository visibility could not be confirmed as public.");

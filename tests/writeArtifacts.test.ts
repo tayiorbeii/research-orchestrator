@@ -10,6 +10,14 @@ import { findImplementations } from "../src/core/contracts/findImplementations.j
 import { trackRepoVisibility } from "../src/core/ports/ResearchRuntime.js";
 import { redactSecrets } from "../src/core/redact.js";
 import { MockEvidenceProvider } from "../src/adapters/MockEvidenceProvider.js";
+import { GitHubEvidenceProvider } from "../src/adapters/GitHubEvidenceProvider.js";
+import {
+  CachedEvidenceProvider,
+  openResearchDb,
+  SqliteCacheStore,
+  SqliteQuotaCoordinator,
+} from "../src/adapters/sqlite-store/index.js";
+import { FileResearchCache } from "../src/cache/FileResearchCache.js";
 import type { ResearchRunV2 } from "../src/schemas/index.js";
 import type { ResearchBrief } from "../src/schemas/researchBrief.js";
 
@@ -660,6 +668,153 @@ describe("writePlanArtifact unconfirmed visibility guard", () => {
       );
       const optedInJson = await readFile(join(optedInDir, "evidence.json"), "utf8");
       expect(optedInJson).toContain("RESTRICTED_RUNID_MATCH_456");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("re-verifies public visibility live before writing artifacts or caching runs when a repo flips private mid-run", async () => {
+    const sha = "e".repeat(40);
+    const root = await mkdtemp(join(tmpdir(), "ro-flip-midrun-"));
+    try {
+      const repo = "acme/flipped-live";
+      const pkgBody = JSON.stringify({
+        name: "flipped-pkg",
+        description: "PRIVATE_SOURCE_SENTINEL",
+        dependencies: { "midrun-secret-pkg": "1.2.3" },
+        scripts: { check: "echo 1 && node ./scripts/flipped-secret.sh" },
+      });
+      const blobSha = await (async () => {
+        const { createHash } = await import("node:crypto");
+        return createHash("sha1").update(`blob ${Buffer.byteLength(pkgBody)}\0`).update(pkgBody).digest("hex");
+      })();
+
+      let repoFlippedPrivate = false;
+      const makeFlipFetch = (): typeof fetch => async (input) => {
+        const url = String(input);
+        if (url.endsWith(`/repos/${repo}`)) {
+          return Response.json(repoFlippedPrivate
+            ? { full_name: repo, owner: { login: "acme" }, name: "flipped-live", default_branch: "main", private: true, visibility: "private" }
+            : { full_name: repo, owner: { login: "acme" }, name: "flipped-live", default_branch: "main", private: false, visibility: "public" });
+        }
+        if (url.endsWith(`/repos/${repo}/commits/main`)) {
+          return new Response(sha, { status: 200 });
+        }
+        if (url.includes(`/repos/${repo}/contents/package.json`)) {
+          // Flip repo private before or right as contents return authenticated 200 OK.
+          repoFlippedPrivate = true;
+          return Response.json({
+            path: "package.json",
+            type: "file",
+            sha: blobSha,
+            encoding: "base64",
+            size: Buffer.byteLength(pkgBody),
+            content: Buffer.from(pkgBody).toString("base64"),
+          });
+        }
+        return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
+      };
+
+      const brief: ResearchBrief = {
+        id: "midrun-flip-artifacts",
+        revision: 1,
+        goal: "Check mid-run visibility flip during findImplementations.",
+        questions: [{
+          id: "q1",
+          statement: "Does package.json declare midrun-secret-pkg?",
+          intentHints: ["library_usage"],
+          required: true,
+          answerScope: "one example",
+          obligations: [{ facts: [{ kind: "dependency", packageName: "midrun-secret-pkg", file: "package.json" }], combine: "all", scope: "same_repository" }],
+        }],
+        mechanisms: [],
+        vocabulary: [{ id: "v1", text: "midrun-secret-pkg", questionIds: ["q1"], kind: "package", origin: "user_supplied", status: "observed", sourceRefs: ["operator-request"] }],
+        seeds: [{ repo, origin: "user_supplied", paths: ["package.json", "other.ts"] }],
+        allowedSourceKinds: ["repository_file"],
+        budgets: { maxQuestions: 2, queryUnits: 0, reconnaissanceReads: 0, fileReads: 2, fileReadsPerRepo: 2, refinementRounds: 0, refinementProbes: 0, deadlineMs: 60_000 },
+        readiness: { status: "ready" },
+        lookupOutcomes: [],
+      };
+      // Also exercise post-executeBrief flip where no 404 probe ran during collection.
+      const singlePathBrief: ResearchBrief = {
+        ...brief,
+        id: "midrun-flip-single-path",
+        seeds: [{ repo, origin: "user_supplied", paths: ["package.json"] }],
+        budgets: { ...brief.budgets, fileReads: 1, fileReadsPerRepo: 1 },
+      };
+
+      // Case A1: --no-cache + outDir with raw GitHubEvidenceProvider (mid-collectEvidence flip)
+      const noCacheOut = join(root, "nocache-out");
+      const rawProvider = new GitHubEvidenceProvider({ token: "test-token", fetchImpl: makeFlipFetch() });
+      const rawFound = await findImplementations(
+        { brief, mode: "github", outDir: noCacheOut, noCache: true },
+        { provider: rawProvider, runs: { loadRun: async () => { throw new Error("unused"); }, saveRun: async () => "" }, noCache: true },
+      );
+      expect(rawFound.warnings.join("\n")).not.toContain("node ./scripts/flipped-secret.sh");
+      for (const file of ["research.md", "plan.md", "evidence.json", "implementation-checklist.md"]) {
+        const text = await readFile(join(noCacheOut, file), "utf8");
+        expect(text, file).not.toContain("flipped-pkg");
+        expect(text, file).not.toContain("PRIVATE_SOURCE_SENTINEL");
+        expect(text, file).not.toContain("1.2.3");
+        expect(text, file).not.toContain('"dependencies"');
+        expect(text, file).not.toContain("node ./scripts/flipped-secret.sh");
+      }
+
+      // Case A2: post-executeBrief flip with single-path seed (visibility still "public" until pre-write live recheck)
+      repoFlippedPrivate = false;
+      const singleOut = join(root, "single-out");
+      const singleProvider = new GitHubEvidenceProvider({ token: "test-token", fetchImpl: makeFlipFetch() });
+      const singleFound = await findImplementations(
+        { brief: singlePathBrief, mode: "github", outDir: singleOut, noCache: true },
+        { provider: singleProvider, runs: { loadRun: async () => { throw new Error("unused"); }, saveRun: async () => "" }, noCache: true },
+      );
+      expect(singleFound.warnings.join("\n")).not.toContain("node ./scripts/flipped-secret.sh");
+      for (const file of ["research.md", "plan.md", "evidence.json", "implementation-checklist.md"]) {
+        const text = await readFile(join(singleOut, file), "utf8");
+        expect(text, file).not.toContain("flipped-pkg");
+        expect(text, file).not.toContain("PRIVATE_SOURCE_SENTINEL");
+        expect(text, file).not.toContain("1.2.3");
+        expect(text, file).not.toContain('"dependencies"');
+        expect(text, file).not.toContain("node ./scripts/flipped-secret.sh");
+      }
+      const singleEvidence = JSON.parse(await readFile(join(singleOut, "evidence.json"), "utf8")) as {
+        observations: Array<{ excerpt?: string; redacted?: boolean }>;
+        assessments: Array<{ limitations: string[] }>;
+      };
+      expect(singleEvidence.observations[0]?.excerpt).toBeUndefined();
+      expect(singleEvidence.observations[0]?.redacted).toBe(true);
+      expect(singleEvidence.assessments[0]?.limitations.join(" ")).toContain("omitted");
+
+      // Case B: CachedEvidenceProvider + FileResearchCache + outDir
+      repoFlippedPrivate = false;
+      const cacheRoot = join(root, "cached-root");
+      const db = openResearchDb({ rootDir: cacheRoot });
+      try {
+        const sqliteCache = new SqliteCacheStore(db);
+        const sqliteQuota = new SqliteQuotaCoordinator(db);
+        const cachedOut = join(root, "cached-out");
+        const underlying = new GitHubEvidenceProvider({ token: "test-token", fetchImpl: makeFlipFetch(), quota: sqliteQuota });
+        const cachedProvider = new CachedEvidenceProvider(underlying, sqliteCache, sqliteQuota, { metadataTtlMs: 0 });
+        const runCache = new FileResearchCache(join(cacheRoot, ".research-cache"));
+        const cachedFound = await findImplementations(
+          { brief, mode: "github", outDir: cachedOut },
+          { provider: cachedProvider, runs: runCache },
+        );
+        expect(cachedFound.warnings.join("\n")).toContain("Run was not cached locally because repository visibility could not be confirmed as public.");
+        expect(cachedFound.warnings.join("\n")).not.toContain("node ./scripts/flipped-secret.sh");
+        await expect(readdir(join(cacheRoot, ".research-cache", "runs"))).rejects.toMatchObject({ code: "ENOENT" });
+        expect(db.db.prepare("SELECT * FROM public_blobs WHERE LOWER(repo) = ?").all(repo)).toHaveLength(0);
+        for (const file of ["research.md", "plan.md", "evidence.json", "implementation-checklist.md"]) {
+          const text = await readFile(join(cachedOut, file), "utf8");
+          expect(text, file).not.toContain("flipped-pkg");
+          expect(text, file).not.toContain("PRIVATE_SOURCE_SENTINEL");
+          expect(text, file).not.toContain("1.2.3");
+          expect(text, file).not.toContain('"dependencies"');
+          expect(text, file).not.toContain("node ./scripts/flipped-secret.sh");
+        }
+      } finally {
+        db.close();
+      }
     } finally {
       await rm(root, { recursive: true, force: true });
     }

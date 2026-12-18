@@ -19,7 +19,7 @@ import {
 import { ResearchError } from "../src/core/errors.js";
 import { CacheStorePort } from "../src/core/ports/CacheStore.js";
 import { QuotaCoordinatorPort } from "../src/core/ports/QuotaCoordinator.js";
-import { markCachedVisibilityResult, trackRepoVisibility } from "../src/core/ports/ResearchRuntime.js";
+import { markCachedVisibilityResult, readObservedRepoVisibility, trackRepoVisibility } from "../src/core/ports/ResearchRuntime.js";
 import type { SearchProbe } from "../src/schemas/index.js";
 
 const repo = "example/source";
@@ -258,6 +258,8 @@ describe("cached evidence provider", () => {
     for (const req of [first, second, third]) await cached.getFile(req);
     await cached.searchCode([probe]);
     await cached.searchRepos({ query });
+    const metaCallsBeforeReopen = meta.mock.calls.length;
+    expect(metaCallsBeforeReopen).toBe(4);
 
     const reopened = openResearchDb({ rootDir: root });
     try {
@@ -271,7 +273,7 @@ describe("cached evidence provider", () => {
       expect(file).toHaveBeenCalledTimes(3);
       expect(code).toHaveBeenCalledTimes(1);
       expect(repos).toHaveBeenCalledTimes(1);
-      expect(meta).toHaveBeenCalledTimes(1);
+      expect(meta).toHaveBeenCalledTimes(metaCallsBeforeReopen);
       handle.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
       expect(readFileSync(handle.dbPath).includes(query)).toBe(false);
       now += 1;
@@ -622,5 +624,54 @@ describe("cached evidence provider", () => {
     expect(trackedChain.visibility.get("chain/c")).toBe("unknown");
     await trackedChain.provider.getFile({ repo: "chain/a", path: "d.ts", ref: sha });
     expect(handle.db.prepare("SELECT * FROM public_blobs WHERE LOWER(repo) = 'chain/a'").all()).toHaveLength(0);
+  });
+
+  it("blocks public persistence and evicts earlier repo cache when visibility flips private mid-session", async () => {
+    const targetRepo = "example/mid-session-flip";
+    const priorSha = "b".repeat(40);
+    const provider = mockProvider();
+    let isPrivate = false;
+    vi.spyOn(provider, "getRepoMetadata").mockImplementation(async () => ({
+      repo: targetRepo,
+      owner: "example",
+      name: "mid-session-flip",
+      visibility: isPrivate ? "private" : "public",
+    }));
+    vi.spyOn(provider, "getFile").mockImplementation(async (input) => ({
+      provider: "mock",
+      ...input,
+      resolvedRevision: input.ref ?? sha,
+      readStatus: "complete",
+      content: input.path === "public.ts" ? "export const openData = 1;" : "export const restrictedData = 2;",
+    }));
+    vi.spyOn(provider, "getRepoTree").mockResolvedValue({
+      repo: targetRepo,
+      sha,
+      paths: ["restricted/file.ts"],
+      entries: [{ path: "restricted/file.ts", type: "blob" }],
+      truncated: false,
+    });
+
+    const cached = new CachedEvidenceProvider(provider, cache, quota, { metadataTtlMs: 60_000 });
+    const tracked = trackRepoVisibility(cached);
+
+    // Phase 1: public metadata confirms initial public read & populates cache.
+    expect((await tracked.provider.getRepoMetadata({ repo: targetRepo })).visibility).toBe("public");
+    expect((await tracked.provider.getFile({ repo: targetRepo, path: "public.ts", ref: priorSha })).content).toBe("export const openData = 1;");
+    expect(handle.db.prepare("SELECT * FROM public_blobs WHERE LOWER(repo) = ?").all(targetRepo)).toHaveLength(1);
+
+    // Flip repo visibility to private WITHOUT letting metadataTtlMs expire.
+    isPrivate = true;
+    const postFlipRead = await tracked.provider.getFile({ repo: targetRepo, path: "secret.ts", ref: sha });
+    expect(postFlipRead.content).toBe("export const restrictedData = 2;");
+    expect(readObservedRepoVisibility(postFlipRead)?.visibility).toBe("private");
+    expect(tracked.visibility.get(targetRepo)).toBe("private");
+
+    const postFlipTree = await tracked.provider.getRepoTree!({ repo: targetRepo, ref: sha });
+    expect(postFlipTree.paths).toEqual(["restricted/file.ts"]);
+
+    // New private file & tree must not be persisted, and prior repo cache rows are cleared.
+    expect(handle.db.prepare("SELECT * FROM public_blobs WHERE LOWER(repo) = ?").all(targetRepo)).toHaveLength(0);
+    expect(handle.db.prepare("SELECT * FROM http_validators WHERE LOWER(repo) = ?").all(targetRepo)).toHaveLength(0);
   });
 });

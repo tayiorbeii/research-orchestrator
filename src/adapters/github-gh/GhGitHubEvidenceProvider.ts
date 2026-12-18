@@ -2,7 +2,15 @@ import { createHash } from "node:crypto";
 import { repoVisibility } from "../githubVisibility.js";
 import { Layer } from "effect";
 import { ResearchError } from "../../core/errors.js";
-import { inferRepoVisibility, isCachedVisibilityResult, markCachedVisibilityResult, markObservedRepoVisibility, type RepoVisibilityState } from "../../core/ports/ResearchRuntime.js";
+import {
+  inferRepoVisibility,
+  isCachedVisibilityResult,
+  markCachedVisibilityResult,
+  markObservedRepoVisibility,
+  VERIFY_REPO_VISIBILITY_LIVE,
+  type ObservedRepoVisibility,
+  type RepoVisibilityState,
+} from "../../core/ports/ResearchRuntime.js";
 import {
   EvidenceProviderPort,
   type EvidenceProvider,
@@ -190,6 +198,39 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
         ...(visibility ? { visibility } : {}),
       };
     }, () => true, markCachedVisibilityResult);
+  }
+
+  async [VERIFY_REPO_VISIBILITY_LIVE](repo: string): Promise<ObservedRepoVisibility> {
+    let canonicalRepo: string | undefined;
+    try {
+      const frame = await this.api.request(repositoryPath(repo));
+      if (frame.status !== 200) {
+        this.clearRepoMemos(repo);
+        return { repo, visibility: "unknown" };
+      }
+      const data = jsonResponse<GitHubRepo>(frame);
+      canonicalRepo = typeof data.full_name === "string" ? data.full_name : undefined;
+      const visibility: RepoVisibilityState = data.private === true || data.visibility === "private"
+        ? "private"
+        : data.visibility === "internal"
+          ? "internal"
+          : repoVisibility(data) ?? (data.visibility === "public" ? "public" : "unknown");
+      if (visibility !== "public") {
+        this.clearRepoMemos(repo, canonicalRepo);
+      }
+      return {
+        repo,
+        ...(canonicalRepo ? { canonicalRepo } : {}),
+        visibility,
+      };
+    } catch {
+      this.clearRepoMemos(repo, canonicalRepo);
+      return {
+        repo,
+        ...(canonicalRepo ? { canonicalRepo } : {}),
+        visibility: "unknown",
+      };
+    }
   }
 
   async resolveRevision(input: RepoRef): Promise<RevisionResolution> {

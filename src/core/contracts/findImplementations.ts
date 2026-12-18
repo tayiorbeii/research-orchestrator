@@ -6,7 +6,14 @@ import { validateBrief } from "../brief/validateBrief.js";
 import { ResearchBriefSchema } from "../../schemas/researchBrief.js";
 import { ResearchError } from "../errors.js";
 import type { EvidenceProvider } from "../ports/EvidenceProvider.js";
-import { LEGACY_MIGRATED_PROVIDER, trackRepoVisibility, type LegacyProviderTagged, type RunStore } from "../ports/ResearchRuntime.js";
+import {
+  LEGACY_MIGRATED_PROVIDER,
+  trackRepoVisibility,
+  verifyLiveRepoVisibility,
+  type LegacyProviderTagged,
+  type RepoVisibilityState,
+  type RunStore,
+} from "../ports/ResearchRuntime.js";
 import { writeArtifacts } from "../writeArtifacts.js";
 import { runAnchors } from "../pipeline.js";
 import type { ResearchRunV2 } from "../../schemas/researchRun.js";
@@ -101,6 +108,29 @@ export async function findImplementations(parsed: FindImplementationsInput, deps
     repoVisibility: live ? visibility : undefined,
   });
   const evidence = runAnchors(run);
+  if (live) {
+    const publicBefore = new Set<string>();
+    for (const [key, state] of visibility) {
+      if (state === "public") publicBefore.add(key);
+    }
+    const reposToVerify = collectPublicReposForReverification(run, evidence, visibility);
+    await mapWithConcurrency(reposToVerify, 4, (repo) => verifyLiveRepoVisibility(provider, repo));
+    const downgradedRepos = new Set<string>();
+    for (const key of publicBefore) {
+      if (visibility.get(key) !== "public") downgradedRepos.add(key);
+    }
+    if (downgradedRepos.size > 0 || run.warnings.some((warning) => SOURCE_REF_PREFIX_RE.test(warning))) {
+      for (let index = 0; index < run.warnings.length; index += 1) {
+        const warning = run.warnings[index]!;
+        const prefix = SOURCE_REF_PREFIX_RE.exec(warning);
+        if (!prefix || !isValidRepoSlug(prefix[1]!)) continue;
+        const repoKey = prefix[1]!.toLowerCase();
+        if (downgradedRepos.has(repoKey) || (visibility.get(repoKey) !== "public" && QUOTED_SOURCE_REF_RE.test(warning))) {
+          run.warnings[index] = `source reference: ${prefix[1]!}: details omitted for private or unconfirmed-visibility repository.`;
+        }
+      }
+    }
+  }
   if (parsed.outDir) run.artifacts = await writeArtifacts(run, parsed.outDir, { evidence, ...(live ? { repoVisibility: visibility } : {}) });
   if (!parsed.noCache && !deps.noCache) {
     const savedPath = await runs.saveRun(run, { repoVisibility: visibility });
@@ -136,6 +166,69 @@ export async function findImplementations(parsed: FindImplementationsInput, deps
     warnings: run.warnings,
     ...(parsed.outDir ? { artifacts: run.artifacts } : {}),
   };
+}
+
+const SOURCE_REF_PREFIX_RE = /^\s*source reference\s*:\s*([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)\s*:/i;
+const QUOTED_SOURCE_REF_RE = /\breferences \S+ \(.+\); (?:scheduled within the file-read budget|not read because the repository file-read budget was exhausted)\.\s*$/;
+
+function isValidRepoSlug(repo: string): boolean {
+  const [owner, name, extra] = repo.split("/");
+  return Boolean(
+    owner && /^[\w-]+$/.test(owner) &&
+    name && /^[\w.-]+$/.test(name) && !/^\.{1,2}$/.test(name) &&
+    extra === undefined,
+  );
+}
+
+function collectPublicReposForReverification(
+  run: ResearchRunV2,
+  evidence: ReturnType<typeof runAnchors>,
+  visibility: ReadonlyMap<string, RepoVisibilityState>,
+): string[] {
+  const unique = new Map<string, string>();
+  const add = (repo: string | undefined) => {
+    if (!repo) return;
+    const key = repo.toLowerCase();
+    if (!unique.has(key) && visibility.get(key) === "public") {
+      unique.set(key, repo);
+    }
+  };
+  for (const candidate of run.candidates) add(candidate.repo);
+  for (const scored of run.scoredCandidates) add(scored.repo);
+  for (const repo of run.selectedRepos) add(repo);
+  for (const explanation of run.explanations) add(explanation.repo);
+  for (const entry of run.explanationResults ?? []) {
+    add(entry.repo);
+    if (entry.status === "succeeded") add(entry.explanation.repo);
+  }
+  for (const observation of run.observations ?? []) add(observation.repo);
+  for (const assessment of run.assessments ?? []) add(assessment.subject.repo);
+  for (const seed of run.brief?.seeds ?? []) add(seed.repo);
+  for (const anchor of evidence) add(anchor.repo);
+  for (const warning of run.warnings) {
+    const prefix = SOURCE_REF_PREFIX_RE.exec(warning);
+    if (prefix && isValidRepoSlug(prefix[1]!)) add(prefix[1]!);
+  }
+  return [...unique.values()];
+}
+
+async function mapWithConcurrency<T>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<unknown>,
+): Promise<void> {
+  if (items.length === 0) return;
+  let nextIndex = 0;
+  const workerCount = Math.min(concurrency, items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const current = items[nextIndex]!;
+        nextIndex += 1;
+        await worker(current);
+      }
+    }),
+  );
 }
 
 function withLegacyTerms(brief: import("../../schemas/researchBrief.js").ResearchBrief, terms: string[]) {
