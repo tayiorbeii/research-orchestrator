@@ -35,7 +35,7 @@ export const dependencyDeclarationAssessor: ClaimAssessor = (claim, observations
   const isManifest = (item: SourceObservation) => Boolean(item.path && isDependencyManifestPath(item.path));
   const assessable = matching.filter(isAssessableObservation);
   const ordered = assertedPath === undefined ? [...assessable.filter(isManifest), ...assessable.filter((item) => !isManifest(item))] : assessable;
-  let bestPartialMatch: ClaimAssessment | undefined;
+  const partialMatches: Array<{ assessment: ClaimAssessment; origin: SourceObservation["origin"] }> = [];
   const incompleteManifestMisses: Array<{ assessment: ClaimAssessment; origin: SourceObservation["origin"] }> = [];
   let firstCompleteManifestMiss: ClaimAssessment | undefined;
   let firstNonManifestMiss: ClaimAssessment | undefined;
@@ -98,15 +98,18 @@ export const dependencyDeclarationAssessor: ClaimAssessor = (claim, observations
           observation.origin,
         );
       }
-      bestPartialMatch ??= assessment(
-        claim,
-        "partial",
-        [observation.id],
-        "The excerpt contains the requested declaration, but its provenance or parser coverage prevents full engine support.",
-        limitations.length ? limitations : ["A declaration does not prove invocation, installation, or enforcement."],
-        ["Verify the remaining provenance or manifest coverage."],
-        observation.origin,
-      );
+      partialMatches.push({
+        assessment: assessment(
+          claim,
+          "partial",
+          [observation.id],
+          "The excerpt contains the requested declaration, but its provenance or parser coverage prevents full engine support.",
+          limitations.length ? limitations : ["A declaration does not prove invocation, installation, or enforcement."],
+          ["Verify the remaining provenance or manifest coverage."],
+          observation.origin,
+        ),
+        origin: observation.origin,
+      });
       continue;
     }
 
@@ -139,7 +142,21 @@ export const dependencyDeclarationAssessor: ClaimAssessor = (claim, observations
     }
   }
 
-  if (bestPartialMatch) return bestPartialMatch;
+  if (partialMatches.length > 0) {
+    const combined = [...partialMatches, ...incompleteManifestMisses];
+    if (combined.length === 1) return partialMatches[0]!.assessment;
+    const first = partialMatches[0]!;
+    const mergedOrigin = combined.some((item) => item.origin === "engine") ? "engine" : first.origin;
+    return assessment(
+      claim,
+      "partial",
+      [...new Set(combined.flatMap((item) => item.assessment.requiredObservationIds))],
+      first.assessment.rationale,
+      [...new Set(combined.flatMap((item) => item.assessment.limitations))],
+      [...new Set(combined.flatMap((item) => item.assessment.remainingObligations))],
+      mergedOrigin,
+    );
+  }
   if (incompleteManifestMisses.length > 0) {
     const first = incompleteManifestMisses[0]!;
     if (incompleteManifestMisses.length === 1) return first.assessment;

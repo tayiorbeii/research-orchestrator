@@ -301,7 +301,7 @@ setup(name="t", install_requires=("click>=8.0",))
 
     // Must never execute arbitrary Python payloads while inspecting setup.py.
     const maliciousDynamic = `
-__import__("os").system("touch /tmp/must-never-run")
+raise RuntimeError("must-never-run-sentinel")
 from setuptools import setup
 setup(
     name="unsafe",
@@ -507,5 +507,134 @@ nested = "^1.0"
     const parsedDeep = parseDependencyManifest("pyproject_toml", deepTable);
     expect(parsedDeep.parseable).toBe(true);
     expect(parsedDeep.incompleteCoverage).toBe(true);
+  });
+
+  it("enforces statement-order setup.py binding verification, syntax scopes, and executable f-string safety", () => {
+    const bareUnimportedSetup = `
+setup(name="x", install_requires=["ghost>=1.0"])
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("ghost", ">=1.0"), [observation({ path: "setup.py", excerpt: bareUnimportedSetup })]).status).toBe("partial");
+
+    const reboundModuleAttr = `
+import setuptools
+setuptools.setup = dict
+setuptools.setup(name="x", install_requires=["ghost>=1.0"])
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("ghost", ">=1.0"), [observation({ path: "setup.py", excerpt: reboundModuleAttr })]).status).toBe("partial");
+
+    const reboundAlias = `
+from setuptools import setup as s
+s = dict
+s(name="x", install_requires=["ghost>=1.0"])
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("ghost", ">=1.0"), [observation({ path: "setup.py", excerpt: reboundAlias })]).status).toBe("partial");
+
+    const callBeforeAliasImport = `
+s(name="x", install_requires=["ghost>=1.0"])
+from setuptools import setup as s
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("ghost", ">=1.0"), [observation({ path: "setup.py", excerpt: callBeforeAliasImport })]).status).toBe("partial");
+
+    const validCanonicalModuleCalls = `
+import setuptools
+setuptools.setup(name="x", install_requires=["click>=8.1"])
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("click", ">=8.1"), [observation({ path: "setup.py", excerpt: validCanonicalModuleCalls })]).status).toBe("supported");
+
+    const validDistutilsCore = `
+import distutils.core
+distutils.core.setup(name="x", install_requires=["click>=8.1"])
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("click", ">=8.1"), [observation({ path: "setup.py", excerpt: validDistutilsCore })]).status).toBe("supported");
+
+    const asyncDefSetup = `
+from setuptools import setup
+async def build():
+    setup(name="x", install_requires=["ghost>=1.0"])
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("ghost", ">=1.0"), [observation({ path: "setup.py", excerpt: asyncDefSetup })]).status).toBe("partial");
+
+    const oneLineDefSetup = `
+from setuptools import setup
+def build(): setup(name="x", install_requires=["ghost>=1.0"])
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("ghost", ">=1.0"), [observation({ path: "setup.py", excerpt: oneLineDefSetup })]).status).toBe("partial");
+
+    const semicolonOneLineDefSetup = `
+from setuptools import setup
+def build(): x = 1; setup(name="x", install_requires=["ghost>=1.0"])
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("ghost", ">=1.0"), [observation({ path: "setup.py", excerpt: semicolonOneLineDefSetup })]).status).toBe("partial");
+
+    const fstringMutatedVars = `
+from setuptools import setup
+REQS = ["ghost>=1.0"]
+_ = f"{REQS.clear()}"
+setup(name="x", install_requires=REQS)
+`;
+    expect(dependencyDeclarationAssessor(unfiledClaim("ghost", ">=1.0"), [observation({ path: "setup.py", excerpt: fstringMutatedVars })]).status).toBe("partial");
+  });
+
+  it("retains limitations from other incomplete manifests alongside partial matches and bounds TOML traversal and validity", () => {
+    const partialReqsMatch = observation({
+      id: "obs-reqs-partial",
+      path: "requirements.txt",
+      excerpt: "-r base.txt\ntextstat>=0.7.3",
+    });
+    const dynamicPyprojectMiss = observation({
+      id: "obs-pyproj-dynamic",
+      path: "pyproject.toml",
+      excerpt: '[project]\nname = "dyn"\ndynamic = ["dependencies"]',
+    });
+    const aggregated = dependencyDeclarationAssessor(unfiledClaim("textstat", ">=0.7.3"), [partialReqsMatch, dynamicPyprojectMiss]);
+    expect(aggregated.status).toBe("partial");
+    expect(aggregated.requiredObservationIds).toEqual(expect.arrayContaining(["obs-reqs-partial", "obs-pyproj-dynamic"]));
+    expect(aggregated.limitations.join(" ")).toMatch(/ignored include/i);
+    expect(aggregated.limitations.join(" ")).toMatch(/dynamic/i);
+
+    const longGroups: string[] = ["[dependency-groups]"];
+    for (let index = 0; index < 15_000; index += 1) {
+      longGroups.push(index < 14_999 ? `g${index} = [{ include-group = "g${index + 1}" }]` : `g${index} = ["textstat>=0.7.3"]`);
+    }
+    const longChainParsed = parseDependencyManifest("pyproject_toml", longGroups.join("\n"));
+    expect(longChainParsed.parseable).toBe(true);
+    expect(longChainParsed.incompleteCoverage).toBe(false);
+    expect(longChainParsed.entries.some((entry) => entry.name === "textstat")).toBe(true);
+
+    const hugePipfile = `[packages]\nfoo = [${Array.from({ length: 2_500 }, () => '"^1.0"').join(", ")}]`;
+    const hugePipfileParsed = parseDependencyManifest("pipfile", hugePipfile);
+    expect(hugePipfileParsed.parseable).toBe(true);
+    expect(hugePipfileParsed.incompleteCoverage).toBe(true);
+    expect(hugePipfileParsed.entries.length).toBeLessThanOrEqual(2_000);
+    expect(hugePipfileParsed.limitations.join(" ")).toMatch(/limits/i);
+
+    const duplicateTomlKeys = `
+[project]
+dependencies = ["other>=1.0"]
+dependencies = ["textstat>=0.7.3"]
+`;
+    expect(parseDependencyManifest("pyproject_toml", duplicateTomlKeys).parseable).toBe(false);
+    expect(dependencyDeclarationAssessor(unfiledClaim("textstat", ">=0.7.3"), [observation({ path: "pyproject.toml", excerpt: duplicateTomlKeys })]).status).toBe("partial");
+
+    const duplicateTomlTables = `
+[project]
+name = "a"
+
+[project]
+dependencies = ["textstat>=0.7.3"]
+`;
+    expect(parseDependencyManifest("pyproject_toml", duplicateTomlTables).parseable).toBe(false);
+    expect(dependencyDeclarationAssessor(unfiledClaim("textstat", ">=0.7.3"), [observation({ path: "pyproject.toml", excerpt: duplicateTomlTables })]).status).toBe("partial");
+
+    const tomlDateDep = `
+[project]
+dependencies = [2026-01-01]
+`;
+    const dateParsed = parseDependencyManifest("pyproject_toml", tomlDateDep);
+    expect(dateParsed.parseable).toBe(true);
+    expect(dateParsed.incompleteCoverage).toBe(true);
+    expect(dateParsed.entries).toEqual([]);
+    expect(dateParsed.limitations.join(" ")).toMatch(/non-string/i);
+    expect(dependencyDeclarationAssessor(unfiledClaim("2026-01-01"), [observation({ path: "pyproject.toml", excerpt: tomlDateDep })]).status).toBe("partial");
   });
 });

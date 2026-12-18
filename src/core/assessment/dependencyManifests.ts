@@ -382,8 +382,14 @@ function parseRequirementsTxt(excerpt: string): ParsedDependencyManifest {
 
 type TomlObject = Record<string, unknown>;
 
+class TomlDateTime {
+  constructor(readonly raw: string) {}
+}
+
 function isPlainRecord(value: unknown): value is TomlObject {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === null || proto === Object.prototype;
 }
 
 function createTomlObject(): TomlObject {
@@ -400,6 +406,10 @@ const PIPFILE_RESERVED_TABLES = new Set(["source", "requires", "scripts", "pipen
 class TomlParser {
   private pos = 0;
   private nestingDepth = 0;
+  private readonly explicitTables = new WeakSet<TomlObject>();
+  private readonly inlineTables = new WeakSet<TomlObject>();
+  private readonly dottedTables = new WeakSet<TomlObject>();
+  private readonly arrayTables = new WeakSet<unknown[]>();
 
   constructor(private readonly src: string) {}
 
@@ -691,6 +701,8 @@ class TomlParser {
     return this.withNesting(() => {
       this.pos += 1;
       const obj = createTomlObject();
+      this.explicitTables.add(obj);
+      this.inlineTables.add(obj);
       while (true) {
         this.skipTriviaAndNewlines();
         if (this.eof()) throw new TomlSyntaxError("Unterminated TOML inline table");
@@ -746,24 +758,28 @@ class TomlParser {
       return Number(raw.replace(/_/g, ""));
     }
     if (/^\d{4}-\d{2}-\d{2}(?:[Tt ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:[Zz]|[+-]\d{2}:\d{2})?)?$/.test(raw)) {
-      return raw;
+      return new TomlDateTime(raw);
     }
-    if (/^\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(raw)) return raw;
+    if (/^\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(raw)) return new TomlDateTime(raw);
     throw new TomlSyntaxError(`Invalid TOML scalar: ${raw}`);
   }
 
-  private resolveParent(root: TomlObject, path: string[]): TomlObject {
+  private resolveParent(root: TomlObject, path: string[], mode: "header" | "dotted"): TomlObject {
     let curr: TomlObject = root;
     for (let index = 0; index < path.length - 1; index += 1) {
       const seg = path[index]!;
       const existing = Object.prototype.hasOwnProperty.call(curr, seg) ? curr[seg] : undefined;
       if (existing === undefined) {
         const next = createTomlObject();
+        if (mode === "dotted") this.dottedTables.add(next);
         curr[seg] = next;
         curr = next;
-      } else if (Array.isArray(existing) && existing.length > 0 && isPlainRecord(existing[existing.length - 1])) {
+      } else if (Array.isArray(existing) && this.arrayTables.has(existing) && existing.length > 0 && isPlainRecord(existing[existing.length - 1])) {
         curr = existing[existing.length - 1] as TomlObject;
       } else if (isPlainRecord(existing)) {
+        if (this.inlineTables.has(existing)) {
+          throw new TomlSyntaxError(`Cannot modify TOML inline table at ${seg}`);
+        }
         curr = existing;
       } else {
         throw new TomlSyntaxError(`TOML path conflict at ${seg}`);
@@ -773,39 +789,51 @@ class TomlParser {
   }
 
   private ensureTable(root: TomlObject, path: string[]): TomlObject {
-    const parent = this.resolveParent(root, path);
+    const parent = this.resolveParent(root, path, "header");
     const leaf = path[path.length - 1]!;
     const existing = Object.prototype.hasOwnProperty.call(parent, leaf) ? parent[leaf] : undefined;
     if (existing === undefined) {
       const created = createTomlObject();
+      this.explicitTables.add(created);
       parent[leaf] = created;
       return created;
     }
-    if (isPlainRecord(existing)) return existing;
+    if (isPlainRecord(existing)) {
+      if (this.explicitTables.has(existing) || this.dottedTables.has(existing)) {
+        throw new TomlSyntaxError(`Duplicate TOML table definition at ${path.join(".")}`);
+      }
+      this.explicitTables.add(existing);
+      return existing;
+    }
     throw new TomlSyntaxError(`TOML table conflict at ${leaf}`);
   }
 
   private ensureArrayTable(root: TomlObject, path: string[]): TomlObject {
-    const parent = this.resolveParent(root, path);
+    const parent = this.resolveParent(root, path, "header");
     const leaf = path[path.length - 1]!;
     const existing = Object.prototype.hasOwnProperty.call(parent, leaf) ? parent[leaf] : undefined;
     let list: unknown[];
     if (existing === undefined) {
       list = [];
+      this.arrayTables.add(list);
       parent[leaf] = list;
-    } else if (Array.isArray(existing)) {
+    } else if (Array.isArray(existing) && this.arrayTables.has(existing)) {
       list = existing;
     } else {
       throw new TomlSyntaxError(`TOML array-of-tables conflict at ${leaf}`);
     }
     const created = createTomlObject();
+    this.explicitTables.add(created);
     list.push(created);
     return created;
   }
 
   private assignKeyPath(target: TomlObject, path: string[], value: unknown): void {
-    const parent = this.resolveParent(target, path);
+    const parent = this.resolveParent(target, path, "dotted");
     const leaf = path[path.length - 1]!;
+    if (Object.prototype.hasOwnProperty.call(parent, leaf)) {
+      throw new TomlSyntaxError(`Duplicate TOML key: ${leaf}`);
+    }
     parent[leaf] = value;
   }
 }
@@ -871,19 +899,28 @@ function extractPep508List(
 
 function hasDependencyGroupCycle(edges: ReadonlyMap<string, readonly string[]>): boolean {
   const state = new Map<string, 0 | 1 | 2>();
-  const visit = (node: string): boolean => {
-    const cur = state.get(node) ?? 0;
-    if (cur === 1) return true;
-    if (cur === 2) return false;
-    state.set(node, 1);
-    for (const next of edges.get(node) ?? []) {
-      if (visit(next)) return true;
+  const stack: Array<{ node: string; nextIndex: number }> = [];
+  for (const startNode of edges.keys()) {
+    if ((state.get(startNode) ?? 0) !== 0) continue;
+    state.set(startNode, 1);
+    stack.push({ node: startNode, nextIndex: 0 });
+    while (stack.length > 0) {
+      const top = stack[stack.length - 1]!;
+      const neighbors = edges.get(top.node) ?? [];
+      if (top.nextIndex >= neighbors.length) {
+        state.set(top.node, 2);
+        stack.pop();
+        continue;
+      }
+      const next = neighbors[top.nextIndex]!;
+      top.nextIndex += 1;
+      const nextState = state.get(next) ?? 0;
+      if (nextState === 1) return true;
+      if (nextState === 0) {
+        state.set(next, 1);
+        stack.push({ node: next, nextIndex: 0 });
+      }
     }
-    state.set(node, 2);
-    return false;
-  };
-  for (const node of edges.keys()) {
-    if ((state.get(node) ?? 0) === 0 && visit(node)) return true;
   }
   return false;
 }
@@ -914,6 +951,11 @@ function extractSpecTableEntries(
     } else if (Array.isArray(value)) {
       let pushed = false;
       for (const element of value) {
+        if (budget.remaining <= 0) {
+          addUnique(limitations, `${section} exceeded static dependency table nesting/entry limits; coverage may be incomplete.`);
+          return true;
+        }
+        budget.remaining -= 1;
         if (typeof element === "string") {
           entries.push({ name, constraint: element.trim(), section });
           pushed = true;
@@ -1171,8 +1213,10 @@ interface PyToken {
   value: string;
   depth: number;
   lineStart: boolean;
+  sameLineContinuation?: boolean;
   indent: number;
   isStaticString?: boolean;
+  isFString?: boolean;
 }
 
 type StaticVarValue =
@@ -1229,6 +1273,7 @@ function tokenizePython(src: string): PyToken[] | undefined {
   const bracketStack: string[] = [];
   let pos = 0;
   let atLineStart = true;
+  let isSameLineContinuation = false;
   let lineIndent = 0;
   let readingIndent = true;
 
@@ -1245,6 +1290,7 @@ function tokenizePython(src: string): PyToken[] | undefined {
       pos += 1;
       if (bracketStack.length === 0) {
         atLineStart = true;
+        isSameLineContinuation = false;
         lineIndent = 0;
         readingIndent = true;
       }
@@ -1260,8 +1306,10 @@ function tokenizePython(src: string): PyToken[] | undefined {
     }
 
     const lineStart = atLineStart;
+    const sameLineContinuation = lineStart && isSameLineContinuation;
     const indent = lineIndent;
     atLineStart = false;
+    isSameLineContinuation = false;
     readingIndent = false;
 
     const strMatch = src.slice(pos).match(/^([rRuUbBfF]{0,2})("""|'''|"|')/);
@@ -1270,7 +1318,8 @@ function tokenizePython(src: string): PyToken[] | undefined {
       const quote = strMatch[2]!;
       const isTriple = quote.length === 3;
       const isRaw = /r/i.test(prefix);
-      const isStaticString = !/f/i.test(prefix) && !/b/i.test(prefix);
+      const isFString = /f/i.test(prefix);
+      const isStaticString = !isFString && !/b/i.test(prefix);
       pos += prefix.length + quote.length;
       const bodyStart = pos;
       let closed = false;
@@ -1284,8 +1333,10 @@ function tokenizePython(src: string): PyToken[] | undefined {
               value: decodePythonStringBody(body, isRaw),
               depth: bracketStack.length,
               lineStart,
+              sameLineContinuation,
               indent,
               isStaticString,
+              isFString,
             });
             closed = true;
             break;
@@ -1306,8 +1357,10 @@ function tokenizePython(src: string): PyToken[] | undefined {
               value: decodePythonStringBody(body, isRaw),
               depth: bracketStack.length,
               lineStart,
+              sameLineContinuation,
               indent,
               isStaticString,
+              isFString,
             });
             closed = true;
             break;
@@ -1325,7 +1378,7 @@ function tokenizePython(src: string): PyToken[] | undefined {
 
     if (/[A-Za-z_]/.test(ch)) {
       const match = src.slice(pos).match(/^[A-Za-z_][A-Za-z0-9_]*/)!;
-      tokens.push({ kind: "ident", value: match[0], depth: bracketStack.length, lineStart, indent });
+      tokens.push({ kind: "ident", value: match[0], depth: bracketStack.length, lineStart, sameLineContinuation, indent });
       pos += match[0].length;
       continue;
     }
@@ -1333,7 +1386,7 @@ function tokenizePython(src: string): PyToken[] | undefined {
     if (ch === "(" || ch === "[" || ch === "{") {
       const depth = bracketStack.length;
       bracketStack.push(CLOSING_BRACKET[ch]!);
-      tokens.push({ kind: "punct", value: ch, depth, lineStart, indent });
+      tokens.push({ kind: "punct", value: ch, depth, lineStart, sameLineContinuation, indent });
       pos += 1;
       continue;
     }
@@ -1341,26 +1394,29 @@ function tokenizePython(src: string): PyToken[] | undefined {
     if (ch === ")" || ch === "]" || ch === "}") {
       const expected = bracketStack.pop();
       if (expected !== ch) return undefined;
-      tokens.push({ kind: "punct", value: ch, depth: bracketStack.length, lineStart, indent });
+      tokens.push({ kind: "punct", value: ch, depth: bracketStack.length, lineStart, sameLineContinuation, indent });
       pos += 1;
       continue;
     }
 
     const twoChar = src.slice(pos, pos + 2);
     if (twoChar === "==" || twoChar === "!=" || twoChar === "<=" || twoChar === ">=" || twoChar === "+=" || twoChar === "**") {
-      tokens.push({ kind: "punct", value: twoChar, depth: bracketStack.length, lineStart, indent });
+      tokens.push({ kind: "punct", value: twoChar, depth: bracketStack.length, lineStart, sameLineContinuation, indent });
       pos += 2;
       continue;
     }
 
     if (",=:;.+*".includes(ch)) {
-      tokens.push({ kind: "punct", value: ch, depth: bracketStack.length, lineStart, indent });
+      tokens.push({ kind: "punct", value: ch, depth: bracketStack.length, lineStart, sameLineContinuation, indent });
       pos += 1;
-      if (ch === ";" && bracketStack.length === 0) atLineStart = true;
+      if (ch === ";" && bracketStack.length === 0) {
+        atLineStart = true;
+        isSameLineContinuation = true;
+      }
       continue;
     }
 
-    tokens.push({ kind: "other", value: ch, depth: bracketStack.length, lineStart, indent });
+    tokens.push({ kind: "other", value: ch, depth: bracketStack.length, lineStart, sameLineContinuation, indent });
     pos += 1;
   }
 
@@ -1438,6 +1494,68 @@ function readPyDottedName(
   return { name: parts.join("."), next: cursor };
 }
 
+const PY_DYNAMIC_BUILTINS = new Set([
+  "exec",
+  "eval",
+  "compile",
+  "globals",
+  "locals",
+  "vars",
+  "setattr",
+  "delattr",
+]);
+
+const PY_CONTROL_HEADERS = new Set([
+  "if",
+  "elif",
+  "else",
+  "for",
+  "while",
+  "try",
+  "except",
+  "finally",
+  "with",
+]);
+
+function isMainGuardHeader(tokens: readonly PyToken[], start: number, end: number): boolean {
+  if (end - start < 5) return false;
+  const t0 = tokens[start];
+  const t1 = tokens[start + 1];
+  const t2 = tokens[start + 2];
+  const t3 = tokens[start + 3];
+  const t4 = tokens[start + 4];
+  if (!t0 || t0.kind !== "ident" || t0.value !== "if") return false;
+  if (!t2 || t2.kind !== "punct" || t2.value !== "==") return false;
+  if (!t4 || t4.kind !== "punct" || t4.value !== ":") return false;
+  const leftMain = t1?.kind === "ident" && t1.value === "__name__" && t3?.kind === "string" && t3.isStaticString && t3.value === "__main__";
+  const rightMain = t1?.kind === "string" && t1.isStaticString && t1.value === "__main__" && t3?.kind === "ident" && t3.value === "__name__";
+  return Boolean(leftMain || rightMain);
+}
+
+function isInsideLambdaInStatement(tokens: readonly PyToken[], stmtStart: number, openIdx: number): boolean {
+  const callDepth = tokens[openIdx]!.depth;
+  let minSeenDepth = callDepth;
+  let sawColonAtLambdaDepth = false;
+  for (let index = openIdx - 1; index >= stmtStart; index -= 1) {
+    const token = tokens[index]!;
+    if (token.depth > minSeenDepth) continue;
+    if (token.depth < minSeenDepth) {
+      minSeenDepth = token.depth;
+      sawColonAtLambdaDepth = false;
+    }
+    if (token.depth === minSeenDepth) {
+      if (token.kind === "punct" && (token.value === "," || token.value === ";")) {
+        sawColonAtLambdaDepth = false;
+      } else if (token.kind === "punct" && token.value === ":") {
+        sawColonAtLambdaDepth = true;
+      } else if (token.kind === "ident" && token.value === "lambda" && sawColonAtLambdaDepth) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function parseSetupPy(excerpt: string): ParsedDependencyManifest {
   const entries: ParsedDependencyEntry[] = [];
   const limitations: string[] = [];
@@ -1450,13 +1568,14 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
   const topLevelVars = new Map<string, StaticVarValue>();
   const unsafeVars = new Set<string>();
   const packagingSetupAliases = new Set<string>();
-  const moduleAliases = new Map<string, string>([
-    ["setuptools", "setuptools"],
-    ["skbuild", "skbuild"],
-    ["distutils.core", "distutils.core"],
-    ["numpy.distutils.core", "numpy.distutils.core"],
-  ]);
-  let unqualifiedSetupShadowed = false;
+  const moduleAliases = new Map<string, string>();
+  const verifiedDottedModules = new Set<string>();
+  const everBoundPackagingAliases = new Set<string>();
+  const globalMutatedNames = new Set<string>();
+  let packagingModuleAttrTainted = false;
+  let fileHasUnsafeDynamicBindings = false;
+  let hasFStringExpr = false;
+  let hasDynamicExec = false;
 
   const statements: Array<{ start: number; end: number }> = [];
   for (let index = 0; index < tokens.length; index += 1) {
@@ -1466,61 +1585,40 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
     }
   }
 
-  const inDefOrClass = new Array<boolean>(tokens.length).fill(false);
-  const defClassIndents: number[] = [];
-
-  const shadowBinding = (name: string) => {
-    if (name === "setup") unqualifiedSetupShadowed = true;
-    packagingSetupAliases.delete(name);
-    moduleAliases.delete(name);
-  };
+  // Pre-scan for f-string expressions, dynamic builtins, future packaging aliases, and `global` declarations.
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index]!;
+    if (token.kind === "string" && token.isFString && token.value.includes("{")) {
+      hasFStringExpr = true;
+      if (/[(\[:]|\b(?:exec|eval|globals|locals|vars|setattr|delattr|setup)\b|:=/.test(token.value)) {
+        fileHasUnsafeDynamicBindings = true;
+      }
+    }
+    if (token.kind === "ident" && PY_DYNAMIC_BUILTINS.has(token.value)) {
+      hasDynamicExec = true;
+      if (token.value === "setattr" || token.value === "delattr") {
+        packagingModuleAttrTainted = true;
+      }
+      if (token.value === "globals" || token.value === "exec" || token.value === "eval") {
+        fileHasUnsafeDynamicBindings = true;
+      }
+    }
+  }
 
   for (const stmt of statements) {
     const first = tokens[stmt.start]!;
-    while (defClassIndents.length > 0 && first.indent <= defClassIndents.at(-1)!) {
-      defClassIndents.pop();
-    }
-    const isDefOrClassHeader = first.kind === "ident" && (first.value === "def" || first.value === "class");
-    if (isDefOrClassHeader) {
-      defClassIndents.push(first.indent);
-      if (tokens[stmt.start + 1]?.kind === "ident" && tokens[stmt.start + 1]?.value === "setup") {
-        unqualifiedSetupShadowed = true;
-        packagingSetupAliases.delete("setup");
+    if (first.kind === "ident" && first.value === "global") {
+      for (let cursor = stmt.start + 1; cursor < stmt.end; cursor += 1) {
+        const t = tokens[cursor]!;
+        if (t.kind === "ident") {
+          globalMutatedNames.add(t.value);
+          unsafeVars.add(t.value);
+        }
       }
     }
-    const insideDef = defClassIndents.length > 0;
-    for (let index = stmt.start; index < stmt.end; index += 1) {
-      inDefOrClass[index] = insideDef;
-    }
-
-    if (insideDef || first.indent > 0) continue;
-
-    // Track module-level imports so we recognize aliases and detect shadowing.
-    if (first.kind === "ident" && first.value === "import") {
-      let cursor = stmt.start + 1;
-      while (cursor < stmt.end) {
-        const mod = readPyDottedName(tokens, cursor, stmt.end);
-        if (!mod) break;
-        cursor = mod.next;
-        let bound = mod.name.split(".")[0]!;
-        if (tokens[cursor]?.kind === "ident" && tokens[cursor]?.value === "as" && tokens[cursor + 1]?.kind === "ident") {
-          bound = tokens[cursor + 1]!.value;
-          cursor += 2;
-        }
-        if (PACKAGING_SETUP_MODULES.has(mod.name)) {
-          moduleAliases.set(bound, mod.name);
-        } else {
-          shadowBinding(bound);
-        }
-        if (tokens[cursor]?.value === ",") cursor += 1;
-        else break;
-      }
-      continue;
-    }
-
-    if (first.kind === "ident" && first.value === "from") {
+    if (first.kind === "ident" && first.value === "from" && first.indent === 0) {
       const mod = readPyDottedName(tokens, stmt.start + 1, stmt.end);
-      if (mod && tokens[mod.next]?.kind === "ident" && tokens[mod.next]?.value === "import") {
+      if (mod && PACKAGING_SETUP_MODULES.has(mod.name) && tokens[mod.next]?.kind === "ident" && tokens[mod.next]?.value === "import") {
         let cursor = mod.next + 1;
         const limit = tokens[cursor]?.value === "(" ? findMatchingClose(tokens, cursor) : stmt.end;
         if (tokens[cursor]?.value === "(" && limit !== -1) cursor += 1;
@@ -1541,57 +1639,10 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
             bound = tokens[cursor + 1]!.value;
             cursor += 2;
           }
-          if (PACKAGING_SETUP_MODULES.has(mod.name)) {
-            if (importedName === "setup") {
-              packagingSetupAliases.add(bound);
-              if (bound === "setup") unqualifiedSetupShadowed = false;
-            }
-          } else if (PACKAGING_IMPORT_PARENTS.has(mod.name) && importedName === "core") {
-            moduleAliases.set(bound, `${mod.name}.core`);
-          } else {
-            shadowBinding(bound);
+          if (importedName === "setup") {
+            everBoundPackagingAliases.add(bound);
           }
         }
-      }
-      continue;
-    }
-
-    // Track unconditional top-level static assignments.
-    if (
-      first.kind === "ident" &&
-      tokens[stmt.start + 1]?.kind === "punct" &&
-      tokens[stmt.start + 1]?.value === "="
-    ) {
-      const varName = first.value;
-      if (varName === "setup") {
-        unqualifiedSetupShadowed = true;
-        packagingSetupAliases.delete("setup");
-      }
-      if (topLevelVars.has(varName)) {
-        const prev = topLevelVars.get(varName)!;
-        unsafeVars.add(varName);
-        topLevelVars.set(varName, { kind: "dynamic", defStart: prev.defStart, defEnd: stmt.end });
-        continue;
-      }
-
-      const rhsStart = stmt.start + 2;
-      const firstRhs = tokens[rhsStart];
-      if (firstRhs && (firstRhs.value === "[" || firstRhs.value === "(")) {
-        const seq = parseStaticStringSequence(tokens, rhsStart);
-        if (seq.kind === "static" && seq.endIdx + 1 === stmt.end) {
-          topLevelVars.set(varName, { kind: "static", items: seq.items, defStart: stmt.start, defEnd: stmt.end });
-        } else {
-          topLevelVars.set(varName, { kind: "dynamic", defStart: stmt.start, defEnd: stmt.end });
-        }
-      } else if (rhsStart < stmt.end && tokens.slice(rhsStart, stmt.end).every((item) => item.kind === "string" && item.isStaticString)) {
-        topLevelVars.set(varName, {
-          kind: "static",
-          items: [tokens.slice(rhsStart, stmt.end).map((item) => item.value).join("")],
-          defStart: stmt.start,
-          defEnd: stmt.end,
-        });
-      } else {
-        topLevelVars.set(varName, { kind: "dynamic", defStart: stmt.start, defEnd: stmt.end });
       }
     }
   }
@@ -1599,6 +1650,7 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
   let incompleteCoverage = false;
   let foundInstallRequires = false;
   let sawUnpackedKwargs = false;
+  let sawWildcardPackagingImport = false;
 
   const pushStaticItems = (items: readonly string[]) => {
     for (const item of items) {
@@ -1612,11 +1664,23 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
     }
   };
 
-  const isPackagingCallAt = (openIdx: number): boolean => {
-    if (openIdx <= 0) return false;
+  const shadowBinding = (name: string) => {
+    packagingSetupAliases.delete(name);
+    moduleAliases.delete(name);
+    for (const mod of verifiedDottedModules) {
+      if (mod === name || mod.startsWith(`${name}.`)) {
+        verifiedDottedModules.delete(mod);
+      }
+    }
+  };
+
+  const classifyCallAt = (openIdx: number): { verified: boolean; setupLike: boolean } => {
+    if (openIdx <= 0) return { verified: false, setupLike: false };
     const callDepth = tokens[openIdx]!.depth;
     let cursor = openIdx - 1;
-    if (tokens[cursor]?.kind !== "ident" || tokens[cursor]!.depth !== callDepth) return false;
+    if (tokens[cursor]?.kind !== "ident" || tokens[cursor]!.depth !== callDepth) {
+      return { verified: false, setupLike: false };
+    }
     const parts = [tokens[cursor]!.value];
     while (
       cursor >= 2 &&
@@ -1630,19 +1694,36 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
     }
     const beforeChain = cursor > 0 ? tokens[cursor - 1] : undefined;
     if (beforeChain?.value === "." || (beforeChain?.kind === "ident" && (beforeChain.value === "def" || beforeChain.value === "class"))) {
-      return false;
+      return { verified: false, setupLike: false };
     }
+
+    const setupLike =
+      parts.at(-1) === "setup" ||
+      (parts.length === 1 && everBoundPackagingAliases.has(parts[0]!));
+
+    if (fileHasUnsafeDynamicBindings || sawWildcardPackagingImport) {
+      return { verified: false, setupLike };
+    }
+
     if (parts.length === 1) {
       const fn = parts[0]!;
-      return packagingSetupAliases.has(fn) || (fn === "setup" && !unqualifiedSetupShadowed);
+      return {
+        verified: packagingSetupAliases.has(fn) && !globalMutatedNames.has(fn),
+        setupLike,
+      };
     }
-    if (parts.at(-1) !== "setup") return false;
+
+    if (parts.at(-1) !== "setup" || packagingModuleAttrTainted || globalMutatedNames.has(parts[0]!)) {
+      return { verified: false, setupLike };
+    }
     const prefix = parts.slice(0, -1).join(".");
-    if (PACKAGING_SETUP_MODULES.has(prefix)) return true;
+    if (verifiedDottedModules.has(prefix)) {
+      return { verified: true, setupLike };
+    }
     const resolvedBase = moduleAliases.get(parts[0]!);
-    if (!resolvedBase) return false;
+    if (!resolvedBase) return { verified: false, setupLike };
     const fullModule = parts.length === 2 ? resolvedBase : `${resolvedBase}.${parts.slice(1, -1).join(".")}`;
-    return PACKAGING_SETUP_MODULES.has(fullModule);
+    return { verified: PACKAGING_SETUP_MODULES.has(fullModule), setupLike };
   };
 
   const packagingCalls: Array<{
@@ -1652,45 +1733,329 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
     directInstallRequires: Array<{ rhsStart: number; argEnd: number }>;
   }> = [];
 
-  for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index]!;
-    if (token.kind !== "punct" || token.value !== "(" || !isPackagingCallAt(index)) continue;
-    const closeCall = findMatchingClose(tokens, index);
-    if (closeCall === -1) continue;
-    const argDepth = token.depth + 1;
-    const directInstallRequires: Array<{ rhsStart: number; argEnd: number }> = [];
+  const defClassIndents: number[] = [];
+  const nonMainControlIndents: number[] = [];
 
-    for (let scan = index + 1; scan < closeCall; scan += 1) {
-      const cur = tokens[scan]!;
-      if (cur.depth === argDepth && cur.value === "**") {
-        sawUnpackedKwargs = true;
+  for (const stmt of statements) {
+    const first = tokens[stmt.start]!;
+    if (!first.sameLineContinuation) {
+      while (defClassIndents.length > 0 && first.indent <= defClassIndents.at(-1)!) {
+        defClassIndents.pop();
       }
-      if (
-        cur.depth === argDepth &&
-        cur.kind === "ident" &&
-        cur.value === "install_requires" &&
-        (tokens[scan - 1]!.value === "(" || tokens[scan - 1]!.value === ",") &&
-        tokens[scan - 1]!.depth === (tokens[scan - 1]!.value === "(" ? argDepth - 1 : argDepth) &&
-        tokens[scan + 1]?.kind === "punct" &&
-        tokens[scan + 1]?.value === "="
-      ) {
-        let argEnd = closeCall;
-        for (let endScan = scan + 2; endScan < closeCall; endScan += 1) {
-          const inner = tokens[endScan]!;
-          if (inner.depth === argDepth && inner.value === ",") {
-            argEnd = endScan;
-            break;
-          }
-        }
-        directInstallRequires.push({ rhsStart: scan + 2, argEnd });
+      while (nonMainControlIndents.length > 0 && first.indent <= nonMainControlIndents.at(-1)!) {
+        nonMainControlIndents.pop();
       }
     }
-    packagingCalls.push({
-      openIdx: index,
-      closeIdx: closeCall,
-      insideDef: inDefOrClass[index] === true,
-      directInstallRequires,
-    });
+
+    const isAsyncDefHeader =
+      first.kind === "ident" &&
+      first.value === "async" &&
+      tokens[stmt.start + 1]?.kind === "ident" &&
+      tokens[stmt.start + 1]?.value === "def";
+    const isDefOrClassHeader =
+      isAsyncDefHeader ||
+      (first.kind === "ident" && (first.value === "def" || first.value === "class"));
+    const isAsyncControlHeader =
+      first.kind === "ident" &&
+      first.value === "async" &&
+      tokens[stmt.start + 1]?.kind === "ident" &&
+      (tokens[stmt.start + 1]?.value === "for" || tokens[stmt.start + 1]?.value === "with");
+    const isMainGuard = isMainGuardHeader(tokens, stmt.start, stmt.end);
+    const isOtherControlHeader =
+      isAsyncControlHeader ||
+      (!isMainGuard && first.kind === "ident" && PY_CONTROL_HEADERS.has(first.value));
+
+    if (isDefOrClassHeader) {
+      defClassIndents.push(first.indent);
+      const definedName = tokens[stmt.start + (isAsyncDefHeader ? 2 : 1)];
+      if (definedName?.kind === "ident") {
+        if (first.indent === 0) {
+          shadowBinding(definedName.value);
+          unsafeVars.add(definedName.value);
+        } else {
+          unsafeVars.add(definedName.value);
+        }
+      }
+    } else if (isOtherControlHeader) {
+      nonMainControlIndents.push(first.indent);
+    }
+
+    // Also catch one-liner nested `def` / `async def` / `class` or control headers on a statement line after `:`.
+    let nestedDefOnStatement = false;
+    let nestedControlOnStatement = false;
+    for (let cursor = stmt.start + 1; cursor < stmt.end - 1; cursor += 1) {
+      const t = tokens[cursor]!;
+      if (t.depth !== 0 || t.kind !== "punct" || t.value !== ":") continue;
+      const after = tokens[cursor + 1];
+      if (!after || after.kind !== "ident") continue;
+      if (after.value === "def" || after.value === "class" || (after.value === "async" && tokens[cursor + 2]?.value === "def")) {
+        nestedDefOnStatement = true;
+        defClassIndents.push(first.indent);
+      } else if (PY_CONTROL_HEADERS.has(after.value) || after.value === "async") {
+        nestedControlOnStatement = true;
+        nonMainControlIndents.push(first.indent);
+      }
+    }
+
+    const insideDef = defClassIndents.length > 0 || nestedDefOnStatement;
+    const insideUncertainScope = insideDef || nonMainControlIndents.length > 0 || nestedControlOnStatement;
+
+    // 1. Evaluate call sites in statement order BEFORE applying this statement's binding updates.
+    for (let index = stmt.start; index < stmt.end; index += 1) {
+      const token = tokens[index]!;
+      if (token.kind !== "punct" || token.value !== "(") continue;
+      const closeCall = findMatchingClose(tokens, index);
+      if (closeCall === -1) continue;
+
+      const { verified, setupLike } = classifyCallAt(index);
+      if (!verified && !setupLike) continue;
+
+      const argDepth = token.depth + 1;
+      const directInstallRequires: Array<{ rhsStart: number; argEnd: number }> = [];
+      let callHasKwargsStarStar = false;
+
+      for (let scan = index + 1; scan < closeCall; scan += 1) {
+        const cur = tokens[scan]!;
+        if (cur.depth === argDepth && cur.value === "**") {
+          callHasKwargsStarStar = true;
+        }
+        if (
+          cur.depth === argDepth &&
+          cur.kind === "ident" &&
+          cur.value === "install_requires" &&
+          (tokens[scan - 1]!.value === "(" || tokens[scan - 1]!.value === ",") &&
+          tokens[scan - 1]!.depth === (tokens[scan - 1]!.value === "(" ? argDepth - 1 : argDepth) &&
+          tokens[scan + 1]?.kind === "punct" &&
+          tokens[scan + 1]?.value === "="
+        ) {
+          let argEnd = closeCall;
+          for (let endScan = scan + 2; endScan < closeCall; endScan += 1) {
+            const inner = tokens[endScan]!;
+            if (inner.depth === argDepth && inner.value === ",") {
+              argEnd = endScan;
+              break;
+            }
+          }
+          directInstallRequires.push({ rhsStart: scan + 2, argEnd });
+        }
+      }
+
+      if (!verified) {
+        if (directInstallRequires.length > 0 || callHasKwargsStarStar) {
+          incompleteCoverage = true;
+          addUnique(limitations, "setup.py calls setup() without a statically verified packaging binding at the call site; static inspection cannot determine full dependency coverage.");
+        }
+        continue;
+      }
+
+      if (callHasKwargsStarStar) {
+        sawUnpackedKwargs = true;
+      }
+      packagingCalls.push({
+        openIdx: index,
+        closeIdx: closeCall,
+        insideDef: insideUncertainScope || isInsideLambdaInStatement(tokens, stmt.start, index),
+        directInstallRequires,
+      });
+    }
+
+    // 2. Apply binding, attribute-rebinding, and variable updates in statement order.
+    for (let cursor = stmt.start; cursor < stmt.end - 1; cursor += 1) {
+      const t = tokens[cursor]!;
+      if (t.kind === "punct" && t.value === ":" && tokens[cursor + 1]?.kind === "punct" && tokens[cursor + 1]?.value === "=" && cursor > stmt.start && tokens[cursor - 1]?.kind === "ident") {
+        const walrusName = tokens[cursor - 1]!.value;
+        shadowBinding(walrusName);
+        unsafeVars.add(walrusName);
+      }
+    }
+
+    // Detect `mod.setup = ...` at statement depth 0.
+    for (let cursor = stmt.start + 1; cursor < stmt.end - 2; cursor += 1) {
+      const dot = tokens[cursor]!;
+      const attr = tokens[cursor + 1]!;
+      const eq = tokens[cursor + 2]!;
+      if (dot.depth === 0 && dot.kind === "punct" && dot.value === "." && attr.kind === "ident" && attr.value === "setup" && eq.kind === "punct" && (eq.value === "=" || eq.value === "+=")) {
+        packagingModuleAttrTainted = true;
+      }
+    }
+
+    if (insideDef) continue;
+
+    // Detect `del ...` bindings at module level (any indent outside def/class).
+    if (first.kind === "ident" && first.value === "del") {
+      for (let cursor = stmt.start + 1; cursor < stmt.end; cursor += 1) {
+        const t = tokens[cursor]!;
+        if (t.depth === 0 && t.kind === "ident") {
+          const prev = tokens[cursor - 1];
+          if (prev?.kind === "punct" && prev.value === "." && t.value === "setup") {
+            packagingModuleAttrTainted = true;
+          } else if (prev?.value !== ".") {
+            shadowBinding(t.value);
+            unsafeVars.add(t.value);
+          }
+        }
+      }
+      continue;
+    }
+
+    if (first.indent === 0) {
+      if (first.kind === "ident" && first.value === "import") {
+        let cursor = stmt.start + 1;
+        while (cursor < stmt.end) {
+          const mod = readPyDottedName(tokens, cursor, stmt.end);
+          if (!mod) break;
+          cursor = mod.next;
+          let explicitAs = false;
+          let bound = mod.name.split(".")[0]!;
+          if (tokens[cursor]?.kind === "ident" && tokens[cursor]?.value === "as" && tokens[cursor + 1]?.kind === "ident") {
+            explicitAs = true;
+            bound = tokens[cursor + 1]!.value;
+            cursor += 2;
+          }
+          if (PACKAGING_SETUP_MODULES.has(mod.name)) {
+            if (explicitAs || !mod.name.includes(".")) {
+              moduleAliases.set(bound, mod.name);
+            } else {
+              verifiedDottedModules.add(mod.name);
+            }
+          } else if (explicitAs || !PACKAGING_IMPORT_PARENTS.has(mod.name)) {
+            shadowBinding(bound);
+            unsafeVars.add(bound);
+          }
+          if (tokens[cursor]?.value === ",") cursor += 1;
+          else break;
+        }
+        continue;
+      }
+
+      if (first.kind === "ident" && first.value === "from") {
+        const mod = readPyDottedName(tokens, stmt.start + 1, stmt.end);
+        if (mod && tokens[mod.next]?.kind === "ident" && tokens[mod.next]?.value === "import") {
+          let cursor = mod.next + 1;
+          const limit = tokens[cursor]?.value === "(" ? findMatchingClose(tokens, cursor) : stmt.end;
+          if (tokens[cursor]?.value === "(" && limit !== -1) cursor += 1;
+          while (cursor < limit) {
+            const item = tokens[cursor];
+            if (!item || item.value === ",") {
+              cursor += 1;
+              continue;
+            }
+            if (item.value === "*") {
+              if (PACKAGING_SETUP_MODULES.has(mod.name)) {
+                sawWildcardPackagingImport = true;
+                incompleteCoverage = true;
+                addUnique(limitations, "setup.py uses wildcard import from a packaging module; static inspection cannot determine full dependency coverage.");
+              }
+              cursor += 1;
+              continue;
+            }
+            if (item.kind !== "ident") {
+              cursor += 1;
+              continue;
+            }
+            const importedName = item.value;
+            cursor += 1;
+            let bound = importedName;
+            if (cursor < limit && tokens[cursor]?.kind === "ident" && tokens[cursor]?.value === "as" && tokens[cursor + 1]?.kind === "ident") {
+              bound = tokens[cursor + 1]!.value;
+              cursor += 2;
+            }
+            if (PACKAGING_SETUP_MODULES.has(mod.name)) {
+              if (importedName === "setup") {
+                packagingSetupAliases.add(bound);
+                everBoundPackagingAliases.add(bound);
+              }
+            } else if (PACKAGING_IMPORT_PARENTS.has(mod.name) && importedName === "core") {
+              moduleAliases.set(bound, `${mod.name}.core`);
+            } else {
+              shadowBinding(bound);
+              unsafeVars.add(bound);
+            }
+          }
+        }
+        continue;
+      }
+    }
+
+    // Track assignments (`=` / `+=`) for shadowing & topLevelVars.
+    let lastAssignIdx = -1;
+    let assignCount = 0;
+    for (let cursor = stmt.start; cursor < stmt.end; cursor += 1) {
+      const t = tokens[cursor]!;
+      if (t.depth === 0 && t.kind === "punct" && (t.value === "=" || t.value === "+=")) {
+        lastAssignIdx = cursor;
+        assignCount += 1;
+      }
+    }
+
+    if (lastAssignIdx !== -1) {
+      // Shadow every LHS root ident before the last assignment operator.
+      for (let cursor = stmt.start; cursor < lastAssignIdx; cursor += 1) {
+        const t = tokens[cursor]!;
+        const prev = cursor > stmt.start ? tokens[cursor - 1] : undefined;
+        if (t.depth === 0 && t.kind === "ident" && prev?.value !== ".") {
+          shadowBinding(t.value);
+        }
+      }
+
+      const isSimpleTopLevelAssign =
+        !insideUncertainScope &&
+        first.indent === 0 &&
+        first.kind === "ident" &&
+        tokens[stmt.start + 1]?.kind === "punct" &&
+        tokens[stmt.start + 1]?.value === "=" &&
+        assignCount === 1;
+
+      if (isSimpleTopLevelAssign) {
+        const varName = first.value;
+        if (topLevelVars.has(varName)) {
+          const prev = topLevelVars.get(varName)!;
+          unsafeVars.add(varName);
+          topLevelVars.set(varName, { kind: "dynamic", defStart: prev.defStart, defEnd: stmt.end });
+          continue;
+        }
+
+        const rhsStart = stmt.start + 2;
+        const firstRhs = tokens[rhsStart];
+        if (firstRhs && (firstRhs.value === "[" || firstRhs.value === "(")) {
+          const seq = parseStaticStringSequence(tokens, rhsStart);
+          if (seq.kind === "static" && seq.endIdx + 1 === stmt.end) {
+            topLevelVars.set(varName, { kind: "static", items: seq.items, defStart: stmt.start, defEnd: stmt.end });
+          } else {
+            topLevelVars.set(varName, { kind: "dynamic", defStart: stmt.start, defEnd: stmt.end });
+          }
+        } else if (rhsStart < stmt.end && tokens.slice(rhsStart, stmt.end).every((item) => item.kind === "string" && item.isStaticString)) {
+          topLevelVars.set(varName, {
+            kind: "static",
+            items: [tokens.slice(rhsStart, stmt.end).map((item) => item.value).join("")],
+            defStart: stmt.start,
+            defEnd: stmt.end,
+          });
+        } else {
+          topLevelVars.set(varName, { kind: "dynamic", defStart: stmt.start, defEnd: stmt.end });
+        }
+      } else {
+        for (let cursor = stmt.start; cursor < lastAssignIdx; cursor += 1) {
+          const t = tokens[cursor]!;
+          const prev = cursor > stmt.start ? tokens[cursor - 1] : undefined;
+          if (t.depth === 0 && t.kind === "ident" && prev?.value !== ".") {
+            unsafeVars.add(t.value);
+          }
+        }
+      }
+    } else if (insideUncertainScope || first.indent > 0) {
+      // Any conditional import or loop/with target invalidates existing static/module bindings.
+      if (first.kind === "ident" && (first.value === "import" || first.value === "from")) {
+        for (let cursor = stmt.start + 1; cursor < stmt.end; cursor += 1) {
+          const t = tokens[cursor]!;
+          const prev = tokens[cursor - 1];
+          if (t.kind === "ident" && prev?.value !== ".") {
+            shadowBinding(t.value);
+            unsafeVars.add(t.value);
+          }
+        }
+      }
+    }
   }
 
   const allowedVarRhsIndices = new Set<number>();
@@ -1704,7 +2069,9 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
   }
 
   const hasSafeStaticVar = (varName: string, callOpenIdx: number): StaticVarValue & { kind: "static" } | undefined => {
-    if (unsafeVars.has(varName)) return undefined;
+    if (hasFStringExpr || hasDynamicExec || globalMutatedNames.has(varName) || unsafeVars.has(varName)) {
+      return undefined;
+    }
     const resolved = topLevelVars.get(varName);
     if (!resolved || resolved.kind !== "static") return undefined;
     if (resolved.defEnd > callOpenIdx) return undefined;
@@ -1722,7 +2089,7 @@ function parseSetupPy(excerpt: string): ParsedDependencyManifest {
   for (const call of packagingCalls) {
     if (call.insideDef) {
       incompleteCoverage = true;
-      addUnique(limitations, "setup.py invokes packaging setup() inside a function or class; static inspection cannot determine full dependency coverage.");
+      addUnique(limitations, "setup.py invokes packaging setup() inside a function, class, or conditional block; static inspection cannot determine full dependency coverage.");
       continue;
     }
     for (const { rhsStart, argEnd } of call.directInstallRequires) {

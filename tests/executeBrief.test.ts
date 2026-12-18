@@ -726,5 +726,46 @@ describe("executeBrief", () => {
       const croppedObs = largeRun.observations.find((item) => item.path === "setup.py");
       expect(croppedObs?.readStatus).toBe("partial");
     });
+
+    it("triggers cross-ecosystem discovery for candidates promoted during reinvestment", async () => {
+      const reads: string[] = [];
+      const promotedProvider: EvidenceProvider = {
+        name: "github",
+        searchCapabilities: () => ({ capabilityVersion: "test", revisionPinning: false, supportedQualifiers: { codeSearch: [], repoSearch: [] }, codeSearch: true, repoSearch: false, issues: false, batch: { codeSearch: false, repoSearch: false } }),
+        searchCode: async () => [
+          { repo: "acme/first", path: "README.md", probeId: "p1" },
+          { repo: "acme/promoted", path: "package.json", probeId: "p1" },
+        ],
+        searchRepos: async () => [],
+        getRepoMetadata: async ({ repo }) => ({ repo, owner: "acme", name: repo.split("/")[1]!, defaultBranch: "main", language: "TypeScript" }),
+        getRepoTree: async ({ repo }) => ({
+          repo,
+          paths: repo === "acme/promoted" ? ["package.json", "pyproject.toml"] : ["README.md"],
+        }),
+        getFile: async ({ repo, path }) => {
+          reads.push(`${repo}:${path}`);
+          if (repo === "acme/promoted" && path === "package.json") {
+            return { provider: "github", repo, path, readStatus: "complete", content: '{"dependencies": {"react": "19.0.0"}}' };
+          }
+          if (repo === "acme/promoted" && path === "pyproject.toml") {
+            return { provider: "github", repo, path, readStatus: "complete", content: '[project]\ndependencies = ["textstat>=0.7.3"]\n' };
+          }
+          return { provider: "github", repo, path, readStatus: "complete", content: "nothing relevant" };
+        },
+      };
+
+      const run = await executeBrief(depBrief("textstat"), {
+        provider: promotedProvider,
+        maxCandidates: 1,
+        deterministic: true,
+        validateBrief: fakeValidation,
+        compileProbes: fakeCompile,
+      });
+
+      expect(reads).toContain("acme/promoted:package.json");
+      expect(reads).toContain("acme/promoted:pyproject.toml");
+      expect(run.coverage[0]?.status).toBe("satisfied");
+      expect(run.outcome.status).toBe("complete");
+    });
   });
 });

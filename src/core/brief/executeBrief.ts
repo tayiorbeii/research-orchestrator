@@ -386,22 +386,28 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
 
   // If a pathless dependency question stays unsatisfied after reading a manifest
   // from search hits (e.g. a matched package.json in a Python/polyglot repo),
-  // run bounded tree discovery on those unattempted candidates before reinvesting.
-  const unresolvedPathlessDepIds = new Set(
-    coverage
-      .filter((item) => item.status !== "satisfied" && unfiledDependencyQuestionIds.has(item.questionId))
-      .map((item) => item.questionId),
-  );
-  if (
-    unresolvedPathlessDepIds.size > 0 &&
-    readsLeft() > 0 &&
-    !ledger.cancelled &&
-    now().getTime() < Date.parse(ledger.deadlineAt ?? createdAt)
-  ) {
+  // run bounded tree discovery on those unattempted candidates before moving on.
+  const runCrossEcosystemDiscovery = async (
+    pool: readonly CandidateRepo[],
+    maxIndex?: number,
+  ): Promise<number> => {
+    const unresolvedPathlessDepIds = new Set(
+      coverage
+        .filter((item) => item.status !== "satisfied" && unfiledDependencyQuestionIds.has(item.questionId))
+        .map((item) => item.questionId),
+    );
+    if (
+      unresolvedPathlessDepIds.size === 0 ||
+      readsLeft() <= 0 ||
+      ledger.cancelled ||
+      now().getTime() >= Date.parse(ledger.deadlineAt ?? createdAt)
+    ) {
+      return 0;
+    }
     let crossEcoReads = 0;
-    const seenAfterFirst = observed();
-    for (const [index, candidate] of candidates.entries()) {
-      if (index >= (deps.maxReposToProve ?? candidates.length)) continue;
+    const seenNow = observed();
+    for (const [index, candidate] of pool.entries()) {
+      if (maxIndex !== undefined && index >= maxIndex) continue;
       if (manifestDiscoveryAttempted.has(candidate.repo)) continue;
       if (readsLeft() <= 0 || ledger.cancelled || now().getTime() >= Date.parse(ledger.deadlineAt ?? createdAt)) break;
       const isUnscopedSeed = unscopedSeedRepos.has(candidate.repo);
@@ -415,10 +421,11 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
       ])];
       const discovered = (
         await discoverDependencyManifests(candidate, knownPaths, { ignoreExistingManifests: true })
-      ).filter((path) => !seenAfterFirst.has(`${candidate.repo}:${path}`));
+      ).filter((path) => !seenNow.has(`${candidate.repo}:${path}`));
       if (discovered.length === 0) continue;
 
       for (const path of discovered) {
+        seenNow.add(`${candidate.repo}:${path}`);
         if (!candidate.matchedPaths.includes(path)) candidate.matchedPaths.push(path);
       }
       const existingCount = observations.filter((obs) => obs.repo === candidate.repo).length;
@@ -434,7 +441,9 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
     if (crossEcoReads > 0) {
       ({ assessments, coverage, outcome } = assess());
     }
-  }
+    return crossEcoReads;
+  };
+  await runCrossEcosystemDiscovery(candidates, deps.maxReposToProve ?? candidates.length);
 
   // Reinvest what the first pass left: while required questions stay
   // unresolved and read budget remains, read the search hits those
@@ -471,6 +480,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
     const byRepo = new Map<string, string[]>();
     for (const item of queue) byRepo.set(item.repo, [...(byRepo.get(item.repo) ?? []), item.path]);
     let readsThisRound = 0;
+    const touchedThisRound: CandidateRepo[] = [];
     for (const [repo, paths] of byRepo) {
       if (readsLeft() <= 0 || now().getTime() >= Date.parse(ledger.deadlineAt ?? createdAt)) break;
       let candidate = candidates.find((item) => item.repo === repo);
@@ -480,6 +490,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
         candidate = await describeCandidate(repo, associations, [...paths], deps.provider, ledger, warnings, brief, repoLanguages);
         candidates.push(candidate);
       }
+      touchedThisRound.push(candidate);
       const discovered = (await discoverDependencyManifests(candidate, [...new Set([...candidate.matchedPaths, ...paths])]))
         .filter((path) => !seen.has(`${repo}:${path}`));
       for (const path of discovered) {
@@ -499,6 +510,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
     if (readsThisRound === 0) break;
     warnings.push(`reinvested budget: round ${round} read ${readsThisRound} unread search hit(s) for unresolved question(s) ${pending.join(", ")}.`);
     ({ assessments, coverage, outcome } = assess());
+    await runCrossEcosystemDiscovery(touchedThisRound);
   }
   for (const candidate of candidates) {
     const repoAnchors = anchors.filter((anchor) => anchor.repo === candidate.repo);
