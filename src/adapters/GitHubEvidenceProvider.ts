@@ -597,7 +597,7 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
       }
     } catch (error) {
       if (error instanceof ResearchError && (error.code === "rate_limited" || error.code === "provider_not_configured")) {
-        throw error;
+        throw markObservedRepoVisibility(error, { repo: requestedRepo, canonicalRepo, visibility: "unknown" });
       }
       return { confirmed: false, canonicalRepo, visibility: "unknown" };
     }
@@ -624,7 +624,7 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
       return { confirmed: true, canonicalRepo };
     } catch (error) {
       if (error instanceof ResearchError && (error.code === "rate_limited" || error.code === "provider_not_configured")) {
-        throw error;
+        throw markObservedRepoVisibility(error, { repo: requestedRepo, canonicalRepo, visibility: "unknown" });
       }
       return { confirmed: false, canonicalRepo, visibility: "unknown" };
     }

@@ -358,10 +358,10 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
         return { confirmed: false, canonicalRepo, visibility: "unknown" };
       }
     } catch (error) {
-      if (error instanceof ResearchError && (error.code === "rate_limited" || error.code === "provider_not_configured")) {
-        throw error;
-      }
       this.clearRepoMemos(requestedRepo, canonicalRepo);
+      if (error instanceof ResearchError && (error.code === "rate_limited" || error.code === "provider_not_configured")) {
+        throw markObservedRepoVisibility(error, { repo: requestedRepo, canonicalRepo, visibility: "unknown" });
+      }
       return { confirmed: false, canonicalRepo, visibility: "unknown" };
     }
 
@@ -389,10 +389,10 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
       }
       return { confirmed: true, canonicalRepo };
     } catch (error) {
-      if (error instanceof ResearchError && (error.code === "rate_limited" || error.code === "provider_not_configured")) {
-        throw error;
-      }
       this.clearRepoMemos(requestedRepo, canonicalRepo);
+      if (error instanceof ResearchError && (error.code === "rate_limited" || error.code === "provider_not_configured")) {
+        throw markObservedRepoVisibility(error, { repo: requestedRepo, canonicalRepo, visibility: "unknown" });
+      }
       return { confirmed: false, canonicalRepo, visibility: "unknown" };
     }
   }

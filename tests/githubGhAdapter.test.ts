@@ -931,6 +931,60 @@ describe("commit-pinned trees and files", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("evicts memos, invalidates visibility on throttled 429 probes, and fails closed on unrecognized visibility values", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gh-cli-429-unknown-"));
+    try {
+      const db = openResearchDb({ rootDir: dir });
+      try {
+        const secretText = "secret after 429";
+        const secretBytes = Buffer.from(secretText);
+        const secretBlob = blobSha(secretBytes);
+        const { runner, endpoints } = fixture(
+          json({ full_name: REPO, owner: { login: "sample" }, name: "project", private: false, visibility: "public", default_branch: "main" }),
+          frame(COMMIT),
+          json({ message: "Not Found" }, {}, "404 Not Found", 1),
+          json({ full_name: REPO, owner: { login: "sample" }, name: "project", private: false, visibility: "public", default_branch: "main" }),
+          json({ message: "Slow down" }, { "Retry-After": "1" }, "429 Too Many Requests", 1),
+          contentResponse(secretBytes),
+          json({ full_name: REPO, owner: { login: "sample" }, name: "project", private: false, visibility: "private" }),
+        );
+        const cache = new SqliteCacheStore(db);
+        const quota = new SqliteQuotaCoordinator(db);
+        const raw = new GhGitHubEvidenceProvider({ runner, metadataTtlMs: 60_000, mutableRefTtlMs: 60_000 });
+        const wrapped = new CachedEvidenceProvider(raw, cache, quota, { metadataTtlMs: 60_000 });
+        const tracked = trackRepoVisibility(wrapped);
+
+        expect((await tracked.provider.getRepoMetadata({ repo: REPO })).visibility).toBe("public");
+        expect(await raw.resolveRevision({ repo: REPO, ref: "feature" })).toMatchObject({ sha: COMMIT });
+
+        await expect(tracked.provider.getFile({ repo: REPO, path: "missing.ts", ref: "feature" })).rejects.toMatchObject({
+          code: "rate_limited",
+        });
+        expect(tracked.visibility.get(REPO)).toBe("unknown");
+
+        const read = await tracked.provider.getFile({ repo: REPO, path: "src/secret.ts", ref: COMMIT });
+        expect(read.content).toBe(secretText);
+        expect(await Effect.runPromise(cache.getPublicBlob(REPO, secretBlob))).toBeUndefined();
+
+        // Raw metadata memo was cleared when commit check was throttled.
+        expect((await raw.getRepoMetadata({ repo: REPO })).visibility).toBe("private");
+        expect(endpoints().filter((ep) => ep === ROOT)).toHaveLength(3);
+      } finally {
+        db.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    const unexpectedFixture = fixture(
+      json({ message: "Not Found" }, {}, "404 Not Found", 1),
+      json({ full_name: REPO, owner: { login: "sample" }, name: "project", private: false, visibility: "unexpected" }),
+    );
+    await expect(new GhGitHubEvidenceProvider({ runner: unexpectedFixture.runner }).getFile({
+      repo: REPO, path: "missing.ts", ref: COMMIT,
+    })).rejects.toMatchObject({ code: "access_denied", recoverable: false });
+  });
 });
 
 describe("pull request GraphQL and REST routes", () => {

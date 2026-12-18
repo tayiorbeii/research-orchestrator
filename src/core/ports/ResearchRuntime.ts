@@ -108,7 +108,7 @@ export function inferRepoVisibility(meta: { visibility?: string; private?: boole
     return meta.visibility;
   }
   if (meta.private === true) return "private";
-  if (meta.private === false) return "public";
+  if (meta.visibility == null && meta.private === false) return "public";
   return "unknown";
 }
 
