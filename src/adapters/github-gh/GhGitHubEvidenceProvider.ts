@@ -262,14 +262,21 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
       return unavailable("The file exceeds GitHub's 100 MiB file read limit.");
     }
     if (frame.status === 404) {
-      const check = await this.verifyPublicMissingFile(root, input.repo, revision.sha);
+      const check = await this.verifyPublicMissingFile(root, input.repo, revision.sha, input.ref);
       if (check.confirmed) {
-        return {
-          ...base,
-          readStatus: "unavailable",
-          errorKind: "not_found",
-          unavailableReason: `File not found in public repository (HTTP 404): ${input.path}.`,
-        };
+        return markObservedRepoVisibility(
+          {
+            ...base,
+            readStatus: "unavailable" as const,
+            errorKind: "not_found" as const,
+            unavailableReason: `File not found in public repository (HTTP 404): ${input.path}.`,
+          },
+          {
+            repo: input.repo,
+            canonicalRepo: check.canonicalRepo,
+            visibility: "public",
+          },
+        );
       }
       try {
         requireSuccess(frame);
@@ -311,61 +318,82 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
     return { ...base, resolvedRevision: revision.sha, url, ...sliceFile(bytes, input) };
   }
 
+  private clearRepoMemos(requestedRepo: string, canonical?: string): void {
+    const targets = new Set<string>([requestedRepo.toLowerCase()]);
+    if (canonical) targets.add(canonical.toLowerCase());
+    for (const key of targets) {
+      this.metadata.delete(key);
+      const prefix = `${key}:`;
+      for (const revKey of this.revisions.keys()) {
+        if (revKey.startsWith(prefix)) this.revisions.delete(revKey);
+      }
+    }
+  }
+
   private async verifyPublicMissingFile(
     rootEndpoint: string,
     requestedRepo: string,
     sha: string,
-  ): Promise<{ confirmed: true } | { confirmed: false; canonicalRepo?: string; visibility: RepoVisibilityState }> {
-    const cacheKey = rootEndpoint.slice("/repos/".length).toLowerCase();
-    const clearCachedMetadata = (canonical?: string) => {
-      this.metadata.delete(cacheKey);
-      if (canonical) this.metadata.delete(canonical.toLowerCase());
-    };
+    inputRef: string | undefined,
+  ): Promise<{ confirmed: true; canonicalRepo: string } | { confirmed: false; canonicalRepo?: string; visibility: RepoVisibilityState }> {
     let canonicalRepo: string | undefined;
+    let defaultBranch: string | undefined;
     let visibility: RepoVisibilityState = "unknown";
     try {
       const frame = await this.api.request(rootEndpoint);
       if (frame.status !== 200) {
-        clearCachedMetadata();
+        this.clearRepoMemos(requestedRepo);
         return { confirmed: false, visibility: "unknown" };
       }
       const meta = jsonResponse<GitHubRepo>(frame);
       canonicalRepo = typeof meta.full_name === "string" ? meta.full_name : undefined;
+      defaultBranch = typeof meta.default_branch === "string" ? meta.default_branch : undefined;
       visibility = repoVisibility(meta) ?? inferRepoVisibility(meta);
       if (visibility !== "public") {
-        clearCachedMetadata(canonicalRepo);
+        this.clearRepoMemos(requestedRepo, canonicalRepo);
         return { confirmed: false, canonicalRepo, visibility };
       }
       if (!canonicalRepo || canonicalRepo.toLowerCase() !== requestedRepo.toLowerCase()) {
-        clearCachedMetadata(canonicalRepo);
+        this.clearRepoMemos(requestedRepo, canonicalRepo);
         return { confirmed: false, canonicalRepo, visibility: "unknown" };
       }
     } catch (error) {
       if (error instanceof ResearchError && (error.code === "rate_limited" || error.code === "provider_not_configured")) {
         throw error;
       }
-      clearCachedMetadata(canonicalRepo);
+      this.clearRepoMemos(requestedRepo, canonicalRepo);
+      return { confirmed: false, canonicalRepo, visibility: "unknown" };
+    }
+
+    const refToVerify = inputRef && inputRef !== "HEAD"
+      ? (COMMIT_SHA.test(inputRef) ? sha : inputRef)
+      : defaultBranch;
+    if (!refToVerify || refToVerify === "." || refToVerify === "..") {
+      this.clearRepoMemos(requestedRepo, canonicalRepo);
       return { confirmed: false, canonicalRepo, visibility: "unknown" };
     }
 
     try {
       const commitFrame = await this.api.request(
-        `${rootEndpoint}/commits/${encodeURIComponent(sha)}`,
+        `${rootEndpoint}/commits/${encodeURIComponent(refToVerify)}`,
         ["-H", "Accept: application/vnd.github.sha"],
       );
       if (commitFrame.status !== 200) {
-        return { confirmed: false, canonicalRepo, visibility: "public" };
+        this.clearRepoMemos(requestedRepo, canonicalRepo);
+        return { confirmed: false, canonicalRepo, visibility: "unknown" };
       }
       const resolvedSha = commitFrame.body.toString("utf8").trim().toLowerCase();
       if (!COMMIT_SHA.test(resolvedSha) || resolvedSha !== sha.toLowerCase()) {
-        return { confirmed: false, canonicalRepo, visibility: "public" };
+        this.clearRepoMemos(requestedRepo, canonicalRepo);
+        return { confirmed: false, canonicalRepo, visibility: "unknown" };
       }
-      return { confirmed: true };
+      return { confirmed: true, canonicalRepo };
     } catch (error) {
       if (error instanceof ResearchError && (error.code === "rate_limited" || error.code === "provider_not_configured")) {
         throw error;
       }
-      return { confirmed: false, canonicalRepo, visibility: "public" };
+      this.clearRepoMemos(requestedRepo, canonicalRepo);
+      return { confirmed: false, canonicalRepo, visibility: "unknown" };
     }
   }
 

@@ -463,14 +463,21 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
         });
       } catch (error) {
         if (httpStatusOf(error) === 404) {
-          const check = await this.verifyPublicMissingFile(endpoint, input.repo, revision.sha);
+          const check = await this.verifyPublicMissingFile(endpoint, input.repo, revision.sha, input.ref);
           if (check.confirmed) {
-            return {
-              ...base,
-              readStatus: "unavailable",
-              errorKind: "not_found",
-              unavailableReason: `File not found in public repository (HTTP 404): ${input.path}.`,
-            };
+            return markObservedRepoVisibility(
+              {
+                ...base,
+                readStatus: "unavailable" as const,
+                errorKind: "not_found" as const,
+                unavailableReason: `File not found in public repository (HTTP 404): ${input.path}.`,
+              },
+              {
+                repo: input.repo,
+                canonicalRepo: check.canonicalRepo,
+                visibility: "public",
+              },
+            );
           }
           if (error instanceof ResearchError) {
             throw markObservedRepoVisibility(error, {
@@ -566,8 +573,10 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
     rootEndpoint: string,
     requestedRepo: string,
     sha: string,
-  ): Promise<{ confirmed: true } | { confirmed: false; canonicalRepo?: string; visibility: RepoVisibilityState }> {
+    inputRef: string | undefined,
+  ): Promise<{ confirmed: true; canonicalRepo: string } | { confirmed: false; canonicalRepo?: string; visibility: RepoVisibilityState }> {
     let canonicalRepo: string | undefined;
+    let defaultBranch: string | undefined;
     let visibility: RepoVisibilityState = "unknown";
     try {
       const raw = await this.sendRaw(rootEndpoint, { resource: "core" });
@@ -576,8 +585,9 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
         return { confirmed: false, visibility: "unknown" };
       }
-      const meta = parsed as { full_name?: unknown; private?: boolean; visibility?: string };
+      const meta = parsed as { full_name?: unknown; private?: boolean; visibility?: string; default_branch?: unknown };
       canonicalRepo = typeof meta.full_name === "string" ? meta.full_name : undefined;
+      defaultBranch = typeof meta.default_branch === "string" ? meta.default_branch : undefined;
       visibility = repoVisibility(meta) ?? inferRepoVisibility(meta);
       if (visibility !== "public") {
         return { confirmed: false, canonicalRepo, visibility };
@@ -592,24 +602,31 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
       return { confirmed: false, canonicalRepo, visibility: "unknown" };
     }
 
+    const refToVerify = inputRef && inputRef !== "HEAD"
+      ? (/^[a-f0-9]{40}$/i.test(inputRef) ? sha : inputRef)
+      : defaultBranch;
+    if (!refToVerify || refToVerify === "." || refToVerify === "..") {
+      return { confirmed: false, canonicalRepo, visibility: "unknown" };
+    }
+
     try {
-      const commitFrame = await this.sendRaw(`${rootEndpoint}/commits/${encodeURIComponent(sha)}`, {
+      const commitFrame = await this.sendRaw(`${rootEndpoint}/commits/${encodeURIComponent(refToVerify)}`, {
         accept: "application/vnd.github.sha",
         resource: "core",
       });
       if (commitFrame.status !== 200) {
-        return { confirmed: false, canonicalRepo, visibility: "public" };
+        return { confirmed: false, canonicalRepo, visibility: "unknown" };
       }
       const resolvedSha = commitFrame.body.toString("utf8").trim().toLowerCase();
       if (!/^[a-f0-9]{40}$/.test(resolvedSha) || resolvedSha !== sha.toLowerCase()) {
-        return { confirmed: false, canonicalRepo, visibility: "public" };
+        return { confirmed: false, canonicalRepo, visibility: "unknown" };
       }
-      return { confirmed: true };
+      return { confirmed: true, canonicalRepo };
     } catch (error) {
       if (error instanceof ResearchError && (error.code === "rate_limited" || error.code === "provider_not_configured")) {
         throw error;
       }
-      return { confirmed: false, canonicalRepo, visibility: "public" };
+      return { confirmed: false, canonicalRepo, visibility: "unknown" };
     }
   }
 

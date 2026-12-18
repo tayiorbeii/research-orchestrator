@@ -142,7 +142,12 @@ export const searchReposCapability = implement(searchReposContract, (input) =>
 export const getFileCapability = implement(getFileContract, ({ match, ...input }) =>
   Effect.gen(function* () {
     const provider = yield* github;
-    return jsonOutput({ ...yield* attempt(() => provider.getFile({ ...input, ...(match === undefined ? {} : { matchString: match }) })) });
+    const file = yield* attempt(() => provider.getFile({ ...input, ...(match === undefined ? {} : { matchString: match }) }));
+    if (file.errorKind === "not_found" && "content" in file) {
+      const { content: _discarded, ...rest } = file;
+      return jsonOutput(rest);
+    }
+    return jsonOutput({ ...file });
   }).pipe(Effect.scoped),
 );
 export const getTreeCapability = implement(getTreeContract, (input) =>

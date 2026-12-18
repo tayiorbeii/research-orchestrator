@@ -4,7 +4,13 @@ import { Effect } from "effect";
 import { ResearchError } from "../../core/errors.js";
 import type { EvidenceProvider, FileEvidence, FileReadRequest, RepoRef, RepoSearchQuery } from "../../core/ports/EvidenceProvider.js";
 import type { QuotaResource } from "../../core/ports/QuotaCoordinator.js";
-import { collectRepoAliases, isCachedVisibilityResult, markCachedVisibilityResult, readObservedRepoVisibility } from "../../core/ports/ResearchRuntime.js";
+import {
+  collectRepoAliases,
+  isCachedVisibilityResult,
+  markCachedVisibilityResult,
+  markObservedRepoVisibility,
+  readObservedRepoVisibility,
+} from "../../core/ports/ResearchRuntime.js";
 import type { SearchProbe } from "../../schemas/index.js";
 import { isImmutableSha, redactCacheText, searchQueryRedactor } from "./privacy.js";
 import { hashSearchCacheKey, type SqliteCacheStore } from "./SqliteCacheStore.js";
@@ -148,6 +154,24 @@ export class CachedEvidenceProvider implements EvidenceProvider {
         await this.clearRepoCacheAliases(input.repo);
       }
       throw error;
+    }
+    const observedResult = readObservedRepoVisibility(result);
+    if (observedResult) {
+      this.linkAlias(input.repo, observedResult.canonicalRepo);
+      if (observedResult.visibility === "private" || observedResult.visibility === "internal") {
+        this.setRepoVisibility(input.repo, "private");
+        await this.clearRepoCacheAliases(input.repo);
+      } else if (observedResult.visibility === "unknown") {
+        this.downgradeToUnknown(input.repo);
+        await this.clearRepoCacheAliases(input.repo);
+      } else if (observedResult.visibility === "public") {
+        this.setRepoVisibility(input.repo, "public");
+        if (observedResult.canonicalRepo) this.setRepoVisibility(observedResult.canonicalRepo, "public");
+      }
+    }
+    if (result.errorKind === "not_found" && "content" in result) {
+      const { content: _discarded, ...sanitized } = result;
+      result = observedResult ? markObservedRepoVisibility(sanitized, observedResult) : sanitized;
     }
     // Never authorize new persistence from SQLite-cached metadata; only live session or explicit config.
     const vis = this.classifyVisibility(input.repo, result);
