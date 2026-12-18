@@ -135,6 +135,15 @@ const PRIVATE_WARNING =
 const SOURCE_REF_PREFIX_RE = /^\s*source reference\s*:\s*([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)\s*:/i;
 const SOURCE_REF_ANY_RE = /^\s*source reference\s*:/i;
 
+function isValidRepoSlug(repo: string): boolean {
+  const [owner, name, extra] = repo.split("/");
+  return Boolean(
+    owner && /^[\w-]+$/.test(owner) &&
+    name && /^[\w.-]+$/.test(name) && !/^\.{1,2}$/.test(name) &&
+    extra === undefined,
+  );
+}
+
 function hasExternalOrigin(run: ResearchRun): boolean {
   return (
     run.observations?.some((observation) => observation.origin === "external") === true ||
@@ -272,7 +281,7 @@ function omitPrivateRepoContent(
   const filteredEvidence = evidence?.map((anchor) => scrubAnchor(anchor));
   const scrubWarning = (warning: string): string => {
     const prefix = SOURCE_REF_PREFIX_RE.exec(warning);
-    if (prefix) {
+    if (prefix && isValidRepoSlug(prefix[1]!)) {
       if (!isNonPublic(prefix[1])) return warning;
       omittedAny = true;
       return `source reference: ${prefix[1]}: details omitted for private or unconfirmed-visibility repository.`;

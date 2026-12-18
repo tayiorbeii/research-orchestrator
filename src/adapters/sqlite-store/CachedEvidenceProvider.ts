@@ -4,7 +4,7 @@ import { Effect } from "effect";
 import { ResearchError } from "../../core/errors.js";
 import type { EvidenceProvider, FileEvidence, FileReadRequest, RepoRef, RepoSearchQuery } from "../../core/ports/EvidenceProvider.js";
 import type { QuotaResource } from "../../core/ports/QuotaCoordinator.js";
-import { isCachedVisibilityResult, markCachedVisibilityResult } from "../../core/ports/ResearchRuntime.js";
+import { collectRepoAliases, isCachedVisibilityResult, markCachedVisibilityResult } from "../../core/ports/ResearchRuntime.js";
 import type { SearchProbe } from "../../schemas/index.js";
 import { isImmutableSha, redactCacheText, searchQueryRedactor } from "./privacy.js";
 import { hashSearchCacheKey, type SqliteCacheStore } from "./SqliteCacheStore.js";
@@ -170,11 +170,12 @@ export class CachedEvidenceProvider implements EvidenceProvider {
       this.repoVisibilities.set(label, state);
     };
     const key = repo.toLowerCase();
-    apply(key);
-    if (state !== "public") {
-      for (const alias of this.repoAliases.get(key) ?? []) {
-        apply(alias);
-      }
+    if (state === "public") {
+      apply(key);
+      return;
+    }
+    for (const name of collectRepoAliases(this.repoAliases, key)) {
+      apply(name);
     }
   }
 

@@ -601,5 +601,26 @@ describe("cached evidence provider", () => {
     expect(trackedRedirect.visibility.get("old/canonical")).toBe("unknown");
     await trackedRedirect.provider.getFile({ repo: "old/canonical", path: "c.ts", ref: sha });
     expect(handle.db.prepare("SELECT * FROM public_blobs WHERE LOWER(repo) = 'old/canonical'").all()).toHaveLength(0);
+
+    // 4. Multi-hop alias chain A -> B -> C downgrades ALL hops (including A) when C fails recheck.
+    const chainProvider = mockProvider();
+    vi.spyOn(chainProvider, "getRepoMetadata")
+      .mockResolvedValueOnce({ repo: "chain/b", owner: "chain", name: "b", visibility: "public" })
+      .mockResolvedValueOnce({ repo: "chain/c", owner: "chain", name: "c", visibility: "public" })
+      .mockRejectedValueOnce(new ResearchError("access_denied", "chain c gone private"));
+    vi.spyOn(chainProvider, "getFile").mockResolvedValue({
+      provider: "mock", repo: "chain/a", path: "d.ts", ref: sha, resolvedRevision: sha,
+      readStatus: "complete", content: "chain a must not persist after chain c fails",
+    });
+    const chainCached = new CachedEvidenceProvider(chainProvider, cache, quota, { metadataTtlMs: 0 });
+    const trackedChain = trackRepoVisibility(chainCached);
+    await trackedChain.provider.getRepoMetadata({ repo: "chain/a" }); // links a <-> b (both public)
+    await trackedChain.provider.getRepoMetadata({ repo: "chain/b" }); // links b <-> c (b & c public)
+    await expect(trackedChain.provider.getRepoMetadata({ repo: "chain/c" })).rejects.toMatchObject({ code: "access_denied" });
+    expect(trackedChain.visibility.get("chain/a")).toBe("unknown");
+    expect(trackedChain.visibility.get("chain/b")).toBe("unknown");
+    expect(trackedChain.visibility.get("chain/c")).toBe("unknown");
+    await trackedChain.provider.getFile({ repo: "chain/a", path: "d.ts", ref: sha });
+    expect(handle.db.prepare("SELECT * FROM public_blobs WHERE LOWER(repo) = 'chain/a'").all()).toHaveLength(0);
   });
 });

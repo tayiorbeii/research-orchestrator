@@ -40,6 +40,25 @@ export function isCachedVisibilityResult(value: unknown): boolean {
   return Boolean(value && typeof value === "object" && (value as { [CACHED_VISIBILITY_RESULT]?: unknown })[CACHED_VISIBILITY_RESULT] === true);
 }
 
+export function collectRepoAliases(
+  aliases: ReadonlyMap<string, ReadonlySet<string>>,
+  start: string,
+): string[] {
+  const root = start.toLowerCase();
+  const visited = new Set<string>([root]);
+  const queue = [root];
+  for (let index = 0; index < queue.length; index += 1) {
+    const current = queue[index]!;
+    for (const next of aliases.get(current) ?? []) {
+      if (!visited.has(next)) {
+        visited.add(next);
+        queue.push(next);
+      }
+    }
+  }
+  return [...visited];
+}
+
 export interface EvidenceOptions {
   mode?: "mock" | "github" | "gh";
   noCache?: boolean;
@@ -102,11 +121,12 @@ export function trackRepoVisibility(provider: EvidenceProvider): {
   };
   const recordWithAliases = (repo: string | undefined, state: RepoVisibilityState | undefined, authoritative = false): void => {
     if (!repo || !state) return;
-    record(repo, state, authoritative);
-    if (state !== "public") {
-      for (const alias of aliases.get(repo.toLowerCase()) ?? []) {
-        record(alias, state, authoritative);
-      }
+    if (state === "public") {
+      record(repo, state, authoritative);
+      return;
+    }
+    for (const name of collectRepoAliases(aliases, repo)) {
+      record(name, state, authoritative);
     }
   };
   const wrapped = new Proxy(provider, {
