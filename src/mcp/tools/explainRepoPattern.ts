@@ -5,8 +5,9 @@ import { extractPattern } from "../../core/extractPattern.js";
 import { scoreCandidate } from "../../core/scoreCandidate.js";
 import { MockEvidenceProvider } from "../../adapters/MockEvidenceProvider.js";
 import { HybridRepoExplainer } from "../../adapters/HybridRepoExplainer.js";
-import { candidateShell, type ExplainOutput } from "../../adapters/EvidenceProvider.js";
-import { resolveDeepWikiExplainer } from "../../adapters/bridge.js";
+import { candidateShell, type ExplainOutput, type RepoExplainer, type RepoRef } from "../../adapters/EvidenceProvider.js";
+import { DeepWikiOrientationExplainer } from "../../adapters/deepwiki-mcp/index.js";
+import { ResearchError } from "../../core/errors.js";
 import { EVIDENCE_POLICY_VERSION, RESEARCH_RUN_V2_EVIDENCE_POLICY_VERSION } from "../../core/evidencePolicy.js";
 import { FileResearchCache } from "../../cache/FileResearchCache.js";
 import { inferRepoVisibility, trackRepoVisibility } from "../../core/ports/ResearchRuntime.js";
@@ -29,13 +30,79 @@ export const explainRepoPatternInputSchema = mutableStruct({
 });
 export type ExplainRepoPatternInput = Schema.Schema.Type<typeof explainRepoPatternInputSchema>;
 
+export interface ExplainRepoPatternOptions extends LiveLayerOptions {
+  deepwikiExplainer?: RepoExplainer;
+  signal?: AbortSignal;
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(new ResearchError("deepwiki_unavailable", "Repository orientation aborted."));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new ResearchError("deepwiki_unavailable", "Repository orientation aborted."));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => { signal.removeEventListener("abort", onAbort); resolve(value); },
+      (error) => { signal.removeEventListener("abort", onAbort); reject(error); },
+    );
+  });
+}
+
+function guardPublicExplainer(
+  inner: RepoExplainer,
+  resolveVisibility: (ref: RepoRef, signal?: AbortSignal) => Promise<"public" | "private" | "unknown">,
+  defaultSignal?: AbortSignal,
+): RepoExplainer {
+  return {
+    async canExplain(repo) {
+      const state = await resolveVisibility(repo, defaultSignal);
+      if (state !== "public") {
+        return {
+          provider: "deepwiki",
+          available: false,
+          reason: state === "private"
+            ? "DeepWiki refuses private repositories; only confirmed public repositories are permitted."
+            : "DeepWiki requires a confirmed public repository.",
+        };
+      }
+      return inner.canExplain({ ...repo, visibility: "public" } as RepoRef);
+    },
+    async explain(input) {
+      const signal = input.signal ?? defaultSignal;
+      if (signal?.aborted) {
+        throw new ResearchError("deepwiki_unavailable", "Repository orientation aborted.");
+      }
+      const state = await resolveVisibility(input.repo, signal);
+      if (state !== "public") {
+        throw new ResearchError(
+          "access_denied",
+          state === "private"
+            ? "DeepWiki refuses private repositories; only confirmed public repositories are permitted."
+            : "DeepWiki requires a confirmed public repository.",
+          { recoverable: false },
+        );
+      }
+      return inner.explain({
+        ...input,
+        ...(signal ? { signal } : {}),
+        repo: { ...input.repo, visibility: "public" } as RepoRef,
+      });
+    },
+  };
+}
+
 /**
  * research.explainRepoPattern — answer implementation questions for selected
- * repos through the hybrid flow (docs/05): DeepWiki enrichment (when a bridge
- * is configured), while every free-form answer remains unverified. Read
+ * repos through the hybrid flow (docs/05): DeepWiki MCP orientation for
+ * confirmed public repos, while every free-form answer remains unverified. Read
  * excerpts support only narrow statements about what a source says.
  */
-export async function explainRepoPattern(input: unknown, options: LiveLayerOptions = {}) {
+export async function explainRepoPattern(input: unknown, options: ExplainRepoPatternOptions = {}) {
+  if (options.signal?.aborted) {
+    throw new ResearchError("deepwiki_unavailable", "Repository orientation aborted.");
+  }
   const parsed = decodeStrictSync(explainRepoPatternInputSchema, input);
   const warnings: string[] = [];
   const explanations: RepoPatternExplanation[] = [];
@@ -50,33 +117,39 @@ export async function explainRepoPattern(input: unknown, options: LiveLayerOptio
     const rawProvider = managed.provider;
     const { provider, visibility } = trackRepoVisibility(rawProvider);
 
-    const deepwiki = await resolveDeepWikiExplainer({
-      config: {
-        getVisibility: async (ref) => {
-          try {
-            const meta = await provider.getRepoMetadata({ repo: ref.repo });
-            return inferRepoVisibility(meta);
-          } catch {
-            return "unknown";
-          }
-        },
-      },
-    });
-    const wantDeepWiki = parsed.preferDeepWiki ?? deepwiki.configured;
-    if (parsed.preferDeepWiki && !deepwiki.configured) {
-      warnings.push(
-        "DeepWiki bridge not configured; using the exact-evidence fallback. " +
-          "Set RESEARCH_DEEPWIKI_BRIDGE or call setDeepWikiAskQuestion() to enable enrichment.",
-      );
-    }
-    const useDeepWiki = wantDeepWiki && deepwiki.configured;
+    const resolveRepoVisibility = async (
+      ref: RepoRef,
+      signal: AbortSignal | undefined = options.signal,
+    ): Promise<"public" | "private" | "unknown"> => {
+      try {
+        const meta = await raceWithAbort(provider.getRepoMetadata({ repo: ref.repo }), signal);
+        const inferred = inferRepoVisibility(meta);
+        return inferred === "internal" ? "private" : inferred;
+      } catch (error) {
+        if (error instanceof ResearchError && error.code === "deepwiki_unavailable" && signal?.aborted) {
+          throw error;
+        }
+        return "unknown";
+      }
+    };
+
+    const useDeepWiki = parsed.preferDeepWiki !== false && (Boolean(options.deepwikiExplainer) || mode !== "mock");
+    const rawExplainer = useDeepWiki
+      ? (options.deepwikiExplainer ??
+        new DeepWikiOrientationExplainer({
+          getVisibility: (ref) => resolveRepoVisibility(ref, options.signal),
+        }))
+      : undefined;
+    const deepwiki: RepoExplainer | undefined = rawExplainer
+      ? guardPublicExplainer(rawExplainer, resolveRepoVisibility, options.signal)
+      : undefined;
 
     const mockCandidates =
       rawProvider instanceof MockEvidenceProvider ? await rawProvider.getCandidates() : [];
 
     const hybrid = new HybridRepoExplainer({
       provider,
-      explainer: useDeepWiki ? deepwiki : undefined,
+      explainer: deepwiki,
       fallbackWhenStale: parsed.fallbackToExactEvidence !== false,
       maxAgeDays: parsed.freshnessPolicy?.maxAgeDays,
       maxFiles: parsed.maxFiles,
@@ -87,13 +160,20 @@ export async function explainRepoPattern(input: unknown, options: LiveLayerOptio
     const checkedAt = new Date().toISOString();
 
     for (const repo of parsed.repos) {
+      if (options.signal?.aborted) {
+        throw new ResearchError("deepwiki_unavailable", "Repository orientation aborted.");
+      }
       try {
-        const out = await hybrid.explain({
-          repo: { repo },
-          feature: parsed.featureSpec,
-          questions,
-          freshnessPolicy: parsed.freshnessPolicy,
-        });
+        const out = await raceWithAbort(
+          hybrid.explain({
+            repo: { repo },
+            feature: parsed.featureSpec,
+            questions,
+            ...(options.signal ? { signal: options.signal } : {}),
+            freshnessPolicy: parsed.freshnessPolicy,
+          }),
+          options.signal,
+        );
         warnings.push(...out.warnings);
         observations.push(...(out.observations ?? []));
 
@@ -106,6 +186,8 @@ export async function explainRepoPattern(input: unknown, options: LiveLayerOptio
         };
         const scored = scoreCandidate(parsed.featureSpec, candidate, anchors);
         const pattern = extractPattern(parsed.featureSpec, [scored], anchors);
+        const source = sourceFromProvider(out.provider);
+        const stripConfidence = source === "deepwiki" || source === "hybrid";
         const explanation: RepoPatternExplanation = {
           repo,
           evidencePolicyVersion: EVIDENCE_POLICY_VERSION,
@@ -113,7 +195,7 @@ export async function explainRepoPattern(input: unknown, options: LiveLayerOptio
             anchors.some((anchor) => anchor.provider === "mock") || out.provider === "mock"
               ? "synthetic_mock"
               : "repository_observation",
-          source: sourceFromProvider(out.provider),
+          source,
           ...(out.freshness
             ? {
                 freshness: {
@@ -124,7 +206,15 @@ export async function explainRepoPattern(input: unknown, options: LiveLayerOptio
                 },
               }
             : {}),
-          answers: out.answers.map((answer) => ({ ...answer, verified: false, confidence: Math.min(answer.confidence, 0.5) })),
+          answers: out.answers.map((answer) => {
+            const { confidence, ...rest } = answer;
+            const omitConfidence = stripConfidence || answer.source === "deepwiki" || answer.source === "hybrid";
+            return {
+              ...rest,
+              verified: false,
+              ...(!omitConfidence && confidence !== undefined ? { confidence: Math.min(confidence, 0.5) } : {}),
+            };
+          }),
           implementationMap: pattern.implementationMap,
           warnings: scored.missingProof.map((message) => `missingProof: ${message}`),
         };

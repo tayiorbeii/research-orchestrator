@@ -157,11 +157,12 @@ export class FileResearchCache {
       return "";
     }
     const completeRun = run.schemaVersion === 2 ? decodeSync(ResearchRunV2Schema, run) : run;
+    const sanitizedRun = sanitizeRunExplanationsForSave(completeRun);
     const versionedRun = {
-      ...completeRun,
+      ...sanitizedRun,
       ...("parentRunId" in run && typeof run.parentRunId === "string" ? { parentRunId: run.parentRunId } : {}),
-      evidencePolicyVersion: completeRun.evidencePolicyVersion ?? LEGACY_EVIDENCE_POLICY_VERSION,
-      evidenceOrigin: completeRun.evidenceOrigin ?? "legacy_unvalidated" as const,
+      evidencePolicyVersion: sanitizedRun.evidencePolicyVersion ?? LEGACY_EVIDENCE_POLICY_VERSION,
+      evidenceOrigin: sanitizedRun.evidenceOrigin ?? "legacy_unvalidated" as const,
     };
     const dir = this.path("runs");
     await mkdir(dir, { recursive: true });
@@ -223,37 +224,16 @@ export class FileResearchCache {
             ),
           })),
         })),
-        explanations: parsed.explanations.map((explanation) => {
-          const currentExplanation =
-            currentRun && explanation.evidencePolicyVersion === EVIDENCE_POLICY_VERSION;
-          return {
-            ...explanation,
-            evidencePolicyVersion: currentExplanation
-              ? explanation.evidencePolicyVersion
-              : LEGACY_EVIDENCE_POLICY_VERSION,
-            answers: explanation.answers.map((answer) => ({
-              ...answer,
-              verified: false,
-              confidence: currentExplanation ? answer.confidence : Math.min(answer.confidence, 0.5),
-              evidence: answer.evidence.map((anchor) =>
-                currentExplanation && anchor.evidencePolicyVersion === EVIDENCE_POLICY_VERSION
-                  ? anchor
-                  : downgradeImportedAnchor(anchor),
+        explanations: parsed.explanations.map((explanation) => normalizeExplanation(explanation, currentRun)),
+        ...(parsed.explanationResults
+          ? {
+              explanationResults: parsed.explanationResults.map((result) =>
+                result.status === "succeeded"
+                  ? { ...result, explanation: normalizeExplanation(result.explanation, currentRun) }
+                  : result,
               ),
-            })),
-            implementationMap: {
-              ...explanation.implementationMap,
-              files: explanation.implementationMap.files.map((file) => ({
-                ...file,
-                evidence: file.evidence.map((anchor) =>
-                  currentExplanation && anchor.evidencePolicyVersion === EVIDENCE_POLICY_VERSION
-                    ? anchor
-                    : downgradeImportedAnchor(anchor),
-                ),
-              })),
-            },
-          };
-        }),
+            }
+          : {}),
       } as ResearchRun;
       if (isRecord(decoded) && typeof decoded.providerName === "string" && isRecord(migrated) && decoded.providerName !== migrated.providerName) {
         Object.defineProperty(run, LEGACY_MIGRATED_PROVIDER, {
@@ -312,6 +292,78 @@ export class FileResearchCache {
   async clear(): Promise<void> {
     await rm(this.rootDir, { recursive: true, force: true });
   }
+}
+
+function stripEnrichmentConfidence(
+  explanation: ResearchRun["explanations"][number],
+): ResearchRun["explanations"][number] {
+  const stripEnrichment = explanation.source === "deepwiki" || explanation.source === "hybrid";
+  return {
+    ...explanation,
+    answers: explanation.answers.map((answer) => {
+      if (!stripEnrichment && answer.source !== "deepwiki" && answer.source !== "hybrid") return answer;
+      const { confidence: _dropped, ...rest } = answer;
+      return rest;
+    }),
+  };
+}
+
+function sanitizeRunExplanationsForSave(run: ResearchRun): ResearchRun {
+  return {
+    ...run,
+    explanations: run.explanations.map(stripEnrichmentConfidence),
+    ...(run.explanationResults
+      ? {
+          explanationResults: run.explanationResults.map((result) =>
+            result.status === "succeeded"
+              ? { ...result, explanation: stripEnrichmentConfidence(result.explanation) }
+              : result,
+          ),
+        }
+      : {}),
+  };
+}
+
+function normalizeExplanation(
+  explanation: ResearchRun["explanations"][number],
+  currentRun: boolean,
+): ResearchRun["explanations"][number] {
+  const currentExplanation =
+    currentRun && explanation.evidencePolicyVersion === EVIDENCE_POLICY_VERSION;
+  const stripEnrichmentConfidence = explanation.source === "deepwiki" || explanation.source === "hybrid";
+  return {
+    ...explanation,
+    evidencePolicyVersion: currentExplanation
+      ? explanation.evidencePolicyVersion
+      : LEGACY_EVIDENCE_POLICY_VERSION,
+    answers: explanation.answers.map((answer) => {
+      const { confidence, ...rest } = answer;
+      const omitConfidence = stripEnrichmentConfidence || answer.source === "deepwiki" || answer.source === "hybrid";
+      return {
+        ...rest,
+        verified: false,
+        ...(!omitConfidence && confidence !== undefined
+          ? { confidence: currentExplanation ? confidence : Math.min(confidence, 0.5) }
+          : {}),
+        evidence: answer.evidence.map((anchor) =>
+          currentExplanation && anchor.evidencePolicyVersion === EVIDENCE_POLICY_VERSION
+            ? anchor
+            : downgradeImportedAnchor(anchor),
+        ),
+      };
+    }),
+    implementationMap: {
+      ...explanation.implementationMap,
+      files: explanation.implementationMap.files.map((file) => ({
+        ...file,
+        evidence: file.evidence.map((anchor) =>
+          currentExplanation && anchor.evidencePolicyVersion === EVIDENCE_POLICY_VERSION
+            ? anchor
+            : downgradeImportedAnchor(anchor),
+        ),
+      })),
+    },
+  };
 }
 
 function sanitize(value: string): string {

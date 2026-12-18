@@ -30,7 +30,7 @@ export function legacyTools(options: LiveLayerOptions = {}) {
     "Draft or revise a structured research brief with host lookup submissions and return readiness or question-scoped vocabulary needs. Planning does not perform provider research.",
     planResearchAdvertisedInputSchema,
     planResearchInputSchema,
-    planResearch,
+    (input) => planResearch(input),
   );
 
   register(
@@ -47,15 +47,15 @@ export function legacyTools(options: LiveLayerOptions = {}) {
     "Score existing candidate repositories against a feature spec, with optional exact evidence anchors.",
     scoreReposInputSchema,
     scoreReposInputSchema,
-    scoreRepos,
+    (input) => scoreRepos(input),
   );
   register(
     tools,
     "research.explainRepoPattern",
-    "Answer implementation questions for one or more selected repositories, with evidence anchors. DeepWiki enrichment is used only when configured and never as sole proof.",
+    "Answer implementation questions for one or more selected repositories, with evidence anchors. Uses DeepWiki MCP orientation for confirmed public repos and never as sole proof.",
     explainRepoPatternInputSchema,
     explainRepoPatternInputSchema,
-    (input) => explainRepoPattern(input, options),
+    (input, signal) => explainRepoPattern(input, { ...options, signal }),
   );
   register(
     tools,
@@ -102,11 +102,11 @@ export function legacyInputError(tool: RegisteredTool, input: unknown): string |
   return redactLocalArtifactText(`Input validation error: Invalid arguments for tool ${tool.definition.name}: ${details}`);
 }
 
-export async function callLegacyTool(tool: RegisteredTool, input: unknown) {
+export async function callLegacyTool(tool: RegisteredTool, input: unknown, signal?: AbortSignal) {
   if (tool.call) return tool.call(input);
   if (!tool.handler) throw new Error(`Tool ${tool.definition.name} has no handler.`);
   try {
-    const result = await tool.handler(input);
+    const result = await tool.handler(input, signal);
     return { content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }] };
   } catch (error) {
     const payload = capabilityFailure(error);
@@ -121,7 +121,7 @@ export interface RegisteredTool {
   definition: Tool;
   inputSchema?: Schema.ConstraintDecoder<unknown>;
   validate?: (input: unknown) => Promise<string | undefined>;
-  handler?: (input: unknown) => Promise<unknown>;
+  handler?: (input: unknown, signal?: AbortSignal) => Promise<unknown>;
   call?: (input: unknown) => Promise<{ isError?: boolean; content: Array<{ type: "text"; text: string }> }>;
 }
 

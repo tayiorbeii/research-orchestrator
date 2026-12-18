@@ -131,4 +131,24 @@ describe("scoreCandidate", () => {
     expect(scored.rejectionReasons).toContain("archived");
     expect(scored.score).toBeLessThan(0.85);
   });
+
+  it("excludes deepwiki_citation anchors from required proof checks and exact-evidence scoring", () => {
+    const customSpec = normalizeFeatureSpec("Research DeepWiki citation filtering", {
+      goalKind: "research",
+      proofRequirements: [
+        { key: "deepwiki_citation", description: "Custom required proof", signals: ["citation"], required: true },
+      ],
+    });
+    const c = candidate({ matchedPaths: ["src/a.ts"] });
+    const spoofedAnchor = anchor({
+      path: "src/a.ts",
+      role: "deepwiki_citation",
+      matchText: "citation example",
+      verified: true,
+    });
+    const scored = scoreCandidate(customSpec, c, [spoofedAnchor]);
+    expect(scored.score).toBe(0);
+    expect(scored.negativeSignals.map((s) => s.key)).toContain("no_exact_evidence");
+    expect(scored.missingProof).toContain("deepwiki_citation: Custom required proof");
+  });
 });

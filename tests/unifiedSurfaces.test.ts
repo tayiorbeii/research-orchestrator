@@ -2,9 +2,12 @@ import { createHash } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { resolveManagedEvidenceProvider } from "../src/surfaces/layers.js";
@@ -293,6 +296,14 @@ describe("unified surfaces", () => {
     expect(privateRepo.code).toBe(1);
     expect(privateRepo.stderr).toContain("access_denied");
 
+    const badExplain = await invoke(work, ["repo", "explain", "--input", "-"], {
+      repo,
+      question: "Where is the entry point?",
+      allowPrivate: true,
+    });
+    expect(badExplain.code).toBe(1);
+    expect(badExplain.stderr).toContain("allowPrivate");
+
     await writeFile(join(work.cwd, "clear.json"), JSON.stringify({ includeQuota: true }));
     expect(await read(["cache", "clear", "--cache-dir", "custom-cache", "--input", "clear.json"])).toMatchObject({ cleared: true, includeQuota: true });
     await access(join(work.cwd, "custom-cache", "store.sqlite"));
@@ -362,8 +373,9 @@ describe("unified surfaces", () => {
     }).explain({ repo: { repo, ref: sha }, feature, questions: ["What is enabled?"] });
     const answer = result.answers[0]!;
     expect(answer.verified).toBe(false);
-    expect(answer.confidence).toBeLessThanOrEqual(0.5);
-    expect(answer.evidence[0]).toMatchObject({ verified: true, proofLevel: "proved", supportMethod: "exact_source_quotation" });
+    expect(answer.confidence).toBeUndefined();
+    expect("confidence" in answer).toBe(false);
+    expect(answer.evidence[0]).toMatchObject({ verified: true, proofLevel: "proved", supportMethod: "exact_source_quotation", role: "deepwiki_citation" });
     for (const rejected of answer.evidence.slice(1)) {
       expect(rejected).toMatchObject({ verified: false, proofLevel: "partial", supportMethod: undefined });
     }
@@ -438,6 +450,119 @@ describe("unified surfaces", () => {
     ]) {
       const bad = await invoke(work, badArgs);
       expect(bad.code, badArgs.join(" ")).toBe(1);
+    }
+  }, 30_000);
+
+  it("aborts in-flight DeepWiki requests and closes the session on stdio notifications/cancelled", async () => {
+    const work = await fixture();
+    let resolveAskStarted!: () => void;
+    const askStarted = new Promise<void>((resolve) => { resolveAskStarted = resolve; });
+    let resolveAskClosed!: () => void;
+    const askClosed = new Promise<void>((resolve) => { resolveAskClosed = resolve; });
+    let resolveDeleted!: () => void;
+    const sessionDeleted = new Promise<void>((resolve) => { resolveDeleted = resolve; });
+    const deletedSessions: Array<string | string[] | undefined> = [];
+
+    const mockDeepWiki = createServer(async (incoming, response) => {
+      let raw = "";
+      incoming.on("data", (chunk: Buffer | string) => { raw += chunk.toString(); });
+      await once(incoming, "end");
+      const body = raw ? JSON.parse(raw) as { id?: number; method?: string; params?: { name?: string } } : undefined;
+      if (incoming.method === "DELETE") {
+        deletedSessions.push(incoming.headers["mcp-session-id"]);
+        response.writeHead(200).end();
+        resolveDeleted();
+        return;
+      }
+      if (body?.method === "initialize") {
+        response.setHeader("Mcp-Session-Id", "dw-cancel-session");
+        response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: { protocolVersion: "2025-03-26" },
+        }));
+        return;
+      }
+      if (body?.method === "notifications/initialized") {
+        response.writeHead(202).end();
+        return;
+      }
+      if (body?.method === "tools/call") {
+        const name = body.params?.name;
+        if (name === "read_wiki_structure" || name === "read_wiki_contents") {
+          response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { content: [{ type: "text", text: "Overview" }] },
+          }));
+          return;
+        }
+        if (name === "ask_question") {
+          response.on("close", () => resolveAskClosed());
+          resolveAskStarted();
+          return;
+        }
+      }
+      response.writeHead(404).end();
+    });
+    await new Promise<void>((done) => mockDeepWiki.listen(0, "127.0.0.1", done));
+    const endpoint = `http://127.0.0.1:${(mockDeepWiki.address() as AddressInfo).port}/mcp`;
+
+    const mcpEntry = pathToFileURL(resolve("dist/surfaces/mcp.js")).href;
+    const child = spawn(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `import { startServer } from ${JSON.stringify(mcpEntry)}; await startServer({ deepwikiEndpoint: ${JSON.stringify(endpoint)} });`,
+      ],
+      { cwd: work.cwd, env: work.env },
+    );
+    const closed = once(child, "close");
+    const lines = createInterface({ input: child.stdout });
+    const responses = lines[Symbol.asyncIterator]();
+    let stderr = "";
+    child.stderr.setEncoding("utf8").on("data", (data: string) => { stderr += data; });
+    const frames: RpcReply[] = [];
+    const send = (method: string, params?: object, id?: number) => {
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params, id }) + "\n");
+    };
+    const receive = async (id: number) => {
+      for (;;) {
+        const { value, done } = await responses.next();
+        if (done) throw new Error(`MCP exited before response ${id}: ${stderr}`);
+        const frame = JSON.parse(value) as RpcReply;
+        frames.push(frame);
+        if (frame.id === id) return frame;
+      }
+    };
+
+    try {
+      send("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "cancel-test", version: "1.0.0" } }, 1);
+      expect((await receive(1)).result?.serverInfo?.name).toBe("research-orchestrator");
+      send("notifications/initialized");
+
+      send("tools/call", { name: "repo.explain", arguments: { repo, question: "Explain cancellation" } }, 2);
+      await askStarted;
+
+      const cancelStartedAt = Date.now();
+      send("notifications/cancelled", { requestId: 2, reason: "test cancelled" });
+      await Promise.all([askClosed, sessionDeleted]);
+      expect(Date.now() - cancelStartedAt).toBeLessThan(5_000);
+      expect(deletedSessions).toEqual(["dw-cancel-session"]);
+
+      send("tools/list", {}, 3);
+      expect((await receive(3)).result?.tools?.length).toBeGreaterThan(0);
+      expect(frames.some((frame) => frame.id === 2)).toBe(false);
+
+      child.stdin.end();
+      expect(await closed).toEqual([0, null]);
+    } finally {
+      child.kill();
+      await new Promise<void>((done) => {
+        mockDeepWiki.close(() => done());
+        mockDeepWiki.closeAllConnections();
+      });
     }
   }, 30_000);
 });

@@ -29,8 +29,8 @@ export function sanitizeFailure(failure: CapabilityFailure): CapabilityFailure {
   }) as CapabilityFailure;
 }
 
-export const attempt = <A>(run: () => Promise<A>, fallback?: string) =>
-  Effect.tryPromise({ try: run, catch: (error) => capabilityFailure(error, fallback) });
+export const attempt = <A>(run: (signal: AbortSignal) => Promise<A>, fallback?: string) =>
+  Effect.tryPromise({ try: (signal) => run(signal), catch: (error) => capabilityFailure(error, fallback) });
 
 // Programmatic results may contain undefined properties from older adapters.
 export function jsonOutput<T>(value: T): T {

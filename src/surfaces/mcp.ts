@@ -79,10 +79,15 @@ function toolInputAndDeadline(legacy: ReadonlyMap<string, RegisteredTool>) {
       // The call can time out while an adapter operation still owns resources.
       // Its fiber keeps those resources open until that operation settles.
       const fiber = yield* Effect.forkDetach(run, { startImmediately: true });
-      return yield* Fiber.join(fiber).pipe(Effect.timeoutOrElse({
-        duration: Duration.millis(timeoutMsFor(target)),
-        orElse: () => Effect.fail(new McpSchema.InternalError({ message: "Tool call timed out." })),
-      }));
+      return yield* Fiber.join(fiber).pipe(
+        Effect.timeoutOrElse({
+          duration: Duration.millis(timeoutMsFor(target)),
+          orElse: () => Effect.forkDetach(Fiber.interrupt(fiber)).pipe(
+            Effect.andThen(Effect.fail(new McpSchema.InternalError({ message: "Tool call timed out." }))),
+          ),
+        }),
+        Effect.onInterrupt(() => Effect.forkDetach(Fiber.interrupt(fiber))),
+      );
     })));
   });
 }
@@ -94,7 +99,7 @@ function legacyToolLayer(legacy: ReadonlyMap<string, RegisteredTool>) {
       yield* server.addTool({
         tool: new McpSchema.Tool(tool.definition),
         annotations: Context.empty(),
-        handle: (input: unknown) => Effect.promise(() => callLegacyTool(tool, input)).pipe(
+        handle: (input: unknown) => Effect.promise((signal) => callLegacyTool(tool, input, signal)).pipe(
           Effect.map((result) => new McpSchema.CallToolResult(result)),
         ),
       });

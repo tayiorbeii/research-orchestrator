@@ -7,12 +7,18 @@ import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { ErrorCode } from "@modelcontextprotocol/sdk/types.js";
+import { createServer, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { DeepWikiOrientationExplainer } from "../src/adapters/deepwiki-mcp/index.js";
 import { FileResearchCache, migrateLegacyCachedRun } from "../src/cache/FileResearchCache.js";
 import { executeBrief } from "../src/core/brief/executeBrief.js";
 import { loadFindParent } from "../src/core/contracts/findImplementations.js";
+import { downgradeInlineRun, writePlanArtifact } from "../src/core/contracts/writePlanArtifact.js";
 import type { EvidenceProvider } from "../src/core/ports/EvidenceProvider.js";
-import { createServer } from "../src/mcp/server.js";
+import { normalizeFeatureSpec } from "../src/core/normalizeFeatureSpec.js";
+import { createServer as createMcpServer } from "../src/mcp/server.js";
+import { explainRepoPattern } from "../src/mcp/tools/explainRepoPattern.js";
 import { findImplementations, resolveProvider } from "../src/mcp/tools/findImplementations.js";
 import type { ResearchBrief } from "../src/schemas/researchBrief.js";
 
@@ -322,7 +328,7 @@ describe("legacy cache compatibility & default github mode", () => {
       expect(cliResult.stderr).toContain("unknown --mode");
     }
 
-    const server = createServer();
+    const server = createMcpServer();
     const client = new Client({ name: "compat-test", version: "1.0.0" });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await server.connect(serverTransport);
@@ -509,5 +515,191 @@ process.exit(0);
     expect(cliRes.stderr).toContain("error [invalid_resume]");
     await expect(access(logPath)).rejects.toMatchObject({ code: "ENOENT" });
     expect(await readFile(runPath, "utf8")).toBe(rawBytes);
+  });
+
+  it("preserves explainRepoPattern answer provenance and strips DeepWiki confidence across cache and strict writePlanArtifact", async () => {
+    const root = await mkdtemp(join(tmpdir(), "ro-deepwiki-prov-"));
+    tempDirs.push(root);
+    const cacheDir = join(root, "cache");
+    const server = createServer(async (incoming, response: ServerResponse) => {
+      let body = "";
+      for await (const chunk of incoming) body += chunk.toString();
+      const parsed = body ? (JSON.parse(body) as { id?: number; method: string; params?: { name: string } }) : undefined;
+      if (parsed?.method === "initialize") {
+        response.writeHead(200, { "Content-Type": "application/json" }).end(
+          JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: { protocolVersion: "2025-03-26" } }),
+        );
+      } else if (parsed?.method === "notifications/initialized") {
+        response.writeHead(202).end();
+      } else if (incoming.method === "DELETE") {
+        response.writeHead(200).end();
+      } else {
+        response.writeHead(200, { "Content-Type": "application/json" }).end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: parsed?.id,
+            result: { content: [{ type: "text", text: "Uses DeepWiki orientation context." }] },
+          }),
+        );
+      }
+    });
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    try {
+      const endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`;
+      const sha = "d".repeat(40);
+      const fetchImpl: typeof fetch = async (input) => {
+        const url = String(input);
+        if (url.endsWith("/repos/example/public-repo")) {
+          return Response.json({
+            full_name: "example/public-repo",
+            owner: { login: "example" },
+            name: "public-repo",
+            default_branch: "main",
+            private: false,
+            visibility: "public",
+          });
+        }
+        if (url.endsWith("/repos/example/public-repo/commits/main")) return new Response(sha, { status: 200 });
+        if (url.includes("/repos/example/public-repo/git/trees/")) return Response.json({ tree: [], truncated: false });
+        return new Response("not found", { status: 404 });
+      };
+
+      const featureSpec = normalizeFeatureSpec("Explain auth wiring");
+      const explained = await explainRepoPattern(
+        { featureSpec, repos: ["example/public-repo"], questions: ["How is auth wired?"], mode: "github", preferDeepWiki: true },
+        {
+          cacheDir,
+          fetchImpl,
+          deepwikiExplainer: new DeepWikiOrientationExplainer({ endpoint, getVisibility: () => "public" }),
+        },
+      );
+      const answer = explained.explanations[0]?.answers[0];
+      expect(answer).toMatchObject({
+        source: "deepwiki",
+        evidenceStatus: "none",
+        evidenceNote: expect.stringContaining("no structured source evidence"),
+        retrievedAt: expect.any(String),
+        verified: false,
+      });
+      expect("confidence" in answer!).toBe(false);
+
+      const cache = new FileResearchCache(cacheDir);
+      const cachedRun = await cache.loadRun(explained.runId);
+      expect(cachedRun.explanations[0]?.answers[0]).toEqual(answer);
+      const resEntry = cachedRun.explanationResults?.[0];
+      expect(resEntry?.status).toBe("succeeded");
+      if (resEntry?.status === "succeeded") {
+        expect(resEntry.explanation.answers[0]).toEqual(answer);
+      }
+
+      // Inject historical confidence: 0.9 on DeepWiki/hybrid answers and verify cache + inline strict decode omit it.
+      const historicalRun = structuredClone(cachedRun);
+      (historicalRun.explanations[0]!.answers[0] as { confidence?: number }).confidence = 0.9;
+      if (historicalRun.explanationResults?.[0]?.status === "succeeded") {
+        (historicalRun.explanationResults[0].explanation.answers[0] as { confidence?: number }).confidence = 0.5;
+      }
+      await writeFile(join(cacheDir, "runs", "run_hist_dw.json"), JSON.stringify({ ...historicalRun, id: "run_hist_dw" }));
+      const reloaded = await cache.loadRun("run_hist_dw");
+      expect("confidence" in reloaded.explanations[0]!.answers[0]!).toBe(false);
+      if (reloaded.explanationResults?.[0]?.status === "succeeded") {
+        expect("confidence" in reloaded.explanationResults[0].explanation.answers[0]!).toBe(false);
+      }
+
+      // Direct saveRun also strips DeepWiki/hybrid confidence before writing to disk.
+      const savedPath = await cache.saveRun(
+        { ...historicalRun, id: "run_saved_dw" },
+        { repoVisibility: new Map([["example/public-repo", "public"]]) },
+      );
+      expect(savedPath).toBeTruthy();
+      const savedDisk = JSON.parse(await readFile(savedPath, "utf8")) as {
+        explanations: Array<{ answers: Array<Record<string, unknown>> }>;
+        explanationResults: Array<{ status: string; explanation?: { answers: Array<Record<string, unknown>> } }>;
+      };
+      expect("confidence" in savedDisk.explanations[0]!.answers[0]!).toBe(false);
+      expect("confidence" in savedDisk.explanationResults[0]!.explanation!.answers[0]!).toBe(false);
+
+      const artifactOut = join(root, "artifacts");
+      await expect(writePlanArtifact({ researchRun: historicalRun, outDir: artifactOut }, cacheDir)).resolves.toMatchObject({
+        artifacts: expect.any(Array),
+      });
+      const writtenEvidence = JSON.parse(await readFile(join(artifactOut, "evidence.json"), "utf8")) as {
+        explanationResults: Array<{ status: string; explanation?: { answers: Array<Record<string, unknown>> } }>;
+      };
+      expect(writtenEvidence.explanationResults[0]?.explanation?.answers[0]).toMatchObject({
+        source: "deepwiki",
+        evidenceStatus: "none",
+        retrievedAt: answer!.retrievedAt,
+      });
+      expect("confidence" in writtenEvidence.explanationResults[0]!.explanation!.answers[0]!).toBe(false);
+
+      const { schemaVersion: _sv, observations: _obs, assessments: _ass, coverage: _cov, outcome: _out, candidateStates: _cs, explanationResults: _er, evidencePolicyVersion: _epv, ...v1Rest } = historicalRun;
+      const v1Inline = { ...v1Rest, evidencePolicyVersion: "phase1_exact_quotation_v1" as const };
+      const downgradedV1 = downgradeInlineRun(v1Inline);
+      expect(downgradedV1.explanations[0]?.answers[0]).toMatchObject({
+        source: "deepwiki",
+        evidenceStatus: "none",
+        retrievedAt: answer!.retrievedAt,
+      });
+      expect("confidence" in downgradedV1.explanations[0]!.answers[0]!).toBe(false);
+
+      // Hybrid answer confidence under github_fallback explanation is stripped on save, reload, and artifact output.
+      const mixedRun: typeof historicalRun = {
+        ...historicalRun,
+        id: "mixed-hybrid-answer-run",
+        explanations: [
+          {
+            ...historicalRun.explanations[0]!,
+            source: "github_fallback",
+            answers: [
+              {
+                ...historicalRun.explanations[0]!.answers[0]!,
+                source: "hybrid",
+                confidence: 0.91,
+              },
+            ],
+          },
+        ],
+        explanationResults: [
+          {
+            ...historicalRun.explanationResults![0]!,
+            status: "succeeded",
+            explanation: {
+              ...historicalRun.explanations[0]!,
+              source: "github_fallback",
+              answers: [
+                {
+                  ...historicalRun.explanations[0]!.answers[0]!,
+                  source: "hybrid",
+                  confidence: 0.91,
+                },
+              ],
+            },
+          },
+        ],
+      };
+      const mixedSavedPath = await cache.saveRun(mixedRun, {
+        repoVisibility: new Map([["example/public-repo", "public"]]),
+      });
+      expect(mixedSavedPath).toBeTruthy();
+      const mixedDisk = JSON.parse(await readFile(mixedSavedPath, "utf8")) as {
+        explanations: Array<{ answers: Array<Record<string, unknown>> }>;
+        explanationResults: Array<{ status: string; explanation?: { answers: Array<Record<string, unknown>> } }>;
+      };
+      expect("confidence" in mixedDisk.explanations[0]!.answers[0]!).toBe(false);
+      expect("confidence" in mixedDisk.explanationResults[0]!.explanation!.answers[0]!).toBe(false);
+      const mixedReloaded = await cache.loadRun("mixed-hybrid-answer-run");
+      expect("confidence" in mixedReloaded.explanations[0]!.answers[0]!).toBe(false);
+      const mixedOut = join(root, "mixed-artifacts");
+      await writePlanArtifact({ researchRun: mixedRun, outDir: mixedOut }, cacheDir);
+      const mixedEvidence = JSON.parse(await readFile(join(mixedOut, "evidence.json"), "utf8")) as {
+        explanationResults: Array<{ status: string; explanation?: { answers: Array<Record<string, unknown>> } }>;
+      };
+      expect("confidence" in mixedEvidence.explanationResults[0]!.explanation!.answers[0]!).toBe(false);
+    } finally {
+      await new Promise<void>((done) => {
+        server.close(() => done());
+        server.closeAllConnections();
+      });
+    }
   });
 });

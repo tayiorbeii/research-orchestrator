@@ -1,6 +1,7 @@
 import { decodeSync, isRuntimeSchema, literalOptions, safeDecode, safeDecodeStrict, toStrictJsonSchema } from "../src/schemas/schemaHelpers.js";
 import { readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
+import { findImplementationsInputSchema } from "../src/core/contracts/findImplementations.js";
 import * as exportedSchemas from "../src/schemas/index.js";
 import {
   CandidateRepoSchema,
@@ -163,10 +164,26 @@ describe("schemas match the kit's JSON schema contracts", () => {
     expect(decodeSync(RepoPatternExplanationSchema, explanation)).toEqual(explanation);
     expect(validateSchemaShape(explanationSchema, explanation)).toBe(true);
 
+    const withoutConfidence = {
+      ...explanation,
+      answers: [{ question: "Where?", answer: "Unassessed.", evidence: [], verified: false }],
+    };
+    expect(decodeSync(RepoPatternExplanationSchema, withoutConfidence)).toEqual(withoutConfidence);
+    expect(validateSchemaShape(explanationSchema, withoutConfidence)).toBe(true);
+
     const missingSource = { ...explanation } as Record<string, unknown>;
     delete missingSource.source;
     expect(safeDecode(RepoPatternExplanationSchema, missingSource)._tag).toBe("Failure");
     expect(validateSchemaShape(explanationSchema, missingSource)).toBe(false);
+  });
+
+  it("rejects the removed deepwiki option on findImplementationsInputSchema", () => {
+    expect(
+      safeDecodeStrict(findImplementationsInputSchema, {
+        goal: "Example research goal",
+        deepwiki: { enabled: true },
+      })._tag,
+    ).toBe("Failure");
   });
 });
 

@@ -28,8 +28,6 @@ export interface DeepWikiExplainerConfig {
    * header from the reachability probe is used as a best-effort proxy.
    */
   getFreshness?: (repo: string) => Promise<DeepWikiFreshness>;
-  /** Opt in explicitly before sending private repository names or questions to DeepWiki. */
-  allowPrivate?: boolean;
   /** Resolve visibility when RepoRef omits public/private metadata. */
   getVisibility?: (repo: RepoRef) => DeepWikiVisibility | Promise<DeepWikiVisibility>;
   /** Freshness window; stale pages trigger fallback (docs/05_deepwiki_adapter.md). */
@@ -78,13 +76,13 @@ export class DeepWikiExplainer implements RepoExplainer {
         visibility = "unknown";
       }
     }
-    if (visibility === "public" || ((visibility === "private" || visibility === "internal") && this.config.allowPrivate === true)) {
+    if (visibility === "public") {
       return { allowed: true };
     }
     return {
       allowed: false,
       reason: visibility === "private" || visibility === "internal"
-        ? "DeepWiki access to private repositories requires explicit opt-in."
+        ? "DeepWiki refuses private repositories; only confirmed public repositories are permitted."
         : "DeepWiki requires a confirmed public repository.",
     };
   }
@@ -166,9 +164,7 @@ export class DeepWikiExplainer implements RepoExplainer {
 
   async explain(input: ExplainInput & { repo: DeepWikiRepoRef }): Promise<ExplainOutput> {
     if (input.repo.private === true || input.repo.visibility === "private" || input.repo.visibility === "internal") {
-      if (this.config.allowPrivate !== true) {
-        throw new ResearchError("access_denied", "DeepWiki access to private repositories requires explicit opt-in.", { recoverable: false });
-      }
+      throw new ResearchError("access_denied", "DeepWiki refuses private repositories; only confirmed public repositories are permitted.", { recoverable: false });
     }
     const ask = this.config.askQuestion;
     if (!ask) throw providerNotConfigured("DeepWiki", NOT_CONFIGURED_HINT);
@@ -204,7 +200,6 @@ export class DeepWikiExplainer implements RepoExplainer {
         question,
         answer,
         evidence: [],
-        confidence: 0.5,
         // DeepWiki answers are enrichment, never proof, until verified
         // against exact source anchors.
         verified: false,

@@ -14,6 +14,7 @@ import type {
   RepoRef,
 } from "./EvidenceProvider.js";
 import { candidateShell } from "./EvidenceProvider.js";
+import { ResearchError } from "../core/errors.js";
 import { collectEvidence } from "../core/collectEvidence.js";
 import { downgradeImportedAnchor, EVIDENCE_POLICY_VERSION } from "../core/evidencePolicy.js";
 import { applyFreshnessPolicy } from "./DeepWikiExplainer.js";
@@ -67,6 +68,9 @@ export class HybridRepoExplainer implements RepoExplainer {
   }
 
   async explain(input: ExplainInput): Promise<ExplainOutput> {
+    if (input.signal?.aborted) {
+      throw new ResearchError("deepwiki_unavailable", "Hybrid repository explanation aborted.");
+    }
     const warnings: string[] = [];
     const repo = input.repo.repo;
 
@@ -105,6 +109,9 @@ export class HybridRepoExplainer implements RepoExplainer {
     }
 
     let capability = await this.config.explainer.canExplain(input.repo);
+    if (input.signal?.aborted) {
+      throw new ResearchError("deepwiki_unavailable", "Hybrid repository explanation aborted.");
+    }
     capability = applyFreshnessPolicy(
       capability,
       {
@@ -127,15 +134,19 @@ export class HybridRepoExplainer implements RepoExplainer {
     try {
       enriched = await this.config.explainer.explain(input);
     } catch (error) {
+      if (input.signal?.aborted) throw error;
       warnings.push(
         `Enrichment explain failed for ${repo} (${(error as Error).message}); using the exact-evidence fallback.`,
       );
       return this.fallback(input, anchors, observations, warnings, capability);
     }
 
-    anchors.push(...verifyAnchorsAgainstSnapshots(enriched.anchors ?? [], snapshots).verifiedAnchors);
+    const sanitizedEnrichedAnchors = (enriched.anchors ?? []).map((anchor) =>
+      sanitizeEnrichmentAnchor(anchor, enriched.provider),
+    );
+    anchors.push(...verifyAnchorsAgainstSnapshots(sanitizedEnrichedAnchors, snapshots).verifiedAnchors);
     const answers = enriched.answers.map((answer) =>
-      verifyAnswerAgainstAnchors(answer, input.feature, anchors, snapshots),
+      verifyAnswerAgainstAnchors(answer, input.feature, anchors, snapshots, enriched.provider),
     );
     const verifiedCount = answers.filter((a) => a.verified).length;
     warnings.push(...enriched.warnings.filter((w) => !w.includes("unverified enrichment")));
@@ -246,6 +257,13 @@ export class HybridRepoExplainer implements RepoExplainer {
   }
 }
 
+function sanitizeEnrichmentAnchor(anchor: EvidenceAnchor, provider?: string): EvidenceAnchor {
+  return {
+    ...anchor,
+    role: provider === "deepwiki" || anchor.provider === "deepwiki" ? "deepwiki_citation" : "enrichment_citation",
+  };
+}
+
 /**
  * Free prose remains unverified in Phase 1. Exact source quotations support
  * only the narrow "this source states X" statement, not an answer as a whole.
@@ -255,13 +273,17 @@ export function verifyAnswerAgainstAnchors(
   _spec: FeatureSpec,
   _anchors: EvidenceAnchor[],
   snapshots?: readonly VerifiedFileSnapshot[],
+  provider?: string,
 ): RepoQuestionAnswer & { evidence: CitationEvidenceAnchor[] } {
+  const { confidence: _dropped, ...rest } = answer;
+  const sanitizedEvidence = answer.evidence.map((anchor) =>
+    sanitizeEnrichmentAnchor(anchor, provider ?? answer.source),
+  );
   return {
-    ...answer,
+    ...rest,
     evidence: snapshots
-      ? verifyAnchorsAgainstSnapshots(answer.evidence, snapshots).verifiedAnchors
-      : answer.evidence.map(downgradeImportedAnchor),
+      ? verifyAnchorsAgainstSnapshots(sanitizedEvidence, snapshots).verifiedAnchors
+      : sanitizedEvidence.map(downgradeImportedAnchor),
     verified: false,
-    confidence: Math.min(answer.confidence, 0.5),
   };
 }

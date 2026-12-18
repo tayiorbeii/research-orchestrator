@@ -23,11 +23,6 @@ type FindImplementationsInput = {
   maxReposToProve?: number;
   mode?: "mock" | "github" | "gh";
   pinRevisions?: boolean;
-  deepwiki?: {
-    enabled?: boolean;
-    maxAgeDays?: number;
-    fallbackToExactEvidence?: boolean;
-  };
 };
 ```
 
@@ -37,7 +32,8 @@ engine consumption forward; any larger limit must be explicit in that brief or
 in `budgetOverrides`. The returned run includes its brief, compiled probes,
 per-probe outcomes, and budget ledger. Live `github` mode is the default; request
 `mock` explicitly for offline synthetic fixture evidence or `gh` to require the
-GitHub CLI. Provider selection is never silently changed.
+GitHub CLI. Provider selection is never silently changed. For DeepWiki
+orientation, call `repo.explain` or `research.explainRepoPattern` instead.
 
 ### Output
 

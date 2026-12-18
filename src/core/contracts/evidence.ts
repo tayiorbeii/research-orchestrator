@@ -88,8 +88,9 @@ export const getIssueContract = defineContract("gh.getIssue", {
   failure, annotations: readOnly,
 });
 export const explainContract = defineContract("repo.explain", {
-  description: "Get DeepWiki orientation for a repository question. Answers include their evidence status.",
-  input: Schema.Struct({ repo, question: Schema.NonEmptyString, ref, allowPrivate: optional(Schema.Boolean) }),
+  description:
+    "Get DeepWiki-sourced unverified orientation for a confirmed public repository question via ask_question, with evidence status and GitHub source verification guidance.",
+  input: Schema.Struct({ repo, question: Schema.NonEmptyString, ref }),
   output: openObject, failure, annotations: readOnly,
 });
 export const repoMapContract = defineContract("repo.map", {
@@ -196,11 +197,11 @@ export const explainCapability = implement(explainContract, (input) =>
   Effect.gen(function* () {
     const explainer = yield* RepoExplainerPort;
     if (!explainer) return yield* Effect.fail(unsupported("Repository orientation"));
-    return jsonOutput({ ...yield* attempt(() => explainer.explain({
+    return jsonOutput({ ...yield* attempt((signal) => explainer.explain({
       repo: { repo: input.repo, ref: input.ref },
       feature: normalizeFeatureSpec(input.question),
       questions: [input.question],
-      allowPrivate: input.allowPrivate,
+      signal,
       ...(input.ref ? { freshnessPolicy: { requireCommitCheck: true } } : {}),
     })) });
   }),

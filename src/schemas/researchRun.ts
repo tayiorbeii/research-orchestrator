@@ -31,9 +31,13 @@ export const EvidenceOriginSchema = Schema.Literals([
 export const RepoQuestionAnswerSchema = mutableStruct({
   question: Schema.String,
   answer: Schema.String,
+  source: optional(Schema.Literals(["deepwiki", "github_fallback", "hybrid", "mock"])),
   evidence: mutableArray(EvidenceAnchorSchema),
-  confidence: Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 })),
+  evidenceStatus: optional(Schema.Literals(["attached", "none"])),
+  evidenceNote: optional(Schema.String),
+  confidence: optional(Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 }))),
   verified: Schema.Boolean,
+  retrievedAt: optional(Schema.String),
 });
 export type RepoQuestionAnswer = Schema.Schema.Type<typeof RepoQuestionAnswerSchema>;
 

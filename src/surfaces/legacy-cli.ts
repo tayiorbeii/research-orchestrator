@@ -29,7 +29,7 @@ Usage:
   research-orchestrator gh pr --repo <owner/name> --number <n>
   research-orchestrator gh search-issues --query <query> [--repo <owner/name>] [--max-results <n>]
   research-orchestrator gh issue --repo <owner/name> --number <n>
-  research-orchestrator repo explain --repo <owner/name> --question <question> [--ref <ref>] [--allow-private]
+  research-orchestrator repo explain --repo <owner/name> --question <question> [--ref <ref>]
   research-orchestrator repo map (--path <dir> | --repo <owner/name> --ref <sha40>)
                                  [--focus-paths <json>] [--query-terms <json>] [--max-lines <n>] [--max-tokens <n>]
   research-orchestrator repo call-graph (--path <dir> | --repo <owner/name> --ref <sha40>)
@@ -65,7 +65,6 @@ artifacts options:
 
 environment:
   (the kit's own .env is auto-loaded from the kit root; explicit env vars win)
-  RESEARCH_DEEPWIKI_BRIDGE   Module exporting askQuestion(repo, question); enables DeepWiki enrichment
   GITHUB_TOKEN/GH_TOKEN      Or gh auth login; enables live GitHub providers
 
 Examples:
