@@ -221,17 +221,24 @@ function makeLegacyV2Run(id: string) {
 }
 
 describe("legacy cache compatibility & default github mode", () => {
-  it("cleans up stale temporary siblings while preserving fresh files in each cache write directory", async () => {
+  it("cleans up stale writer files while preserving fresh files and unrelated temporary notes", async () => {
     const root = await mkdtemp(join(tmpdir(), "research-stale-write-"));
     tempDirs.push(root);
     const stale = new Date(Date.now() - 11 * 60_000);
     const directories = ["runs", "repos", "features"];
+    const staleWrite = "entry.json.123.12345678-1234-4abc-8def-123456789abc.tmp";
+    const staleLegacyWrite = ".12345678-1234-4abc-9def-123456789abc.tmp";
+    const activeWrite = "entry.json.456.12345678-1234-4abc-adef-123456789abc.tmp";
     for (const directory of directories) {
       const dir = join(root, directory);
       await mkdir(dir);
-      await writeFile(join(dir, "entry.json.123.old.tmp"), "interrupted write");
-      await utimes(join(dir, "entry.json.123.old.tmp"), stale, stale);
-      await writeFile(join(dir, "entry.json.456.fresh.tmp"), "active write");
+      for (const name of [staleWrite, staleLegacyWrite]) {
+        await writeFile(join(dir, name), "interrupted write");
+        await utimes(join(dir, name), stale, stale);
+      }
+      await writeFile(join(dir, activeWrite), "active write");
+      await writeFile(join(dir, "manual-notes.tmp"), "unrelated notes");
+      await utimes(join(dir, "manual-notes.tmp"), stale, stale);
       await writeFile(join(dir, "unrelated.json"), "{}");
       await utimes(join(dir, "unrelated.json"), stale, stale);
     }
@@ -241,8 +248,11 @@ describe("legacy cache compatibility & default github mode", () => {
     await cache.saveRepoNotes("example/repo", {}, { repoIsPrivate: false });
     for (const directory of directories) {
       const dir = join(root, directory);
-      await expect(access(join(dir, "entry.json.123.old.tmp"))).rejects.toMatchObject({ code: "ENOENT" });
-      expect(await readFile(join(dir, "entry.json.456.fresh.tmp"), "utf8")).toBe("active write");
+      for (const name of [staleWrite, staleLegacyWrite]) {
+        await expect(access(join(dir, name))).rejects.toMatchObject({ code: "ENOENT" });
+      }
+      expect(await readFile(join(dir, activeWrite), "utf8")).toBe("active write");
+      expect(await readFile(join(dir, "manual-notes.tmp"), "utf8")).toBe("unrelated notes");
       expect(await readFile(join(dir, "unrelated.json"), "utf8")).toBe("{}");
     }
   });

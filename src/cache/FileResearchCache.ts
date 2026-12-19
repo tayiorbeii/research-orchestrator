@@ -324,12 +324,15 @@ function temporaryPath(file: string): string {
   return `${file}.${process.pid}.${randomUUID()}.tmp`;
 }
 
+// Older writers used just a dot-prefixed UUID and the same suffix.
+const WRITER_TEMP_FILE = /^(?:.+\.[1-9]\d*)?\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/;
+
 async function prepareWriteDirectory(dir: string): Promise<void> {
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const cutoff = Date.now() - 10 * 60_000;
   const names = await readdir(dir).catch(() => []);
   for (const name of names) {
-    if (!name.endsWith(".tmp")) continue;
+    if (!WRITER_TEMP_FILE.test(name)) continue;
     const path = join(dir, name);
     try {
       const stat = await lstat(path);
