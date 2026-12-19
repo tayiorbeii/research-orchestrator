@@ -47,9 +47,15 @@ npm install -g research-orchestrator   # or: npx research-orchestrator
 
 Run `bash scripts/doctor.sh` from a checkout, or `research-orchestrator doctor`
 after installation. The checkout script also diagnoses missing Node, dependencies
-or build output. Run it by absolute path from another project. It prints the
-recommended live mode and copyable plan and find commands. It never edits
-credentials, installs packages or runs a search. See [preflight](docs/RUNBOOK.md#preflight).
+or build output. Run it by absolute path from another project. Before starting
+live research, read its `gh CLI`, `REST token`, and `quota:` lines. The quota
+line shows remaining code-search and core requests and the search reset time
+when available. Doctor warns when fewer than three code-search requests remain.
+See [preflight](docs/RUNBOOK.md#preflight).
+
+GitHub is the only live search provider. The default `github` mode uses an
+authenticated `gh` CLI or a REST token. When neither route is ready, verify the
+claims manually against authorized primary sources.
 
 ### Per-mode configuration
 
@@ -63,6 +69,16 @@ If needed, copy `.env.example` → `.env` at the package root (the CLI self-load
 
 Full variable reference: [`.env.example`](.env.example) and
 [`docs/RUNBOOK.md`](docs/RUNBOOK.md) §7.
+
+### Claude Code skill
+
+From a built checkout, run `bash scripts/install-skill.sh` to install the
+[research-orchestrator skill](skill/research-orchestrator/SKILL.md) in
+`${CLAUDE_SKILLS_DIR:-$HOME/.claude/skills}`. The installer records the kit path
+for the skill's CLI wrapper. Set `RESEARCH_ORCHESTRATOR_HOME` to use a different
+built checkout. Reinstalling backs up the previous skill directory to
+`${CLAUDE_SKILL_BACKUP_DIR:-$HOME/.claude/skill-backups}/research-orchestrator.<timestamp>-<pid>`.
+Keep the backup directory outside the skills discovery directory.
 
 ## Quickstart
 
@@ -112,11 +128,12 @@ run's limits (the same overrides are `budgetOverrides` on the MCP find tool).
 searches (`language:X`); dependency, config, and workflow facts are never language-filtered
 (manifests are JSON/YAML), and listing several languages applies no filter.
 
-Quotation evidence is deliberately strict: a signal that appears only on import/use/require
-lines is a partial lead, not proof of implementation, and several signals in one fact must
-appear within 12 lines of each other. For a fact with several signals, the engine also runs one
-combined search for all of them, and a generic word in it (`draft`, `reply`) is never searched
-alone. Avoid generic signals (numbers, common words): code search drops punctuation, so
+Quotation evidence checks signals within 12 lines on either side of the cited
+anchor. Import/use/require lines alone yield a partial lead. For a fact with
+several signals, each additional signal must be within 12 lines of the first.
+The engine also runs one combined search for all of them. It skips standalone
+searches for generic words such as `draft` and `reply`. Avoid generic signals
+(numbers, common words). Code search drops punctuation, so
 `"continue": false` searches for "continue false".
 
 `claimScope: "implemented"` accepts source code and the files that configure a running system:
@@ -143,6 +160,42 @@ count, such as documentation or imports), unsatisfied facts, and unopened search
 hits to read next — followed by the search table, candidates, the budget receipt
 and grouped diagnostics. `evidence.json` carries every observation and claim;
 each claim names its fact (`questionId`, obligation and fact index, kind).
+
+## Live run output and concurrency
+
+From the project root, use one `--out <project>/docs/research/<slug>/` directory
+per run. Use `--slug` to identify the topic in the run ID. The CLI flag (or
+the MCP `slug` input) takes precedence over a caller-supplied brief ID, then
+the goal-derived key. Brief IDs starting with `goal-` are treated as auto-generated
+and leave the goal-derived key in effect. Use `--slug` or a brief ID with a different
+prefix to override that key. Slugs are lowercased and limited to 80 characters using
+letters, digits, hyphens, and underscores. The output directory is set independently.
+
+```bash
+research-orchestrator doctor
+# Continue when doctor reports a ready route and you've checked the quota line.
+slug=express-routing
+out="docs/research/$slug"
+mkdir -p "$out"
+research-orchestrator find --brief brief.json --slug "$slug" --out "$out" --mode github > "$out/find.log" 2>&1
+```
+
+Run at most two live `find` commands concurrently per GitHub identity or
+stagger starts about 60 seconds apart. `find` logs an advisory `quota:` line to
+stderr when shared quota is known and waits for quota only within the run deadline.
+
+The only files `find` writes to the project or `--out` by default are the four
+artifacts. The shell creates `find.log` via redirection. Cached runs, evidence,
+and quota state use the first applicable absolute cache root below.
+
+1. CLI `--cache-dir <dir>`.
+2. `RESEARCH_ORCHESTRATOR_CACHE_DIR`.
+3. `$XDG_CACHE_HOME/research-orchestrator` when set.
+4. `~/Library/Caches/research-orchestrator` on macOS.
+5. `%LOCALAPPDATA%\research-orchestrator` on Windows when set.
+6. `~/.cache/research-orchestrator` otherwise.
+
+The OS cache variables `XDG_CACHE_HOME` and `LOCALAPPDATA` must be absolute paths, with a drive letter or UNC share on Windows.
 
 ## Capability CLI & MCP surfaces
 
@@ -194,7 +247,8 @@ and committed demo receipts under `examples/receipts/`.
 │   ├── cache/      # run cache
 │   └── eval/       # deterministic eval harness
 ├── tests/          # vitest suite (unit + golden snapshots) and fixtures
-├── scripts/        # preflight doctor, boundary lint, and receipt generators
+├── scripts/        # preflight doctor, skill installer, boundary lint, and receipts
+├── skill/          # versioned Claude Code skill
 ├── docs/           # RUNBOOK + design docs (00–12)
 ├── schemas/        # JSON schemas for feature specs and artifacts
 ├── templates/      # artifact templates

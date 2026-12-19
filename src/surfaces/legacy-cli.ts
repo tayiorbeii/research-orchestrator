@@ -5,8 +5,10 @@ import { validateBrief } from "../core/brief/validateBrief.js";
 import { reviseBrief } from "../core/brief/reviseBrief.js";
 import { addLocalArtifactFingerprints } from "../core/brief/localArtifacts.js";
 import { FileResearchCache } from "../cache/FileResearchCache.js";
-import { findImplementations, loadFindParent } from "../core/contracts/findImplementations.js";
+import { resolveCacheDir } from "../cache/cacheDir.js";
+import { findImplementations, findSlugSchema, loadFindParent } from "../core/contracts/findImplementations.js";
 import { ResearchError } from "../core/errors.js";
+import { decodeStrictSync } from "../schemas/schemaHelpers.js";
 import { readFile, writeFile } from "node:fs/promises";
 import type { LiveLayerOptions } from "./layers.js";
 
@@ -42,6 +44,7 @@ find options:
   --goal <string>            Research goal (compatibility adapter)
   --brief <file>             Validated structured research brief
   --resume <run-id>          Continue from a prior run; requires --brief
+  --slug <slug>              Override the run ID slug
   --out <dir>                Output directory for artifacts (required)
   --mock                     Use the deterministic mock provider (no network)
   --mode <mode>              github | gh | mock (default: github)
@@ -56,7 +59,7 @@ find options:
   --allow-inconclusive       Exit 0 for any non-complete outcome (default: exit 2)
 
 shared options:
-  --cache-dir <dir>          Cache directory (default: .research-cache in the current directory)
+  --cache-dir <dir>          Cache directory (default: RESEARCH_ORCHESTRATOR_CACHE_DIR or the user cache directory)
   --input <file|->           Read capability input as JSON from a file or stdin
 
 artifacts options:
@@ -159,6 +162,7 @@ export async function commandFind(flags: Map<string, string | boolean>, options:
   if (typeof briefPath === "string" && (typeof goal === "string" || (typeof resumeId !== "string" && flags.has("resume")))) fail("Use --brief alone, or pair --resume with --brief");
   if (typeof resumeId === "string" && typeof briefPath !== "string") fail("--resume requires --brief");
   if (typeof out !== "string" || out.trim() === "") fail("--out is required");
+  const slug = flags.has("slug") ? decodeStrictSync(findSlugSchema, flags.get("slug")) : undefined;
 
   const mode = flags.get("mock") === true ? "mock" : flags.get("mode") ?? "github";
   if (mode !== "mock" && mode !== "github" && mode !== "gh") {
@@ -167,7 +171,8 @@ export async function commandFind(flags: Map<string, string | boolean>, options:
   const budgetOverrides = budgetOverridesFromFlags(flags);
   const maxCandidates = intFlag(flags, "max-candidates");
   const maxReposToProve = intFlag(flags, "max-repos-to-prove");
-  const runs = new FileResearchCache(options.cacheDir);
+  const cacheDir = resolveCacheDir(options.cacheDir);
+  const runs = new FileResearchCache(cacheDir);
 
   let brief;
   if (typeof briefPath === "string") {
@@ -187,16 +192,17 @@ export async function commandFind(flags: Map<string, string | boolean>, options:
   const resumeRun = typeof resumeId === "string"
     ? await loadFindParent(runs, resumeId, mode === "gh" ? "github" : mode, brief?.id)
     : undefined;
-  const { resolveManagedEvidenceProvider } = await import("./layers.js");
-  const managed = await resolveManagedEvidenceProvider({ ...options, mode });
+  const { findQuotaHooks, resolveManagedEvidenceProvider } = await import("./layers.js");
+  const managed = await resolveManagedEvidenceProvider({ ...options, cacheDir, mode });
   try {
     const run = await findImplementations({
       ...(brief ? { brief } : { goal: String(goal) }),
       ...(typeof resumeId === "string" ? { resumeRunId: resumeId } : {}),
-      mode, budgetOverrides, maxCandidates, maxReposToProve, outDir: out, noCache: options.noCache,
+      slug, mode, budgetOverrides, maxCandidates, maxReposToProve, outDir: out, noCache: options.noCache,
     }, {
       provider: managed.provider, runs, resumeRun,
       onBudgets: (budgets) => process.stderr.write(`[research-orchestrator] budgets: ${describeBudgets(budgets)}\n`),
+      ...findQuotaHooks(managed.provider),
     });
     const status = run.outcome ?? { status: "inconclusive", reasons: [] };
     process.stdout.write(`Research run ${run.runId} (${mode} mode${run.evidenceOrigin === "synthetic_mock" ? ", SYNTHETIC MOCK FIXTURE" : ""})\n`);
@@ -268,6 +274,7 @@ export function planRequest(request: Record<string, unknown>, deps: { draftBrief
 }
 
 export function runBriefInput(brief: import("../schemas/researchBrief.js").ResearchBrief, deps: ExecuteBriefDeps) {
+  // The direct brief entry point leaves provider deadline setup to its caller.
   return executeBrief(brief, deps);
 }
 

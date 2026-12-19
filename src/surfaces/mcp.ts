@@ -2,6 +2,7 @@ import { NodeStdio } from "@effect/platform-node";
 import { Cause, Context, Duration, Effect, Exit, Fiber, Layer, Logger, Schema } from "effect";
 import { McpProtocol, McpSchema, McpServer } from "effect/ai";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+import { resolveCacheDir } from "../cache/cacheDir.js";
 import { CurrentSurface, decodeToolInput, inputJsonSchemaOf, toToolkit } from "../capability/index.js";
 import { capabilityFailure, capabilityFailureSchema, sanitizeFailure } from "../core/contracts/failure.js";
 import { researchCapabilities } from "../core/contracts/index.js";
@@ -38,7 +39,7 @@ export function ownedCapabilityTools(options: LiveLayerOptions = {}): Map<string
         const message = squashed instanceof Error ? squashed.message : String(squashed);
         return redactLocalArtifactText(`Input validation error: Invalid arguments for tool ${contract.name}: ${message}`);
       },
-      call: async (input) => {
+      call: async (input, signal) => {
         const exit = await Effect.runPromiseExit(
           Effect.scoped(
             decode(input ?? {}).pipe(
@@ -47,6 +48,7 @@ export function ownedCapabilityTools(options: LiveLayerOptions = {}): Map<string
               Effect.provide(layer),
             ),
           ),
+          { signal },
         );
         if (Exit.isSuccess(exit)) {
           return { content: [{ type: "text" as const, text: JSON.stringify(exit.value, null, 2) }] };
@@ -108,11 +110,12 @@ function legacyToolLayer(legacy: ReadonlyMap<string, RegisteredTool>) {
 }
 
 export function makeMcpStdioLayer(options: LiveLayerOptions = {}) {
-  const legacy = legacyTools(options);
+  const resolved = { ...options, cacheDir: resolveCacheDir(options.cacheDir) };
+  const legacy = legacyTools(resolved);
   const registrations = Layer.mergeAll(
     McpServer.toolkit(projection.toolkit).pipe(Layer.provide(projection.layer)),
     legacyToolLayer(legacy),
-  ).pipe(Layer.provide(toolInputAndDeadline(legacy).layerGlobal), Layer.provide(makeLiveLayer(options)));
+  ).pipe(Layer.provide(toolInputAndDeadline(legacy).layerGlobal), Layer.provide(makeLiveLayer(resolved)));
   return McpServer.layerStdio({
     name: "research-orchestrator",
     version: "0.1.0",

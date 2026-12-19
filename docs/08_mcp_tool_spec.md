@@ -12,6 +12,7 @@ Find, score, and optionally prove repositories that implement a requested featur
 type FindImplementationsInput = {
   goal?: string;
   brief?: ResearchBrief;
+  slug?: string;
   resumeRunId?: string;
   budgetOverrides?: Partial<BudgetLimits>;
   stack?: string[];
@@ -34,6 +35,12 @@ per-probe outcomes, and budget ledger. Live `github` mode is the default; reques
 `mock` explicitly for offline synthetic fixture evidence or `gh` to require the
 GitHub CLI. Provider selection is never silently changed. For DeepWiki
 orientation, call `repo.explain` or `research.explainRepoPattern` instead.
+
+`slug` overrides the run ID slug, ahead of a caller-supplied brief ID and the
+goal-derived key. Brief IDs starting with `goal-` are treated as auto-generated
+and leave the goal-derived key in effect. Use `slug` or a brief ID with a different
+prefix to override that key. The slug is lowercased, sanitized to letters,
+digits, hyphens, and underscores, and capped at 80 characters.
 
 ### Output
 

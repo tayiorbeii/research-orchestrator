@@ -7,7 +7,9 @@ import { collectEvidence } from "../src/core/collectEvidence.js";
 import { writeArtifacts } from "../src/core/writeArtifacts.js";
 import { writePlanArtifact } from "../src/core/contracts/writePlanArtifact.js";
 import { findImplementations } from "../src/core/contracts/findImplementations.js";
-import { trackRepoVisibility } from "../src/core/ports/ResearchRuntime.js";
+import { trackRepoVisibility, VERIFY_REPO_VISIBILITY_LIVE, type LiveVisibilityVerifiableProvider } from "../src/core/ports/ResearchRuntime.js";
+import type { EvidenceProvider } from "../src/core/ports/EvidenceProvider.js";
+import { draftBriefFromGoal } from "../src/core/brief/draftBriefFromGoal.js";
 import { redactSecrets } from "../src/core/redact.js";
 import { MockEvidenceProvider } from "../src/adapters/MockEvidenceProvider.js";
 import { GitHubEvidenceProvider } from "../src/adapters/GitHubEvidenceProvider.js";
@@ -22,6 +24,66 @@ import type { ResearchRunV2 } from "../src/schemas/index.js";
 import type { ResearchBrief } from "../src/schemas/researchBrief.js";
 
 const GOAL = "Build a Next.js + Convex app with email magic links via Resend.";
+
+it.each(["private", "404", "unknown"] as const)("withholds resumed evidence from the response and every artifact after final verification returns %s", async (state) => {
+  const root = await mkdtemp(join(tmpdir(), "ro-resume-visibility-"));
+  try {
+    const repo = "example/widget";
+    const path = "src/resume-visibility-example.ts";
+    const skippedPath = "src/resume-visibility-other.ts";
+    const snippet = "startWidget(); // WITHHELD_SOURCE";
+    const brief = draftBriefFromGoal("Find widget startup");
+    brief.questions[0]!.statement = `Does ${repo} start widgets in ${path}?`;
+    brief.questions[0]!.obligations[0]!.facts = [{ kind: "quotation", signals: ["startWidget"], claimScope: "implemented" }];
+    brief.seeds = [{ repo, origin: "user_supplied", paths: [path, skippedPath] }];
+    brief.readiness = { status: "ready" };
+    brief.lookupNeeds = [];
+    brief.vocabulary = [{ id: "startup", text: "startWidget", questionIds: [brief.questions[0]!.id], kind: "symbol", origin: "user_supplied", status: "proposed" }];
+    brief.budgets = { ...brief.budgets, queryUnits: 1, fileReads: 1, fileReadsPerRepo: 1, refinementRounds: 0 };
+    let resumed = false;
+    const provider: EvidenceProvider & LiveVisibilityVerifiableProvider = {
+      name: "github",
+      searchCapabilities: () => new MockEvidenceProvider().searchCapabilities(),
+      searchCode: async ([probe]) => [{ repo, path, probeId: probe!.id }],
+      searchRepos: async () => [],
+      getRepoMetadata: async () => ({ repo, owner: "example", name: "widget", visibility: "public" }),
+      getFile: async (request) => ({ ...request, provider: "github", readStatus: "complete", content: snippet }),
+      [VERIFY_REPO_VISIBILITY_LIVE]: async () => {
+        if (resumed && state === "404") return { repo, visibility: "unknown", inaccessible: true };
+        return { repo, visibility: resumed && state !== "404" ? state : "public" };
+      },
+    };
+    const runs = new FileResearchCache(root);
+    const parent = await findImplementations({ brief, mode: "github" }, { provider, runs });
+    expect(parent.outcome.status).toBe("complete");
+    expect(parent.assessments.some(({ status }) => status === "supported")).toBe(true);
+    expect(parent.budgetLedger?.exhaustion?.referencedFiles).toContainEqual(expect.objectContaining({ repo, path: skippedPath }));
+    expect((await runs.loadRun(parent.runId)).id).toBe(parent.runId);
+
+    resumed = true;
+    const outDir = join(root, "artifacts");
+    const result = await findImplementations(
+      { brief, mode: "github", resumeRunId: parent.runId, outDir, budgetOverrides: { fileReads: 2, fileReadsPerRepo: 2 } },
+      { provider, runs },
+    );
+    expect(result.outcome.status).toBe("inconclusive");
+    expect(result).toMatchObject({ candidates: [], selectedRepos: [], observations: [], assessments: [], evidence: [] });
+    const evidenceText = await readFile(join(outDir, "evidence.json"), "utf8");
+    const evidence = JSON.parse(evidenceText);
+    expect(evidence).toMatchObject({
+      status: "inconclusive", outcome: result.outcome, coverage: result.coverage,
+      observations: [], assessments: [], evidence: [], warnings: result.warnings,
+    });
+    expect(result.budgetLedger?.exhaustion?.referencedFiles ?? []).toEqual([]);
+    expect(result.warnings).toEqual(expect.arrayContaining([expect.stringMatching(/^\d+ items withheld: repository not confirmed public\.$/)]));
+    const markdown = await Promise.all(["research.md", "plan.md", "implementation-checklist.md"].map((name) => readFile(join(outDir, name), "utf8")));
+    for (const output of [JSON.stringify(result), evidenceText, ...markdown]) {
+      for (const withheld of [repo, path, skippedPath, snippet]) expect(output).not.toContain(withheld);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 describe("writeArtifacts", () => {
   let outDir: string;
@@ -513,10 +575,8 @@ describe("writePlanArtifact unconfirmed visibility guard", () => {
       { brief, mode: "github" },
       { provider: liveProvider as never, runs: { loadRun: async () => { throw new Error("unused"); }, saveRun: async () => "" }, noCache: true },
     );
-    const returnedRefWarnings = found.warnings.filter((w) => w.startsWith("source reference:"));
-    expect(returnedRefWarnings.length).toBeGreaterThanOrEqual(1);
-    expect(returnedRefWarnings.join("\n")).toContain("references scripts/helper-a.sh; scheduled within the file-read budget.");
-    expect(returnedRefWarnings.join("\n")).not.toContain("node ./scripts/helper-a.sh");
+    expect(found.warnings.join("\n")).toContain("items withheld: repository not confirmed public.");
+    expect(JSON.stringify(found)).not.toContain("scripts/helper-a.sh");
   });
 
   it("downgrades stale cached public visibility when getRepoMetadata fails and sanitizes runId evidence and spaced obs ids", async () => {
@@ -596,8 +656,8 @@ describe("writePlanArtifact unconfirmed visibility guard", () => {
       { brief: flippedBrief, mode: "github" },
       { provider: searchPublicProvider as never, runs: { loadRun: async () => { throw new Error("unused"); }, saveRun: async () => "" }, noCache: true },
     );
-    expect(flippedFound.warnings.join("\n")).toContain("references scripts/flipped-helper.sh; scheduled within the file-read budget.");
-    expect(flippedFound.warnings.join("\n")).not.toContain("node ./scripts/flipped-helper.sh");
+    expect(flippedFound.warnings.join("\n")).toContain("items withheld: repository not confirmed public.");
+    expect(JSON.stringify(flippedFound)).not.toContain("scripts/flipped-helper.sh");
 
     const root = await mkdtemp(join(tmpdir(), "ro-runid-evidence-"));
     try {
@@ -781,9 +841,7 @@ describe("writePlanArtifact unconfirmed visibility guard", () => {
         observations: Array<{ excerpt?: string; redacted?: boolean }>;
         assessments: Array<{ limitations: string[] }>;
       };
-      expect(singleEvidence.observations[0]?.excerpt).toBeUndefined();
-      expect(singleEvidence.observations[0]?.redacted).toBe(true);
-      expect(singleEvidence.assessments[0]?.limitations.join(" ")).toContain("omitted");
+      expect(singleEvidence).toMatchObject({ observations: [], assessments: [], status: "inconclusive" });
 
       // Case B: CachedEvidenceProvider + FileResearchCache + outDir
       repoFlippedPrivate = false;
@@ -840,7 +898,8 @@ describe("writePlanArtifact unconfirmed visibility guard", () => {
         },
       );
       expect(multilineFound.warnings.join("\n")).not.toContain("MULTILINE_SECRET_DETAIL");
-      expect(multilineFound.warnings).toContain(`source reference: ${repo}: details omitted for private or unconfirmed-visibility repository.`);
+      expect(multilineFound.warnings.join("\n")).toContain("items withheld: repository not confirmed public.");
+      expect(JSON.stringify(multilineFound)).not.toContain("scripts/flipped-secret.sh");
     } finally {
       await rm(root, { recursive: true, force: true });
     }

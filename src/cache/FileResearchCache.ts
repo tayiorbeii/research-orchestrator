@@ -1,5 +1,8 @@
 import { decodeSync } from "../schemas/schemaHelpers.js";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { resolveCacheDir } from "./cacheDir.js";
 import { join } from "node:path";
 import type { ResearchRun } from "../schemas/index.js";
 import { ResearchRunSchema, ResearchRunV2Schema, detectRunVersion } from "../schemas/index.js";
@@ -133,7 +136,7 @@ export function migrateLegacyCachedRun(raw: unknown): unknown {
 /**
  * File-based research-run cache (docs/01_architecture.md §9).
  *
- * .research-cache/
+ * <cache-dir>/
  *   runs/<run-id>.json
  *   repos/owner__repo.json
  *   features/<feature-key>.json
@@ -143,7 +146,7 @@ export function migrateLegacyCachedRun(raw: unknown): unknown {
  */
 export class FileResearchCache {
   constructor(
-    private readonly rootDir: string = ".research-cache",
+    private readonly rootDir: string = resolveCacheDir(),
     private readonly options: { persistPrivateEvidence?: boolean } = {},
   ) {}
 
@@ -165,9 +168,9 @@ export class FileResearchCache {
       evidenceOrigin: sanitizedRun.evidenceOrigin ?? "legacy_unvalidated" as const,
     };
     const dir = this.path("runs");
-    await mkdir(dir, { recursive: true });
+    await prepareWriteDirectory(dir);
     const file = join(dir, `${sanitize(run.id)}.json`);
-    await writeFile(file, JSON.stringify(redactResearchRun(versionedRun as ResearchRun), null, 2), "utf8");
+    await writeJson(file, redactResearchRun(versionedRun as ResearchRun));
     await this.indexFeature(versionedRun);
     return file;
   }
@@ -257,9 +260,9 @@ export class FileResearchCache {
       return "";
     }
     const dir = this.path("repos");
-    await mkdir(dir, { recursive: true });
+    await prepareWriteDirectory(dir);
     const file = join(dir, `${sanitize(repo.replace("/", "__"))}.json`);
-    await writeFile(file, JSON.stringify(redactObject(notes), null, 2), "utf8");
+    await writeJson(file, redactObject(notes));
     return file;
   }
 
@@ -277,20 +280,77 @@ export class FileResearchCache {
 
   private async indexFeature(run: ResearchRun): Promise<void> {
     const dir = this.path("features");
-    await mkdir(dir, { recursive: true });
+    await prepareWriteDirectory(dir);
     const file = join(dir, `${sanitize(run.featureSpec.featureKey)}.json`);
-    let existing: { runs: string[] } = { runs: [] };
+    const [{ DatabaseSync }, { withImmediateTransaction }] = await Promise.all([
+      import("node:sqlite"), import("../adapters/sqlite-store/db.js"),
+    ]);
+    // SQLite releases the cross-process lock when its owner exits, including
+    // after a crash. The index remains readable as JSON without the database.
+    const lock = new DatabaseSync(join(dir, ".index-lock.sqlite"), { timeout: 2_000 });
     try {
-      existing = JSON.parse(await readFile(file, "utf8")) as { runs: string[] };
-    } catch {
-      // first run for this feature
+      withImmediateTransaction(lock, () => {
+        const index = readFeatureIndex(file);
+        if (index.runs.includes(run.id)) return;
+        index.runs.push(run.id);
+        const temporary = temporaryPath(file);
+        try {
+          writeFileSync(temporary, JSON.stringify(index, null, 2), { flag: "wx", mode: 0o600 });
+          renameSync(temporary, file);
+        } finally {
+          rmSync(temporary, { force: true });
+        }
+      });
+    } finally {
+      lock.close();
     }
-    if (!existing.runs.includes(run.id)) existing.runs.push(run.id);
-    await writeFile(file, JSON.stringify(existing, null, 2), "utf8");
   }
 
   async clear(): Promise<void> {
     await rm(this.rootDir, { recursive: true, force: true });
+  }
+}
+
+function readFeatureIndex(file: string): { runs: string[] } {
+  try {
+    return JSON.parse(readFileSync(file, "utf8")) as { runs: string[] };
+  } catch (error) {
+    if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return { runs: [] };
+  }
+}
+
+function temporaryPath(file: string): string {
+  return `${file}.${process.pid}.${randomUUID()}.tmp`;
+}
+
+// The optional prefix follows sanitize() and the JSON writer's PID suffix.
+// Older writers used just a dot-prefixed UUID with the same .tmp suffix.
+const WRITER_TEMP_FILE = /^(?:[a-zA-Z0-9._-]*\.json\.[1-9]\d*)?\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/;
+
+async function prepareWriteDirectory(dir: string): Promise<void> {
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const cutoff = Date.now() - 10 * 60_000;
+  const names = await readdir(dir).catch(() => []);
+  for (const name of names) {
+    if (!WRITER_TEMP_FILE.test(name)) continue;
+    const path = join(dir, name);
+    try {
+      const stat = await lstat(path);
+      if (stat.isFile() && stat.mtimeMs < cutoff) await rm(path, { force: true });
+    } catch {
+      // Another save can move or remove a sibling while cleanup runs.
+    }
+  }
+}
+
+async function writeJson(file: string, data: unknown): Promise<void> {
+  const temporary = temporaryPath(file);
+  try {
+    await writeFile(temporary, JSON.stringify(data, null, 2), { flag: "wx", mode: 0o600 });
+    await rename(temporary, file);
+  } finally {
+    await rm(temporary, { force: true });
   }
 }
 

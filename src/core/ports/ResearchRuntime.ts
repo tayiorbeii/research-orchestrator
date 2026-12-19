@@ -4,6 +4,7 @@ import type { BudgetLimits } from "../../schemas/researchBrief.js";
 import type { CacheStore } from "./CacheStore.js";
 import type { ResearchRun } from "../../schemas/researchRun.js";
 import type { EvidenceProvider } from "./EvidenceProvider.js";
+import type { QuotaSnapshot } from "./QuotaCoordinator.js";
 import { ResearchError } from "../errors.js";
 
 export type RepoVisibilityState = "public" | "private" | "internal" | "unknown";
@@ -30,9 +31,11 @@ export interface ObservedRepoVisibility {
   readonly repo: string;
   readonly canonicalRepo?: string;
   readonly visibility: RepoVisibilityState;
+  /** A live repository endpoint returned a definitive denial. */
+  readonly inaccessible?: true;
 }
 export interface LiveVisibilityVerifiableProvider {
-  [VERIFY_REPO_VISIBILITY_LIVE]?(repo: string): Promise<ObservedRepoVisibility>;
+  [VERIFY_REPO_VISIBILITY_LIVE]?(repo: string, signal?: AbortSignal): Promise<ObservedRepoVisibility>;
 }
 export interface LegacyProviderTagged {
   readonly [LEGACY_MIGRATED_PROVIDER]?: string;
@@ -51,12 +54,15 @@ export function readObservedRepoVisibility(value: unknown): ObservedRepoVisibili
   if (!value || typeof value !== "object") return undefined;
   const info = (value as { [OBSERVED_REPO_VISIBILITY]?: unknown })[OBSERVED_REPO_VISIBILITY];
   if (!info || typeof info !== "object") return undefined;
-  const { repo, canonicalRepo, visibility } = info as Partial<ObservedRepoVisibility>;
+  const { repo, canonicalRepo, visibility, inaccessible } = info as Partial<ObservedRepoVisibility>;
   if (typeof repo !== "string") return undefined;
   if (visibility !== "public" && visibility !== "private" && visibility !== "internal" && visibility !== "unknown") {
     return undefined;
   }
-  return { repo, canonicalRepo: typeof canonicalRepo === "string" ? canonicalRepo : undefined, visibility };
+  return {
+    repo, canonicalRepo: typeof canonicalRepo === "string" ? canonicalRepo : undefined, visibility,
+    ...(visibility === "unknown" && inaccessible === true ? { inaccessible } : {}),
+  };
 }
 
 export function markCachedVisibilityResult<T>(value: T): T {
@@ -96,10 +102,17 @@ export function collectRepoAliases(
 export interface EvidenceOptions {
   mode?: "mock" | "github" | "gh";
   noCache?: boolean;
+  signal?: AbortSignal;
+}
+
+export interface FindQuotaHooks {
+  onDeadline?: (deadlineAt: number) => void;
+  quotaSnapshot?: () => QuotaSnapshot | undefined;
 }
 
 export interface ResearchRuntime {
   evidence(options: EvidenceOptions): Effect.Effect<EvidenceProvider, unknown, Scope.Scope>;
+  findQuota?(provider: EvidenceProvider): FindQuotaHooks;
   runs: RunStore;
   cache(): Effect.Effect<CacheStore, unknown, Scope.Scope>;
   doctor(): Promise<{ ready: boolean; lines: string[] }>;
@@ -120,20 +133,40 @@ export function inferRepoVisibility(meta: { visibility?: string; private?: boole
 export async function verifyLiveRepoVisibility(
   provider: EvidenceProvider,
   repo: string,
+  signal?: AbortSignal,
 ): Promise<ObservedRepoVisibility> {
   try {
-    const verifiable = provider as EvidenceProvider & LiveVisibilityVerifiableProvider;
-    if (typeof verifiable[VERIFY_REPO_VISIBILITY_LIVE] === "function") {
-      return await verifiable[VERIFY_REPO_VISIBILITY_LIVE](repo);
-    }
-    const meta = await provider.getRepoMetadata({ repo });
-    if (isCachedVisibilityResult(meta)) {
-      return { repo, ...(meta.repo ? { canonicalRepo: meta.repo } : {}), visibility: "unknown" };
-    }
-    return { repo, ...(meta.repo ? { canonicalRepo: meta.repo } : {}), visibility: inferRepoVisibility(meta) };
-  } catch {
-    return { repo, visibility: "unknown" };
+    return await readLiveRepoVisibility(provider, repo, signal);
+  } catch (error) {
+    rethrowVisibilityAbort(error, signal);
+    return readObservedRepoVisibility(error) ?? { repo, visibility: "unknown" };
   }
+}
+
+export async function readLiveRepoVisibility(
+  provider: EvidenceProvider,
+  repo: string,
+  signal?: AbortSignal,
+): Promise<ObservedRepoVisibility> {
+  signal?.throwIfAborted();
+  const verifiable = provider as EvidenceProvider & LiveVisibilityVerifiableProvider;
+  if (typeof verifiable[VERIFY_REPO_VISIBILITY_LIVE] === "function") {
+    const observed = await verifiable[VERIFY_REPO_VISIBILITY_LIVE](repo, signal);
+    signal?.throwIfAborted();
+    return observed;
+  }
+  const meta = await provider.getRepoMetadata({ repo });
+  signal?.throwIfAborted();
+  return {
+    repo,
+    ...(meta.repo ? { canonicalRepo: meta.repo } : {}),
+    visibility: isCachedVisibilityResult(meta) ? "unknown" : inferRepoVisibility(meta),
+  };
+}
+
+export function rethrowVisibilityAbort(error: unknown, signal?: AbortSignal): void {
+  signal?.throwIfAborted();
+  if (error instanceof Error && error.name === "AbortError") throw error;
 }
 
 export function trackRepoVisibility(provider: EvidenceProvider): {
@@ -227,14 +260,15 @@ export function trackRepoVisibility(provider: EvidenceProvider): {
             }
             return meta;
           } catch (error) {
+            rethrowVisibilityAbort(error);
             recordWithAliases(args[0]?.repo, "unknown", true);
             throw error;
           }
         };
       }
       if (prop === VERIFY_REPO_VISIBILITY_LIVE) {
-        return async (repo: string): Promise<ObservedRepoVisibility> => {
-          const observed = await verifyLiveRepoVisibility(target, repo);
+        return async (repo: string, signal?: AbortSignal): Promise<ObservedRepoVisibility> => {
+          const observed = await verifyLiveRepoVisibility(target, repo, signal);
           linkAlias(repo, observed.canonicalRepo);
           recordWithAliases(repo, observed.visibility, true);
           if (observed.canonicalRepo) recordWithAliases(observed.canonicalRepo, observed.visibility, true);

@@ -9,6 +9,7 @@ import type { CandidateRepo, ScoredCandidate } from "../../schemas/index.js";
 import { collectEvidence } from "../collectEvidence.js";
 import { assessBriefClaims } from "../assessment/claimLedger.js";
 import { RESEARCH_RUN_V2_EVIDENCE_POLICY_VERSION } from "../evidencePolicy.js";
+import { ResearchError } from "../errors.js";
 import { compileProbes } from "./compileProbes.js";
 import { draftBriefFromGoal } from "./draftBriefFromGoal.js";
 import { briefFeatureSpec, legacyFeatureKey, proofTargetsFromBrief } from "./proofTargets.js";
@@ -24,6 +25,8 @@ import {
 
 export interface ExecuteBriefDeps {
   provider: EvidenceProvider;
+  signal?: AbortSignal;
+  slug?: string;
   now?: () => Date;
   deterministic?: boolean;
   maxCandidates?: number;
@@ -33,6 +36,8 @@ export interface ExecuteBriefDeps {
   compileProbes?: typeof compileProbes;
   resumeLedger?: BudgetLedger;
   resumeRun?: ResearchRunV2;
+  /** Keep the legacy goal adapter's broad discovery anchors. */
+  collectGoalLeads?: boolean;
   parentRunId?: string;
   repoVisibility?: ReadonlyMap<string, RepoVisibilityState>;
 }
@@ -57,6 +62,8 @@ const REINVESTMENT_ROUND_READS = 8;
 
 /** Executes only validated, ready briefs. Seeds skip search while retaining reads and assessment. */
 export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps): Promise<ResearchRunV2> {
+  const { signal } = deps;
+  signal?.throwIfAborted();
   const validate = deps.validateBrief ?? validateBrief;
   const brief = validate(input).brief;
   const resumeProvider = deps.resumeRun
@@ -65,6 +72,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
   if (deps.resumeRun && (resumeProvider !== deps.provider.name || deps.resumeRun.evidencePolicyVersion !== RESEARCH_RUN_V2_EVIDENCE_POLICY_VERSION || deps.resumeRun.brief?.id !== brief.id)) {
     throw new Error(`Resume requires the same brief identity, provider, and evidence policy as its parent (${resumeProvider ?? "unknown"} → ${deps.provider.name}).`);
   }
+  const key = runKey(brief, deps.slug);
   const now = deps.now ?? (() => new Date());
   const createdAt = deps.deterministic ? DEFAULT_TIME : now().toISOString();
   // Deadline checks always use the real clock; a deterministic run only
@@ -84,7 +92,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
     schemaVersion: 2, evidencePolicyVersion: RESEARCH_RUN_V2_EVIDENCE_POLICY_VERSION,
     providerName: deps.provider.name,
     evidenceOrigin: deps.provider.name === "mock" ? "synthetic_mock" : "repository_observation",
-    id: runId(legacyRunKey(brief), now, deps.deterministic, deps.parentRunId), createdAt, goal: brief.goal,
+    id: runId(key, now, deps.deterministic, deps.parentRunId), createdAt, goal: brief.goal,
     featureSpec: briefFeatureSpec(brief), probes: [], probesV2: [], compiledProbes: [], probeOutcomes: [], budgetLedger: ledger,
     brief, candidates: [], scoredCandidates: [], selectedRepos: [], explanations: [], artifacts: [], warnings: [],
     observations: [], assessments: [], coverage: brief.questions.map((question) => ({
@@ -128,6 +136,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
   warnings.push(...seedPathWarnings(brief));
 
   const attemptProbe = async (probe: SearchProbeV2): Promise<void> => {
+    signal?.throwIfAborted();
     const started = Date.now();
     if ((ledger.reserved?.queryUnits ?? 0) > 0) ledger.reserved = { queryUnits: ledger.reserved!.queryUnits - 1 };
     const remaining = ledger.limits.queryUnits - ledger.consumed.queryUnits;
@@ -159,6 +168,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
       const truncated = found.some((result) => result.truncated);
       outcomes.push({ probeId: probe.id, status: "succeeded", resultClass: truncated ? "pagination_limit" : found.length === 0 ? "empty" : "relevant_leads", basis: truncated ? `Provider marked results incomplete (${found.length} lead(s) returned).` : found.length === 0 ? "Provider returned zero results for this query." : `Provider returned ${found.length} result(s).`, ...(truncated ? { truncated: true } : {}), resultIds, queryUnits: 1, requestCount, durationMs: elapsedSince(started), predecessorProbeIds: probe.predecessorProbeIds });
     } catch (error) {
+      signal?.throwIfAborted();
       ledger.consumed.queryUnits += 1;
       ledger.consumed.rpcCount += 1;
       const failureKind = probeFailureKind(error);
@@ -196,6 +206,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
     if (refinements.length && ledger.consumed.queryUnits < ledger.limits.queryUnits && now().getTime() < Date.parse(ledger.deadlineAt ?? createdAt)) {
       ledger.consumed.refinementRounds += 1;
       for (const probe of refinements) {
+        signal?.throwIfAborted();
         if (ledger.consumed.queryUnits >= ledger.limits.queryUnits || now().getTime() >= Date.parse(ledger.deadlineAt ?? createdAt)) break;
         const started = now().getTime();
         try {
@@ -208,6 +219,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
           outcomes.push({ probeId: probe.id, status: "succeeded", resultClass: found.some((result) => result.truncated) ? "pagination_limit" : found.length ? "relevant_leads" : "empty", basis: found.length ? `Refined provider query returned ${found.length} lead(s).` : "Refined provider query returned zero results.", ...(found.some((result) => result.truncated) ? { truncated: true } : {}), resultIds: found.map((result) => `${result.repo}:${result.path}`), queryUnits: 1, requestCount: 1, durationMs: elapsedSince(started), predecessorProbeIds: probe.predecessorProbeIds });
           scheduled.push(probe);
         } catch (error) {
+          signal?.throwIfAborted();
           ledger.consumed.queryUnits += 1;
           ledger.consumed.rpcCount += 1;
           ledger.consumed.refinementProbes += 1;
@@ -268,6 +280,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
   const candidates: CandidateRepo[] = [];
   const repoLanguages = new Map<string, string>();
   for (const repo of repoNames) {
+    signal?.throwIfAborted();
     if (now().getTime() >= Date.parse(ledger.deadlineAt ?? createdAt)) {
       ledger.cancelled = true;
       break;
@@ -277,7 +290,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
   const observations = [] as Awaited<ReturnType<typeof collectEvidence>>["observations"];
   const anchors = [] as Awaited<ReturnType<typeof collectEvidence>>["anchors"];
   const readProvider = budgetedReadProvider(deps.provider, ledger, now);
-  const targets = proofTargetsFromBrief(brief);
+  const targets = proofTargetsFromBrief(brief, { exactQuotations: !deps.collectGoalLeads });
   const readsLeft = () => ledger.limits.fileReads - ledger.consumed.fileReads;
   const unfiledDependencyQuestionIds = new Set(
     brief.questions
@@ -357,6 +370,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
     return [];
   };
   for (const [index, candidate] of candidates.entries()) {
+    signal?.throwIfAborted();
     if (index >= (deps.maxReposToProve ?? candidates.length)) continue;
     if (readsLeft() > 0 && !ledger.cancelled && now().getTime() < Date.parse(ledger.deadlineAt ?? createdAt)) {
       const discovered = await discoverDependencyManifests(candidate, candidate.matchedPaths);
@@ -419,6 +433,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
     let crossEcoReads = 0;
     const seenNow = observed();
     for (const [index, candidate] of pool.entries()) {
+      signal?.throwIfAborted();
       if (maxIndex !== undefined && index >= maxIndex) continue;
       if (manifestDiscoveryAttempted.has(candidate.repo)) continue;
       if (readsLeft() <= 0 || ledger.cancelled || now().getTime() >= Date.parse(ledger.deadlineAt ?? createdAt)) break;
@@ -466,6 +481,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
   const promotionCap = deps.maxReposToProve === undefined ? (deps.maxCandidates ?? 25) : 0;
   let promoted = 0;
   for (let round = 1; round <= REINVESTMENT_ROUNDS; round += 1) {
+    signal?.throwIfAborted();
     const pending = unresolvedRequired();
     if (pending.length === 0 || readsLeft() <= 0 || ledger.cancelled || now().getTime() >= Date.parse(ledger.deadlineAt ?? createdAt)) break;
     const seen = observed();
@@ -559,12 +575,28 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
     schemaVersion: 2, evidencePolicyVersion: RESEARCH_RUN_V2_EVIDENCE_POLICY_VERSION,
     providerName: deps.provider.name,
     evidenceOrigin: deps.provider.name === "mock" ? "synthetic_mock" : "repository_observation",
-    id: runId(legacyRunKey(brief), now, deps.deterministic, deps.parentRunId), createdAt, goal: brief.goal, featureSpec,
+    id: runId(key, now, deps.deterministic, deps.parentRunId), createdAt, goal: brief.goal, featureSpec,
     probes: legacyProbes, probesV2: allProbes, compiledProbes: allProbes, probeOutcomes: outcomes, budgetLedger: ledger, brief,
     candidates, scoredCandidates, selectedRepos, explanations: [], artifacts: [],
     warnings: [...new Set(warnings)], observations, assessments, coverage, outcome, candidateStates, explanationResults: [],
     ...(deps.parentRunId ? { parentRunId: deps.parentRunId } : {}),
   };
+}
+
+export const RUN_SLUG_ERROR = "Slug must contain at least one letter (a-z) or digit (0-9) after sanitizing.";
+
+export function sanitizeRunKey(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9_-]+/g, "_").replace(/^[-_]+/, "").slice(0, 80).replace(/[-_]+$/, "");
+}
+
+function runKey(brief: ResearchBrief, slug?: string): string {
+  if (slug !== undefined) {
+    const key = sanitizeRunKey(slug);
+    if (!key) throw new ResearchError("invalid_request", RUN_SLUG_ERROR);
+    return key;
+  }
+  const briefKey = brief.id.startsWith("goal-") ? "" : sanitizeRunKey(brief.id);
+  return briefKey || sanitizeRunKey(legacyRunKey(brief)) || "brief";
 }
 
 function legacyRunKey(brief: ResearchBrief): string {
@@ -704,10 +736,9 @@ function degradedProbeWarning(failure: CompileFailure, outcomes: ProbeOutcome[],
   return `${label} ${fate}: ${failure.reason}`;
 }
 
-function runId(briefId: string, now: () => Date, deterministic = false, parentRunId?: string): string {
-  const safeBriefId = briefId.replace(/[^a-zA-Z0-9_-]/g, "_");
-  if (deterministic && !parentRunId) return `run_mock_${safeBriefId}`;
-  return `run_${deterministic ? "mock_" : ""}${safeBriefId}_${now().getTime()}_${randomUUID().slice(0, 8)}`;
+function runId(key: string, now: () => Date, deterministic = false, parentRunId?: string): string {
+  if (deterministic && !parentRunId) return `run_mock_${key}`;
+  return `run_${deterministic ? "mock_" : ""}${key}_${now().getTime()}_${randomUUID().slice(0, 8)}`;
 }
 
 function budgetedReadProvider(provider: EvidenceProvider, ledger: BudgetLedger, now: () => Date): EvidenceProvider {

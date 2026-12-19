@@ -26,7 +26,14 @@ export async function runPipeline(options: RunPipelineOptions): Promise<Research
   const draft = draftBriefFromGoal(options.goal, options.hints);
   const validated = validateBrief(draft);
   const brief = options.resolveBudgets ? options.resolveBudgets(validated.brief) : validated.brief;
-  return executeBrief(brief, { provider: options.provider, now: options.now, deterministic: options.deterministic, maxCandidates: options.maxCandidates, maxReposToProve: options.maxReposToProve });
+  return executeBrief(brief, {
+    provider: options.provider,
+    now: options.now,
+    deterministic: options.deterministic,
+    maxCandidates: options.maxCandidates,
+    maxReposToProve: options.maxReposToProve,
+    collectGoalLeads: !options.hints?.questions?.length,
+  });
 }
 
 /** Evidence anchors a run collected, as the CLI and artifact writer project them. */

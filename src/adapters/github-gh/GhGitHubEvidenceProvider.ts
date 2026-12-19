@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { repoVisibility } from "../githubVisibility.js";
+import { isRepoDenialStatus, repoVisibility } from "../githubVisibility.js";
 import { Layer } from "effect";
 import { ResearchError } from "../../core/errors.js";
 import {
@@ -7,7 +7,9 @@ import {
   isCachedVisibilityResult,
   markCachedVisibilityResult,
   markObservedRepoVisibility,
+  readObservedRepoVisibility,
   VERIFY_REPO_VISIBILITY_LIVE,
+  rethrowVisibilityAbort,
   type ObservedRepoVisibility,
   type RepoVisibilityState,
 } from "../../core/ports/ResearchRuntime.js";
@@ -98,11 +100,13 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
   private readonly maxTreeRequests: number;
   private readonly mutableRefTtlMs: number;
   private readonly metadataTtlMs: number;
+  private readonly runSignal?: AbortSignal;
   private readonly metadata = new Map<string, TimedMemo<RepoMetadata>>();
   private readonly revisions = new Map<string, TimedMemo<RevisionResolution>>();
 
   constructor(config: GhGitHubEvidenceProviderConfig = {}) {
     this.api = new GhApi(config);
+    this.runSignal = config.quotaWait?.signal;
     this.pullRequests = new GhPullRequests(this.api);
     const budget = config.maxTreeRequests ?? 25;
     if (!Number.isSafeInteger(budget) || budget < 1) throw new Error("maxTreeRequests must be a positive integer.");
@@ -183,9 +187,8 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
   }
 
   async getRepoMetadata(input: RepoRef): Promise<RepoMetadata> {
-    const endpoint = repositoryPath(input.repo);
     return memoizeWithTtl(this.metadata, input.repo.toLowerCase(), this.metadataTtlMs, () => this.api.nowMs(), async () => {
-      const data = await this.api.json<GitHubRepo>(endpoint);
+      const data = jsonResponse<GitHubRepo>(await this.requestRepo(input.repo));
       if (!data.full_name || !data.owner?.login || !data.name) {
         throw new ResearchError("incomplete_results", "GitHub returned incomplete repository metadata.");
       }
@@ -200,10 +203,25 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
     }, () => true, markCachedVisibilityResult);
   }
 
+  private async requestRepo(repo: string): Promise<HttpFrame> {
+    const frame = await this.api.request(repositoryPath(repo));
+    // GhApi throws for rate limited responses before returning a frame.
+    if (isRepoDenialStatus(frame.status)) {
+      try {
+        requireSuccess(frame);
+      } catch (error) {
+        if (error instanceof ResearchError) markObservedRepoVisibility(error, { repo, visibility: "unknown", inaccessible: true });
+        throw error;
+      }
+    }
+    return frame;
+  }
+
   async [VERIFY_REPO_VISIBILITY_LIVE](repo: string): Promise<ObservedRepoVisibility> {
     let canonicalRepo: string | undefined;
     try {
-      const frame = await this.api.request(repositoryPath(repo));
+      const frame = await this.requestRepo(repo);
+      this.runSignal?.throwIfAborted();
       if (frame.status !== 200) {
         this.clearRepoMemos(repo);
         return { repo, visibility: "unknown" };
@@ -223,9 +241,10 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
         ...(canonicalRepo ? { canonicalRepo } : {}),
         visibility,
       };
-    } catch {
+    } catch (error) {
+      rethrowVisibilityAbort(error, this.runSignal);
       this.clearRepoMemos(repo, canonicalRepo);
-      return {
+      return readObservedRepoVisibility(error) ?? {
         repo,
         ...(canonicalRepo ? { canonicalRepo } : {}),
         visibility: "unknown",
@@ -326,11 +345,8 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
         requireSuccess(frame);
       } catch (error) {
         if (error instanceof ResearchError) {
-          throw markObservedRepoVisibility(error, {
-            repo: input.repo,
-            canonicalRepo: check.canonicalRepo,
-            visibility: check.visibility,
-          });
+          const { confirmed: _confirmed, ...observed } = check;
+          throw markObservedRepoVisibility(error, observed);
         }
         throw error;
       }
@@ -379,15 +395,15 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
     requestedRepo: string,
     sha: string,
     inputRef: string | undefined,
-  ): Promise<{ confirmed: true; canonicalRepo: string } | { confirmed: false; canonicalRepo?: string; visibility: RepoVisibilityState }> {
+  ): Promise<{ confirmed: true; canonicalRepo: string } | ({ confirmed: false } & ObservedRepoVisibility)> {
     let canonicalRepo: string | undefined;
     let defaultBranch: string | undefined;
     let visibility: RepoVisibilityState = "unknown";
     try {
-      const frame = await this.api.request(rootEndpoint);
+      const frame = await this.requestRepo(requestedRepo);
       if (frame.status !== 200) {
         this.clearRepoMemos(requestedRepo);
-        return { confirmed: false, visibility: "unknown" };
+        return { confirmed: false, repo: requestedRepo, visibility: "unknown" };
       }
       const meta = jsonResponse<GitHubRepo>(frame);
       canonicalRepo = typeof meta.full_name === "string" ? meta.full_name : undefined;
@@ -395,18 +411,18 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
       visibility = repoVisibility(meta) ?? inferRepoVisibility(meta);
       if (visibility !== "public") {
         this.clearRepoMemos(requestedRepo, canonicalRepo);
-        return { confirmed: false, canonicalRepo, visibility };
+        return { confirmed: false, repo: requestedRepo, canonicalRepo, visibility };
       }
       if (!canonicalRepo || canonicalRepo.toLowerCase() !== requestedRepo.toLowerCase()) {
         this.clearRepoMemos(requestedRepo, canonicalRepo);
-        return { confirmed: false, canonicalRepo, visibility: "unknown" };
+        return { confirmed: false, repo: requestedRepo, canonicalRepo, visibility: "unknown" };
       }
     } catch (error) {
       this.clearRepoMemos(requestedRepo, canonicalRepo);
       if (error instanceof ResearchError && (error.code === "rate_limited" || error.code === "provider_not_configured")) {
         throw markObservedRepoVisibility(error, { repo: requestedRepo, canonicalRepo, visibility: "unknown" });
       }
-      return { confirmed: false, canonicalRepo, visibility: "unknown" };
+      return { confirmed: false, repo: requestedRepo, canonicalRepo, visibility: "unknown", ...readObservedRepoVisibility(error) };
     }
 
     const refToVerify = inputRef && inputRef !== "HEAD"
@@ -414,7 +430,7 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
       : defaultBranch;
     if (!refToVerify || refToVerify === "." || refToVerify === "..") {
       this.clearRepoMemos(requestedRepo, canonicalRepo);
-      return { confirmed: false, canonicalRepo, visibility: "unknown" };
+      return { confirmed: false, repo: requestedRepo, canonicalRepo, visibility: "unknown" };
     }
 
     try {
@@ -424,12 +440,12 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
       );
       if (commitFrame.status !== 200) {
         this.clearRepoMemos(requestedRepo, canonicalRepo);
-        return { confirmed: false, canonicalRepo, visibility: "unknown" };
+        return { confirmed: false, repo: requestedRepo, canonicalRepo, visibility: "unknown" };
       }
       const resolvedSha = commitFrame.body.toString("utf8").trim().toLowerCase();
       if (!COMMIT_SHA.test(resolvedSha) || resolvedSha !== sha.toLowerCase()) {
         this.clearRepoMemos(requestedRepo, canonicalRepo);
-        return { confirmed: false, canonicalRepo, visibility: "unknown" };
+        return { confirmed: false, repo: requestedRepo, canonicalRepo, visibility: "unknown" };
       }
       return { confirmed: true, canonicalRepo };
     } catch (error) {
@@ -437,7 +453,7 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
       if (error instanceof ResearchError && (error.code === "rate_limited" || error.code === "provider_not_configured")) {
         throw markObservedRepoVisibility(error, { repo: requestedRepo, canonicalRepo, visibility: "unknown" });
       }
-      return { confirmed: false, canonicalRepo, visibility: "unknown" };
+      return { confirmed: false, repo: requestedRepo, canonicalRepo, visibility: "unknown" };
     }
   }
 

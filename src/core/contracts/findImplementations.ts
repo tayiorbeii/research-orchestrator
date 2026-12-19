@@ -1,15 +1,17 @@
 import { Schema } from "effect";
 import { Integer, mutableArray, mutableStruct, optional } from "../../schemas/schemaHelpers.js";
-import { executeBrief } from "../brief/executeBrief.js";
+import { executeBrief, RUN_SLUG_ERROR, sanitizeRunKey } from "../brief/executeBrief.js";
 import { draftBriefFromGoal } from "../brief/draftBriefFromGoal.js";
 import { validateBrief } from "../brief/validateBrief.js";
 import { ResearchBriefSchema } from "../../schemas/researchBrief.js";
 import { ResearchError } from "../errors.js";
 import type { EvidenceProvider } from "../ports/EvidenceProvider.js";
+import type { QuotaSnapshot } from "../ports/QuotaCoordinator.js";
 import {
   LEGACY_MIGRATED_PROVIDER,
   trackRepoVisibility,
   verifyLiveRepoVisibility,
+  type FindQuotaHooks,
   type LegacyProviderTagged,
   type RepoVisibilityState,
   type RunStore,
@@ -18,10 +20,17 @@ import { writeArtifacts } from "../writeArtifacts.js";
 import { runAnchors } from "../pipeline.js";
 import type { ResearchRunV2 } from "../../schemas/researchRun.js";
 import { LIVE_DEFAULT_MAX_CANDIDATES, resolveRunBudgets } from "../brief/runBudgets.js";
+import { deriveBriefCoverage } from "../assessment/briefCoverage.js";
+import { redactStringValues } from "../redact.js";
+
+const NOT_CACHED = "Run was not cached locally because repository visibility could not be confirmed as public.";
+
+export const findSlugSchema = Schema.String.check(Schema.makeFilter((slug) => !!sanitizeRunKey(slug) || RUN_SLUG_ERROR));
 
 export const findImplementationsBaseInputSchema = mutableStruct({
   goal: optional(Schema.NonEmptyString).annotate({ description: "High-level research goal; adapted to the same brief engine." }),
   brief: optional(ResearchBriefSchema),
+  slug: optional(findSlugSchema).annotate({ description: "Override the run ID slug. Lowercased and sanitized to at most 80 characters." }),
   resumeRunId: optional(Schema.NonEmptyString),
   budgetOverrides: optional(mutableStruct({
     maxQuestions: optional(Integer.check(Schema.isGreaterThanOrEqualTo(0))),
@@ -52,10 +61,11 @@ export const findImplementationsInputSchema = findImplementationsBaseInputSchema
 );
 export type FindImplementationsInput = Schema.Schema.Type<typeof findImplementationsInputSchema>;
 
-export interface FindDependencies {
+export interface FindDependencies extends FindQuotaHooks {
   provider: EvidenceProvider;
   runs: RunStore;
   noCache?: boolean;
+  signal?: AbortSignal;
   resumeRun?: ResearchRunV2;
   executeBrief?: typeof executeBrief;
   draftBriefFromGoal?: typeof draftBriefFromGoal;
@@ -80,7 +90,8 @@ export async function loadFindParent(runs: RunStore, runId: string, providerName
 }
 
 export async function findImplementations(parsed: FindImplementationsInput, deps: FindDependencies) {
-  const { provider: rawProvider, runs } = deps;
+  const { provider: rawProvider, runs, signal } = deps;
+  signal?.throwIfAborted();
   const { provider, visibility } = trackRepoVisibility(rawProvider);
   const resumeRun = parsed.resumeRunId
     ? deps.resumeRun ?? await loadFindParent(runs, parsed.resumeRunId, provider.name, parsed.brief?.id)
@@ -97,8 +108,14 @@ export async function findImplementations(parsed: FindImplementationsInput, deps
   const live = effectiveMode !== "mock";
   const budgets = resolveRunBudgets(brief.budgets, { live, overrides: parsed.budgetOverrides });
   deps.onBudgets?.(budgets);
-  const run = await (deps.executeBrief ?? executeBrief)({ ...brief, budgets }, {
+  const now = Date.now();
+  const deadlineAt = now + budgets.deadlineMs;
+  deps.onDeadline?.(deadlineAt);
+  reportCodeSearchQuota(deps.quotaSnapshot, now, deadlineAt);
+  let run = await (deps.executeBrief ?? executeBrief)({ ...brief, budgets }, {
     provider,
+    signal,
+    slug: parsed.slug,
     maxCandidates: parsed.maxCandidates ?? (live ? LIVE_DEFAULT_MAX_CANDIDATES : undefined),
     maxReposToProve: parsed.maxReposToProve,
     deterministic: !live,
@@ -107,35 +124,25 @@ export async function findImplementations(parsed: FindImplementationsInput, deps
     parentRunId: resumeRun?.id,
     repoVisibility: live ? visibility : undefined,
   });
-  const evidence = runAnchors(run);
+  signal?.throwIfAborted();
+  let cacheRun = !parsed.noCache && !deps.noCache;
   if (live) {
-    const publicBefore = new Set<string>();
-    for (const [key, state] of visibility) {
-      if (state === "public") publicBefore.add(key);
-    }
-    const reposToVerify = collectPublicReposForReverification(run, evidence, visibility);
-    await mapWithConcurrency(reposToVerify, 4, (repo) => verifyLiveRepoVisibility(provider, repo));
-    const downgradedRepos = new Set<string>();
-    for (const key of publicBefore) {
-      if (visibility.get(key) !== "public") downgradedRepos.add(key);
-    }
-    if (downgradedRepos.size > 0 || run.warnings.some((warning) => SOURCE_REF_PREFIX_RE.test(warning))) {
-      for (let index = 0; index < run.warnings.length; index += 1) {
-        const warning = run.warnings[index]!;
-        const prefix = SOURCE_REF_PREFIX_RE.exec(warning);
-        if (!prefix || !isValidRepoSlug(prefix[1]!)) continue;
-        const repoKey = prefix[1]!.toLowerCase();
-        if (downgradedRepos.has(repoKey) || (visibility.get(repoKey) !== "public" && QUOTED_SOURCE_REF_RE.test(warning))) {
-          run.warnings[index] = `source reference: ${prefix[1]!}: details omitted for private or unconfirmed-visibility repository.`;
-        }
-      }
+    const repos = referencedRepos(run);
+    const reposToVerify = repos.filter((repo) => visibility.get(repo.toLowerCase()) === "public");
+    await mapWithConcurrency(reposToVerify, 4, (repo) => verifyLiveRepoVisibility(provider, repo, signal), signal);
+    const dropped = repos.filter((repo) => visibility.get(repo.toLowerCase()) !== "public");
+    run = publicFindRun(run, visibility, dropped);
+    if (cacheRun && dropped.length > 0) {
+      cacheRun = false;
+      run.warnings.push(NOT_CACHED);
     }
   }
+  const evidence = runAnchors(run);
   if (parsed.outDir) run.artifacts = await writeArtifacts(run, parsed.outDir, { evidence, ...(live ? { repoVisibility: visibility } : {}) });
-  if (!parsed.noCache && !deps.noCache) {
+  if (cacheRun) {
     const savedPath = await runs.saveRun(run, { repoVisibility: visibility });
     if (!savedPath) {
-      run.warnings.push("Run was not cached locally because repository visibility could not be confirmed as public.");
+      run.warnings.push(NOT_CACHED);
     }
   }
 
@@ -168,8 +175,135 @@ export async function findImplementations(parsed: FindImplementationsInput, deps
   };
 }
 
+function publicFindRun(run: ResearchRunV2, visibility: ReadonlyMap<string, RepoVisibilityState>, dropped: readonly string[]): ResearchRunV2 {
+  const isPublic = (repo: string) => visibility.get(repo.toLowerCase()) === "public";
+  let withheld = 0;
+  const keep = <T>(entries: T[], allowed: (entry: T) => boolean) => {
+    const filtered = entries.filter(allowed);
+    withheld += entries.length - filtered.length;
+    return filtered;
+  };
+  const publicEntries = <T extends { repo: string }>(entries: T[]) => keep(entries, ({ repo }) => isPublic(repo));
+  const filterSignals = (signals: ResearchRunV2["candidates"][number]["candidateSignals"], fallbackRepo: string) =>
+    signals.map((signal) => signal.evidence
+      ? { ...signal, evidence: keep(signal.evidence, ({ repo }) => isPublic(repo ?? fallbackRepo)) }
+      : signal);
+  const candidates = publicEntries(run.candidates).map((candidate) => ({
+    ...candidate,
+    candidateSignals: filterSignals(candidate.candidateSignals, candidate.repo),
+  }));
+  const observations = keep(run.observations, ({ repo }) => repo === undefined || isPublic(repo));
+  // Each brief assessment is bound to one subject and uses only that subject's observations.
+  const assessments = keep(run.assessments, ({ subject }) => isPublic(subject.repo));
+  const brief = run.brief && { ...run.brief, seeds: publicEntries(run.brief.seeds) };
+  const diagnosticTerms = new Set(dropped.map((repo) => repo.toLowerCase()));
+  const addPaths = (repo: string, paths: readonly string[]) => {
+    if (!isPublic(repo)) for (const path of paths) diagnosticTerms.add(path.toLowerCase());
+  };
+  for (const candidate of run.candidates) addPaths(candidate.repo, candidate.matchedPaths);
+  for (const seed of run.brief?.seeds ?? []) addPaths(seed.repo, seed.paths ?? []);
+  for (const { repo, path } of run.observations) if (repo && path) addPaths(repo, [path]);
+  for (const { repo, path } of run.budgetLedger?.exhaustion?.referencedFiles ?? []) addPaths(repo, [path]);
+  for (const probe of run.probeOutcomes ?? []) {
+    for (const id of probe.resultIds) {
+      const separator = id.indexOf(":");
+      if (separator !== -1) addPaths(id.slice(0, separator), [id.slice(separator + 1)]);
+    }
+  }
+  const containsWithheldDetail = (message: string | undefined) => {
+    if (!message) return false;
+    const lower = message.toLowerCase();
+    for (const term of diagnosticTerms) if (term && lower.includes(term)) return true;
+    return false;
+  };
+  const warnings = keep(run.warnings, (warning) =>
+    !containsWithheldDetail(warning) && !(dropped.length > 0 && /^Probe \S+ failed:/.test(warning)));
+  const probeOutcomes = run.probeOutcomes?.map((probe) => {
+    const resultIds = keep(probe.resultIds, (id) => isPublic(id.split(":", 1)[0]!));
+    const { reason, basis, ...receipt } = probe;
+    const omitReason = containsWithheldDetail(reason) || (dropped.length > 0 && probe.status === "failed" && reason !== undefined);
+    const omitBasis = containsWithheldDetail(basis);
+    withheld += Number(omitReason) + Number(omitBasis);
+    return {
+      ...receipt,
+      resultIds,
+      ...(!omitReason && reason !== undefined ? { reason } : {}),
+      ...(probe.status === "succeeded" && (omitBasis || resultIds.length !== probe.resultIds.length)
+        ? { basis: `Provider returned ${resultIds.length} public lead(s).` }
+        : !omitBasis && basis !== undefined ? { basis } : {}),
+    };
+  });
+  const ledger = run.budgetLedger;
+  const budgetLedger = ledger && {
+    ...ledger,
+    consumed: {
+      ...ledger.consumed,
+      fileReadsByRepo: Object.fromEntries(keep(Object.entries(ledger.consumed.fileReadsByRepo), ([repo]) => isPublic(repo))),
+    },
+    ...(ledger.exhaustion && { exhaustion: {
+      questions: keep(ledger.exhaustion.questions, ({ reason }) => !containsWithheldDetail(reason)),
+      repositories: keep(ledger.exhaustion.repositories, ({ repo, reason }) => isPublic(repo) && !containsWithheldDetail(reason)),
+      referencedFiles: keep(ledger.exhaustion.referencedFiles, ({ repo, reason }) => isPublic(repo) && !containsWithheldDetail(reason)),
+    } }),
+  };
+  const derived = brief && run.outcome.status !== "needs_input" && dropped.length > 0 ? deriveBriefCoverage({
+    brief, candidateRepos: candidates.map(({ repo }) => repo), observations, assessments,
+    probes: run.probesV2 ?? run.compiledProbes ?? [], probeOutcomes: probeOutcomes ?? [], providerName: run.providerName,
+  }) : undefined;
+  // Request text can echo a withheld repository or path in artifact headings
+  // and coverage suggestions. Keep paths shared with confirmed public sources.
+  const publicPaths = new Set([
+    ...candidates.flatMap(({ matchedPaths }) => matchedPaths),
+    ...observations.flatMap(({ path }) => path ? [path] : []),
+    ...(brief?.seeds.flatMap(({ paths }) => paths ?? []) ?? []),
+  ].map((path) => path.toLowerCase()));
+  const hiddenRepos = new Set(dropped.map((repo) => repo.toLowerCase()));
+  const hiddenTerms = [...diagnosticTerms].filter((term) => term && (hiddenRepos.has(term) || !publicPaths.has(term)));
+  const request = {
+    goal: run.goal, featureSpec: run.featureSpec, brief,
+    probes: run.probes, probesV2: run.probesV2, compiledProbes: run.compiledProbes,
+    coverage: derived?.coverage ?? run.coverage,
+  };
+  const alternatives = hiddenTerms.sort((left, right) => right.length - left.length)
+    .map((term) => term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  const hiddenText = alternatives ? new RegExp(`(?<![\\w-])(?:${alternatives})(?![\\w-])`, "gi") : undefined;
+  const publicRequest = hiddenText ? redactStringValues(request, (text) => text.replace(hiddenText, "[withheld]")) : request;
+  const filtered = {
+    ...run, ...derived, ...publicRequest, candidates, observations, assessments, probeOutcomes, budgetLedger, warnings,
+    scoredCandidates: publicEntries(run.scoredCandidates).map((scored) => ({
+      ...scored,
+      positiveSignals: filterSignals(scored.positiveSignals, scored.repo),
+      negativeSignals: filterSignals(scored.negativeSignals, scored.repo),
+    })),
+    selectedRepos: keep(run.selectedRepos, isPublic),
+    candidateStates: publicEntries(run.candidateStates),
+    explanations: publicEntries(run.explanations),
+    explanationResults: keep(run.explanationResults, (entry) =>
+      isPublic(entry.repo) && (entry.status === "failed" ? !containsWithheldDetail(entry.error) : isPublic(entry.explanation.repo))),
+  };
+  if (withheld > 0) warnings.push(`${withheld} items withheld: repository not confirmed public.`);
+  return filtered;
+}
+
+function reportCodeSearchQuota(readSnapshot: FindQuotaHooks["quotaSnapshot"], now: number, deadlineAt: number): void {
+  let snapshot: QuotaSnapshot | undefined;
+  try {
+    snapshot = readSnapshot?.();
+  } catch {
+    // A failed quota read must not prevent the run.
+    return;
+  }
+  if (snapshot?.resource !== "code_search" || !Number.isFinite(snapshot.remaining) || !Number.isFinite(snapshot.limit)) return;
+  const { remaining, limit, resetsAt } = snapshot;
+  let line = `[research-orchestrator] quota: code_search ${remaining}/${limit} remaining`;
+  if (resetsAt !== undefined && Number.isFinite(resetsAt)) {
+    line += `, resets in ${Math.ceil(Math.max(0, resetsAt - now) / 1_000)}s`;
+    if (resetsAt > deadlineAt) line += "; reset is after this run's deadline — stagger parallel runs (≤2 live runs per GitHub identity)";
+  }
+  process.stderr.write(`${line}\n`);
+}
+
 const SOURCE_REF_PREFIX_RE = /^\s*source reference\s*:\s*([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)\s*:/i;
-const QUOTED_SOURCE_REF_RE = /\breferences \S+ \([\s\S]+\); (?:scheduled within the file-read budget|not read because the repository file-read budget was exhausted)\.\s*$/;
 
 function isValidRepoSlug(repo: string): boolean {
   const [owner, name, extra] = repo.split("/");
@@ -180,18 +314,12 @@ function isValidRepoSlug(repo: string): boolean {
   );
 }
 
-function collectPublicReposForReverification(
-  run: ResearchRunV2,
-  evidence: ReturnType<typeof runAnchors>,
-  visibility: ReadonlyMap<string, RepoVisibilityState>,
-): string[] {
+function referencedRepos(run: ResearchRunV2): string[] {
   const unique = new Map<string, string>();
   const add = (repo: string | undefined) => {
     if (!repo) return;
     const key = repo.toLowerCase();
-    if (!unique.has(key) && visibility.get(key) === "public") {
-      unique.set(key, repo);
-    }
+    if (!unique.has(key)) unique.set(key, repo);
   };
   for (const candidate of run.candidates) add(candidate.repo);
   for (const scored of run.scoredCandidates) add(scored.repo);
@@ -204,7 +332,14 @@ function collectPublicReposForReverification(
   for (const observation of run.observations ?? []) add(observation.repo);
   for (const assessment of run.assessments ?? []) add(assessment.subject.repo);
   for (const seed of run.brief?.seeds ?? []) add(seed.repo);
-  for (const anchor of evidence) add(anchor.repo);
+  for (const anchor of runAnchors(run)) add(anchor.repo);
+  for (const entry of run.candidateStates) add(entry.repo);
+  for (const probe of run.probeOutcomes ?? []) {
+    for (const id of probe.resultIds) add(id.split(":", 1)[0]);
+  }
+  for (const repo of Object.keys(run.budgetLedger?.consumed.fileReadsByRepo ?? {})) add(repo);
+  for (const entry of run.budgetLedger?.exhaustion?.repositories ?? []) add(entry.repo);
+  for (const entry of run.budgetLedger?.exhaustion?.referencedFiles ?? []) add(entry.repo);
   for (const warning of run.warnings) {
     const prefix = SOURCE_REF_PREFIX_RE.exec(warning);
     if (prefix && isValidRepoSlug(prefix[1]!)) add(prefix[1]!);
@@ -216,19 +351,22 @@ async function mapWithConcurrency<T>(
   items: readonly T[],
   concurrency: number,
   worker: (item: T) => Promise<unknown>,
+  signal?: AbortSignal,
 ): Promise<void> {
-  if (items.length === 0) return;
   let nextIndex = 0;
   const workerCount = Math.min(concurrency, items.length);
-  await Promise.all(
+  const settled = await Promise.allSettled(
     Array.from({ length: workerCount }, async () => {
-      while (nextIndex < items.length) {
+      while (nextIndex < items.length && !signal?.aborted) {
         const current = items[nextIndex]!;
         nextIndex += 1;
         await worker(current);
       }
     }),
   );
+  signal?.throwIfAborted();
+  const failure = settled.find((result) => result.status === "rejected");
+  if (failure) throw failure.reason;
 }
 
 function withLegacyTerms(brief: import("../../schemas/researchBrief.js").ResearchBrief, terms: string[]) {

@@ -1,4 +1,5 @@
 import { Schema } from "effect";
+import { resolveCacheDir } from "../cache/cacheDir.js";
 import { capabilityFailure, sanitizeFailure, capabilityFailureSchema } from "../core/contracts/failure.js";
 import { redactLocalArtifactText } from "../core/redact.js";
 import { loadKitEnv } from "../kitEnv.js";
@@ -26,13 +27,14 @@ function extractSurfaceOptions(argv: string[]) {
       args.push(arg);
     }
   }
-  return { args, options };
+  return { args, options: { ...options, cacheDir: resolveCacheDir(options.cacheDir) } };
 }
 
 export async function runCli(argv: string[]): Promise<number> {
   try {
+    const envStatus = loadKitEnv();
     const { args, options } = extractSurfaceOptions(argv);
-    options.envStatus = loadKitEnv();
+    options.envStatus = envStatus;
     const [initial] = args;
     const parsed = parseArgs(args);
     const first = initial?.startsWith("--") && initial !== "--help" ? parsed.command : initial;
@@ -61,7 +63,7 @@ export async function runCli(argv: string[]): Promise<number> {
         }
         case "find": {
           const flags = validateCommandFlags(commandArgs, "find", {
-            valueFlags: ["goal", "brief", "resume", "out", "mode", "max-candidates", "max-repos-to-prove", "deadline-minutes", "budget"],
+            valueFlags: ["goal", "brief", "resume", "slug", "out", "mode", "max-candidates", "max-repos-to-prove", "deadline-minutes", "budget"],
             booleanFlags: ["mock", "allow-inconclusive"],
           });
           return await commandFind(flags, options);

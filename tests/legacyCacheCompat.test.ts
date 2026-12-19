@@ -1,4 +1,4 @@
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -11,12 +11,16 @@ import { createServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { DeepWikiOrientationExplainer } from "../src/adapters/deepwiki-mcp/index.js";
+import { MockEvidenceProvider } from "../src/adapters/MockEvidenceProvider.js";
 import { FileResearchCache, migrateLegacyCachedRun } from "../src/cache/FileResearchCache.js";
+import { draftBriefFromGoal } from "../src/core/brief/draftBriefFromGoal.js";
 import { executeBrief } from "../src/core/brief/executeBrief.js";
 import { loadFindParent } from "../src/core/contracts/findImplementations.js";
 import { downgradeInlineRun, writePlanArtifact } from "../src/core/contracts/writePlanArtifact.js";
 import type { EvidenceProvider } from "../src/core/ports/EvidenceProvider.js";
 import { normalizeFeatureSpec } from "../src/core/normalizeFeatureSpec.js";
+import { decodeSync } from "../src/schemas/schemaHelpers.js";
+import { ResearchRunSchema } from "../src/schemas/researchRun.js";
 import { createServer as createMcpServer } from "../src/mcp/server.js";
 import { explainRepoPattern } from "../src/mcp/tools/explainRepoPattern.js";
 import { findImplementations, resolveProvider } from "../src/mcp/tools/findImplementations.js";
@@ -217,6 +221,73 @@ function makeLegacyV2Run(id: string) {
 }
 
 describe("legacy cache compatibility & default github mode", () => {
+  it("cleans up stale writer files while preserving fresh files and unrelated temporary notes", async () => {
+    const root = await mkdtemp(join(tmpdir(), "research-stale-write-"));
+    tempDirs.push(root);
+    const stale = new Date(Date.now() - 11 * 60_000);
+    const directories = ["runs", "repos", "features"];
+    const staleWrite = "entry.json.123.12345678-1234-4abc-8def-123456789abc.tmp";
+    const staleLegacyWrite = ".12345678-1234-4abc-9def-123456789abc.tmp";
+    const activeWrite = "entry.json.456.12345678-1234-4abc-adef-123456789abc.tmp";
+    const unrelated = [
+      "manual-notes.tmp",
+      "scratch.txt.123.12345678-1234-4abc-8def-123456789abc.tmp",
+      "acme notes.json.123.12345678-1234-4abc-8def-123456789abc.tmp",
+    ];
+    for (const directory of directories) {
+      const dir = join(root, directory);
+      await mkdir(dir);
+      for (const name of [staleWrite, staleLegacyWrite]) {
+        await writeFile(join(dir, name), "interrupted write");
+        await utimes(join(dir, name), stale, stale);
+      }
+      await writeFile(join(dir, activeWrite), "active write");
+      for (const name of unrelated) {
+        await writeFile(join(dir, name), "unrelated notes");
+        await utimes(join(dir, name), stale, stale);
+      }
+      await writeFile(join(dir, "unrelated.json"), "{}");
+      await utimes(join(dir, "unrelated.json"), stale, stale);
+    }
+    const cache = new FileResearchCache(root);
+    const run = decodeSync(ResearchRunSchema, migrateLegacyCachedRun(makeLegacyV1Run("stale-write")));
+    await cache.saveRun(run);
+    await cache.saveRepoNotes("example/repo", {}, { repoIsPrivate: false });
+    for (const directory of directories) {
+      const dir = join(root, directory);
+      for (const name of [staleWrite, staleLegacyWrite]) {
+        await expect(access(join(dir, name))).rejects.toMatchObject({ code: "ENOENT" });
+      }
+      expect(await readFile(join(dir, activeWrite), "utf8")).toBe("active write");
+      for (const name of unrelated) {
+        expect(await readFile(join(dir, name), "utf8")).toBe("unrelated notes");
+      }
+      expect(await readFile(join(dir, "unrelated.json"), "utf8")).toBe("{}");
+    }
+  });
+
+  it("keeps all ten concurrent saves across two processes in one valid feature index", async () => {
+    const root = await mkdtemp(join(tmpdir(), "research-run-index-"));
+    tempDirs.push(root);
+    const base = decodeSync(ResearchRunSchema, migrateLegacyCachedRun(makeLegacyV1Run("base")));
+    const ids = Array.from({ length: 10 }, (_, index) => `concurrent-${index}`);
+    const moduleUrl = new URL("../dist/cache/FileResearchCache.js", import.meta.url).href;
+    const script = `
+      import { FileResearchCache } from ${JSON.stringify(moduleUrl)};
+      const [, root, payload, ...ids] = process.argv;
+      const cache = new FileResearchCache(root);
+      const run = JSON.parse(payload);
+      await Promise.all(ids.map((id) => cache.saveRun({ ...run, id })));
+    `;
+    await Promise.all([ids.slice(0, 5), ids.slice(5)].map((batch) => promisify(execFile)(process.execPath, [
+      "--input-type=module", "--eval", script, root, JSON.stringify(base), ...batch,
+    ], { timeout: 10_000 })));
+    const index = JSON.parse(await readFile(join(root, "features", `${base.featureSpec.featureKey}.json`), "utf8"));
+    expect(index.runs.sort()).toEqual(ids);
+    const cache = new FileResearchCache(root);
+    for (const id of ids) expect((await cache.loadRun(id)).id).toBe(id);
+  }, 15_000);
+
   it("migrates legacy octocode fields in both v1 and v2 cached runs without mutating disk bytes", async () => {
     const root = await mkdtemp(join(tmpdir(), "ro-legacy-cache-"));
     tempDirs.push(root);
@@ -310,7 +381,7 @@ describe("legacy cache compatibility & default github mode", () => {
     tempDirs.push(dir);
     const cliResult = await spawnCli(
       ["find", "--goal", "TypeScript Schema.Struct from effect", "--out", join(dir, "out"), "--no-cache"],
-      { env: { PATH: "", GITHUB_TOKEN: "", GH_TOKEN: "" } },
+      { env: { PATH: "", GITHUB_TOKEN: "", GH_TOKEN: "", RESEARCH_ORCHESTRATOR_CACHE_DIR: process.env.RESEARCH_ORCHESTRATOR_CACHE_DIR } },
     );
     expect(cliResult.code).toBe(1);
     expect(cliResult.stderr).toContain("error [provider_not_configured]");
@@ -365,6 +436,20 @@ describe("legacy cache compatibility & default github mode", () => {
     } finally {
       await client.close();
     }
+  });
+
+  it("resumes a run saved under a legacy goal-based ID with a caller-supplied brief ID", async () => {
+    const cacheDir = await mkdtemp(join(tmpdir(), "ro-goal-key-resume-"));
+    tempDirs.push(cacheDir);
+    const brief = draftBriefFromGoal("Find a repository declaring a package dependency.", { id: "package-brief" });
+    const run = await executeBrief(brief, { provider: new MockEvidenceProvider(), deterministic: true });
+    const parentRunId = `run_mock_${run.featureSpec.featureKey.replace(/-/g, "_")}`;
+    expect(parentRunId).not.toBe(run.id);
+    await new FileResearchCache(cacheDir).saveRun({ ...run, id: parentRunId });
+
+    const resumed = await findImplementations({ brief, resumeRunId: parentRunId, mode: "mock" }, {}, { cacheDir });
+    expect(resumed.parentRunId).toBe(parentRunId);
+    expect(resumed.runId).toMatch(/^run_mock_package-brief_\d+_[a-f0-9]{8}$/);
   });
 
   it("blocks resuming migrated octocode runs in github mode with zero network requests", async () => {
@@ -509,7 +594,7 @@ process.exit(0);
     // 3. CLI `find --resume` exits non-zero and issues zero provider/HTTP requests.
     const cliRes = await spawnCli(
       ["find", "--brief", briefPath, "--resume", runId, "--out", join(root, "resumed"), "--mode", "github", "--cache-dir", cacheDir],
-      { env: { PATH: `${binDir}:${process.env.PATH ?? ""}`, GITHUB_TOKEN: "", GH_TOKEN: "" } },
+      { env: { PATH: `${binDir}:${process.env.PATH ?? ""}`, GITHUB_TOKEN: "", GH_TOKEN: "", RESEARCH_ORCHESTRATOR_CACHE_DIR: process.env.RESEARCH_ORCHESTRATOR_CACHE_DIR } },
     );
     expect(cliRes.code).toBe(1);
     expect(cliRes.stderr).toContain("error [invalid_resume]");
@@ -701,5 +786,5 @@ process.exit(0);
         server.closeAllConnections();
       });
     }
-  });
+  }, 15_000);
 });

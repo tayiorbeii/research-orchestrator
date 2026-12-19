@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { Effect } from "effect";
-import { repoVisibility } from "./githubVisibility.js";
+import { GITHUB_RATE_LIMIT_MESSAGE, GITHUB_SECONDARY_LIMIT_MESSAGE, githubErrorMessage, isRepoDenialStatus, repoVisibility } from "./githubVisibility.js";
 import { repositoryPath } from "./github-gh/ghApi.js";
 import { sliceFile } from "./github-gh/fileSlicer.js";
+import { reserveWithWait, type QuotaWaitOptions } from "./quotaWait.js";
 import { isFullCommitSha } from "../core/citations/verifyCitations.js";
 import type { QuotaCoordinator, QuotaResource, RateLimitHeaderUpdate } from "../core/ports/QuotaCoordinator.js";
 import type {
@@ -28,7 +29,9 @@ import { providerNotConfigured, ResearchError } from "../core/errors.js";
 import {
   inferRepoVisibility,
   markObservedRepoVisibility,
+  readObservedRepoVisibility,
   VERIFY_REPO_VISIBILITY_LIVE,
+  rethrowVisibilityAbort,
   type ObservedRepoVisibility,
   type RepoVisibilityState,
 } from "../core/ports/ResearchRuntime.js";
@@ -42,8 +45,13 @@ export interface GitHubEvidenceProviderConfig {
   /** Optional credential lookup for callers that supply their own credential store. */
   getGhToken?: () => string | undefined;
   quota?: QuotaCoordinator;
+  quotaWait?: QuotaWaitOptions;
   secondaryCooldownMs?: number;
   now?: () => Date;
+}
+
+export function githubRestTokenFromEnv(env = process.env): string | undefined {
+  return env.GITHUB_TOKEN?.trim() || env.GH_TOKEN?.trim() || undefined;
 }
 
 const DEFAULT_SECONDARY_COOLDOWN_MS = 60_000;
@@ -53,7 +61,6 @@ const PR_FILES_PAGE_SIZE = 100;
 const OBJECT_CONTENT_ACCEPT = "application/vnd.github.object+json";
 const RAW_CONTENT_ACCEPT = "application/vnd.github.raw+json";
 const HTTP_STATUS = Symbol("httpStatus");
-const SECONDARY_RATE_LIMIT_RE = /secondary rate limit|abuse detection|temporarily throttled|too many requests/i;
 
 const NOT_CONFIGURED_HINT =
   "Run `gh auth login` or set GITHUB_TOKEN/GH_TOKEN, then retry; alternatively pass { token } or use --mock.";
@@ -81,19 +88,20 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
   private readonly fetchImpl: typeof fetch;
   private readonly hasInjectedFetch: boolean;
   private readonly quota: QuotaCoordinator | undefined;
+  private readonly quotaWait?: QuotaWaitOptions;
   private readonly secondaryCooldownMs: number;
   private readonly now: () => Date;
 
   constructor(config: GitHubEvidenceProviderConfig = {}) {
     this.token =
       config.token?.trim() ||
-      process.env.GITHUB_TOKEN?.trim() ||
-      process.env.GH_TOKEN?.trim() ||
+      githubRestTokenFromEnv() ||
       config.getGhToken?.();
     this.baseUrl = config.baseUrl ?? "https://api.github.com";
     this.fetchImpl = config.fetchImpl ?? fetch;
     this.hasInjectedFetch = config.fetchImpl !== undefined;
     this.quota = config.quota;
+    this.quotaWait = config.quotaWait;
     this.secondaryCooldownMs = config.secondaryCooldownMs ?? DEFAULT_SECONDARY_COOLDOWN_MS;
     this.now = config.now ?? (() => new Date());
   }
@@ -122,22 +130,27 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
     this.assertConfigured();
     const safePath = path.split("?")[0]!;
     const resource = options.resource ?? "core";
-    const reservation = this.quota ? await Effect.runPromise(this.quota.reserve(resource, 1)) : undefined;
-    if (this.quota && !reservation) {
-      const snapshot = await Effect.runPromise(this.quota.snapshot(resource));
-      const cooldownUntil = "cooldownUntil" in snapshot && typeof (snapshot as { cooldownUntil?: unknown }).cooldownUntil === "number"
-        ? (snapshot as { cooldownUntil: number }).cooldownUntil
-        : undefined;
-      const retryAfterMs = cooldownUntil === undefined ? undefined : Math.max(0, cooldownUntil - this.now().getTime());
-      throw new ResearchError("rate_limited", `GitHub quota unavailable for ${safePath}.`, {
-        recoverable: true,
-        suggestedAction: retryAfterMs !== undefined
-          ? `Retry after ${retryAfterMs} ms or wait for the rate-limit window.`
-          : "Wait for the rate-limit window or use a token with more quota.",
-      });
+    const runSignal = this.quotaWait?.signal;
+    const signal = options.signal && runSignal ? AbortSignal.any([options.signal, runSignal]) : options.signal ?? runSignal;
+    signal?.throwIfAborted();
+    const reservation = this.quota
+      ? await reserveWithWait(this.quota, resource, 1, { ...this.quotaWait, signal }, ({ cooldownUntil }) => {
+        const retryAfterMs = cooldownUntil === undefined ? undefined : Math.max(0, cooldownUntil - this.now().getTime());
+        return new ResearchError("rate_limited", `GitHub quota unavailable for ${safePath}.`, {
+          recoverable: true,
+          suggestedAction: retryAfterMs !== undefined
+            ? `Retry after ${retryAfterMs} ms or wait for the rate-limit window.`
+            : "Wait for the rate-limit window or use a token with more quota.",
+        });
+      })
+      : undefined;
+    if (signal?.aborted) {
+      if (reservation) await Effect.runPromise(reservation.release());
+      signal.throwIfAborted();
     }
+    const requestTimeout = options.signal ?? AbortSignal.timeout(30_000);
     const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
-      signal: options.signal ?? AbortSignal.timeout(30_000),
+      signal: runSignal ? AbortSignal.any([runSignal, requestTimeout]) : requestTimeout,
       headers: {
         ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
         Accept: options.accept ?? "application/vnd.github+json",
@@ -148,10 +161,10 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
     if (!response.ok) {
       const bodyBuffer = await readResponseBuffer(response);
       const errorText = bodyBuffer.toString("utf8");
-      const hasSecondaryBody = SECONDARY_RATE_LIMIT_RE.test(extractGitHubMessage(errorText));
+      const message = response.status === 403 ? githubErrorMessage(errorText) : "";
       const isSecondary = response.status === 429
         || (response.status >= 400 && response.headers.get("retry-after") !== null)
-        || (response.status === 403 && hasSecondaryBody);
+        || GITHUB_SECONDARY_LIMIT_MESSAGE.test(message);
       const update: RateLimitHeaderUpdate = isSecondary
         ? {
             ...baseUpdate,
@@ -162,22 +175,22 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
           }
         : baseUpdate;
       await this.recordRateLimit(update);
-      if (response.status === 401 || response.status === 404) {
-        throw withHttpStatus(
-          new ResearchError("access_denied", `GitHub denied access (${response.status}) for ${safePath}.`, {
-            recoverable: false,
-            suggestedAction: "Check the requested repository and the caller's existing access; the provider will not retry or change credentials.",
-          }),
-          response.status,
-        );
-      }
-      if (isSecondary || (response.status === 403 && update.remaining === 0)) {
+      if (isSecondary || (response.status === 403 && (update.remaining === 0 || GITHUB_RATE_LIMIT_MESSAGE.test(message)))) {
         throw withHttpStatus(
           new ResearchError("rate_limited", `GitHub rate limited (${response.status}) for ${safePath}.`, {
             recoverable: true,
             suggestedAction: update.retryAfterMs !== undefined
               ? `Wait ${update.retryAfterMs} ms for the rate-limit cooldown.`
               : "Wait for the rate-limit window or use a token with more quota.",
+          }),
+          response.status,
+        );
+      }
+      if (response.status === 401 || response.status === 404) {
+        throw withHttpStatus(
+          new ResearchError("access_denied", `GitHub denied access (${response.status}) for ${safePath}.`, {
+            recoverable: false,
+            suggestedAction: "Check the requested repository and the caller's existing access; the provider will not retry or change credentials.",
           }),
           response.status,
         );
@@ -326,8 +339,8 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
   }
 
   async getRepoMetadata(repo: RepoRef): Promise<RepoMetadata> {
-    const endpoint = repositoryPath(repo.repo);
-    const data = await this.request<{
+    const raw = await this.requestRepo(repo.repo);
+    const data = JSON.parse(raw.body.toString("utf8")) as {
       full_name: string;
       owner: { login: string };
       name: string;
@@ -339,7 +352,7 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
       pushed_at?: string;
       private?: boolean;
       visibility?: string;
-    }>(endpoint, { resource: "core" });
+    };
     const language = typeof data.language === "string" && data.language.trim() ? data.language.trim() : undefined;
     const visibility = repoVisibility(data);
     return {
@@ -356,12 +369,23 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
     };
   }
 
+  private async requestRepo(repo: string): Promise<RawResponse> {
+    try {
+      return await this.sendRaw(repositoryPath(repo), { resource: "core" });
+    } catch (error) {
+      rethrowVisibilityAbort(error, this.quotaWait?.signal);
+      if (error instanceof ResearchError && error.code === "access_denied" && isRepoDenialStatus(httpStatusOf(error))) {
+        markObservedRepoVisibility(error, { repo, visibility: "unknown", inaccessible: true });
+      }
+      throw error;
+    }
+  }
+
   async [VERIFY_REPO_VISIBILITY_LIVE](repo: string): Promise<ObservedRepoVisibility> {
     let canonicalRepo: string | undefined;
     try {
-      this.assertConfigured();
-      const endpoint = repositoryPath(repo);
-      const raw = await this.sendRaw(endpoint, { resource: "core" });
+      const raw = await this.requestRepo(repo);
+      this.quotaWait?.signal?.throwIfAborted();
       if (raw.status !== 200) {
         return { repo, visibility: "unknown" };
       }
@@ -381,8 +405,9 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
         ...(canonicalRepo ? { canonicalRepo } : {}),
         visibility,
       };
-    } catch {
-      return {
+    } catch (error) {
+      rethrowVisibilityAbort(error, this.quotaWait?.signal);
+      return readObservedRepoVisibility(error) ?? {
         repo,
         ...(canonicalRepo ? { canonicalRepo } : {}),
         visibility: "unknown",
@@ -523,11 +548,8 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
             );
           }
           if (error instanceof ResearchError) {
-            throw markObservedRepoVisibility(error, {
-              repo: input.repo,
-              canonicalRepo: check.canonicalRepo,
-              visibility: check.visibility,
-            });
+            const { confirmed: _confirmed, ...observed } = check;
+            throw markObservedRepoVisibility(error, observed);
           }
         }
         throw error;
@@ -617,39 +639,39 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
     requestedRepo: string,
     sha: string,
     inputRef: string | undefined,
-  ): Promise<{ confirmed: true; canonicalRepo: string } | { confirmed: false; canonicalRepo?: string; visibility: RepoVisibilityState }> {
+  ): Promise<{ confirmed: true; canonicalRepo: string } | ({ confirmed: false } & ObservedRepoVisibility)> {
     let canonicalRepo: string | undefined;
     let defaultBranch: string | undefined;
     let visibility: RepoVisibilityState = "unknown";
     try {
-      const raw = await this.sendRaw(rootEndpoint, { resource: "core" });
-      if (raw.status !== 200) return { confirmed: false, visibility: "unknown" };
+      const raw = await this.requestRepo(requestedRepo);
+      if (raw.status !== 200) return { confirmed: false, repo: requestedRepo, visibility: "unknown" };
       const parsed = JSON.parse(raw.body.toString("utf8")) as unknown;
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        return { confirmed: false, visibility: "unknown" };
+        return { confirmed: false, repo: requestedRepo, visibility: "unknown" };
       }
       const meta = parsed as { full_name?: unknown; private?: boolean; visibility?: string; default_branch?: unknown };
       canonicalRepo = typeof meta.full_name === "string" ? meta.full_name : undefined;
       defaultBranch = typeof meta.default_branch === "string" ? meta.default_branch : undefined;
       visibility = repoVisibility(meta) ?? inferRepoVisibility(meta);
       if (visibility !== "public") {
-        return { confirmed: false, canonicalRepo, visibility };
+        return { confirmed: false, repo: requestedRepo, canonicalRepo, visibility };
       }
       if (!canonicalRepo || canonicalRepo.toLowerCase() !== requestedRepo.toLowerCase()) {
-        return { confirmed: false, canonicalRepo, visibility: "unknown" };
+        return { confirmed: false, repo: requestedRepo, canonicalRepo, visibility: "unknown" };
       }
     } catch (error) {
       if (error instanceof ResearchError && (error.code === "rate_limited" || error.code === "provider_not_configured")) {
         throw markObservedRepoVisibility(error, { repo: requestedRepo, canonicalRepo, visibility: "unknown" });
       }
-      return { confirmed: false, canonicalRepo, visibility: "unknown" };
+      return { confirmed: false, repo: requestedRepo, canonicalRepo, visibility: "unknown", ...readObservedRepoVisibility(error) };
     }
 
     const refToVerify = inputRef && inputRef !== "HEAD"
       ? (/^[a-f0-9]{40}$/i.test(inputRef) ? sha : inputRef)
       : defaultBranch;
     if (!refToVerify || refToVerify === "." || refToVerify === "..") {
-      return { confirmed: false, canonicalRepo, visibility: "unknown" };
+      return { confirmed: false, repo: requestedRepo, canonicalRepo, visibility: "unknown" };
     }
 
     try {
@@ -658,18 +680,18 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
         resource: "core",
       });
       if (commitFrame.status !== 200) {
-        return { confirmed: false, canonicalRepo, visibility: "unknown" };
+        return { confirmed: false, repo: requestedRepo, canonicalRepo, visibility: "unknown" };
       }
       const resolvedSha = commitFrame.body.toString("utf8").trim().toLowerCase();
       if (!/^[a-f0-9]{40}$/.test(resolvedSha) || resolvedSha !== sha.toLowerCase()) {
-        return { confirmed: false, canonicalRepo, visibility: "unknown" };
+        return { confirmed: false, repo: requestedRepo, canonicalRepo, visibility: "unknown" };
       }
       return { confirmed: true, canonicalRepo };
     } catch (error) {
       if (error instanceof ResearchError && (error.code === "rate_limited" || error.code === "provider_not_configured")) {
         throw markObservedRepoVisibility(error, { repo: requestedRepo, canonicalRepo, visibility: "unknown" });
       }
-      return { confirmed: false, canonicalRepo, visibility: "unknown" };
+      return { confirmed: false, repo: requestedRepo, canonicalRepo, visibility: "unknown" };
     }
   }
 
@@ -925,14 +947,4 @@ function parseNonNegative(value: string | null): number | undefined {
   if (value === null || !/^\d+$/.test(value.trim())) return undefined;
   const parsed = Number(value.trim());
   return Number.isSafeInteger(parsed) ? parsed : undefined;
-}
-
-function extractGitHubMessage(body: string): string {
-  if (!body) return "";
-  try {
-    const parsed = JSON.parse(body) as { message?: unknown };
-    return typeof parsed?.message === "string" ? parsed.message : body;
-  } catch {
-    return body;
-  }
 }

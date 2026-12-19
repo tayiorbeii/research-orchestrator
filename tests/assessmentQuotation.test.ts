@@ -112,6 +112,85 @@ describe("same-subject quotation targets", () => {
   });
 });
 
+describe("quotation signals near the cited anchor", () => {
+  const assess = claimAssessorRegistry.exact_source_quotation!;
+  const excerptStart = 20;
+  const excerptEnd = 95;
+
+  function anchoredObservation(path: string, anchorLine: number, sourceLines: Record<number, string>): SourceObservation {
+    const lines = Array.from({ length: excerptEnd - excerptStart + 1 }, (_, index) => sourceLines[excerptStart + index] ?? "");
+    const source = observation(`line-${anchorLine}`, lines.join("\n"), path);
+    return {
+      ...source, startLine: excerptStart, endLine: excerptEnd,
+      anchor: { ...source.anchor!, startLine: anchorLine, endLine: anchorLine, matchText: sourceLines[anchorLine]! },
+    };
+  }
+
+  function quotation(path: string, signals: string[]): ClaimSpec {
+    return { ...claim, assertion: signals.join(" and "), target: { kind: "quotation", path, signals } };
+  }
+
+  const processLines = {
+    27: "switch (process.platform) {",
+    28: "  case 'win32':",
+    29: "    exec('taskkill /pid ' + pid + ' /T /F', callback);",
+    30: "    break;",
+    31: "  default:",
+    82: "    process.kill(pid, signal);",
+    83: "}",
+  };
+
+  it("rejects a taskkill signal cited at the distant POSIX call", () => {
+    const source = anchoredObservation("index.js", 82, processLines);
+    expect(assess(quotation("index.js", ["taskkill /pid"]), [source]).status).toBe("unsupported");
+  });
+
+  it("supports the same taskkill signal cited at the command", () => {
+    const source = anchoredObservation("index.js", 29, processLines);
+    expect(assess(quotation("index.js", ["taskkill /pid"]), [source]).status).toBe("supported");
+  });
+
+  it("rejects anchors that extend past the actual excerpt", () => {
+    const source = anchoredObservation("index.js", 82, processLines);
+    const overlong = { ...source, excerpt: source.excerpt!.split("\n").slice(0, 63).join("\n"),
+      anchor: { ...source.anchor!, endLine: 83 } };
+    expect(assess(quotation("index.js", ["process.kill"]), [overlong]).status).toBe("unsupported");
+  });
+
+  it("rejects a required signal 40 lines from the citation even when the signals also co-occur there", () => {
+    const source = anchoredObservation("index.js", 30, {
+      30: "function run() {",
+      42: "  checkStatus();",
+      66: "  checkStatus();",
+      70: "  retryRequest();",
+      71: "}",
+    });
+    expect(assess(quotation("index.js", ["checkStatus", "retryRequest"]), [source]).status).toBe("unsupported");
+  });
+
+  it("supports two signals near a one-line citation, including the last line in the window", () => {
+    const source = anchoredObservation("index.js", 30, {
+      30: "function run() {",
+      36: "  checkStatus();",
+      42: "  retryRequest();",
+      43: "}",
+    });
+    expect(assess(quotation("index.js", ["checkStatus", "retryRequest"]), [source]).status).toBe("supported");
+  });
+
+  it("keeps a cited import as a partial lead when the only substantive use is distant", () => {
+    const source = anchoredObservation("index.js", 40, {
+      27: "import {",
+      28: "  retryRequest,",
+      29: "} from './requests.js';",
+      40: "function run() {",
+      80: "  retryRequest();",
+      81: "}",
+    });
+    expect(assess(quotation("index.js", ["retryRequest"]), [source]).status).toBe("partial");
+  });
+});
+
 describe("import-only mentions are leads, not implementation proof", () => {
   const assess = claimAssessorRegistry.exact_source_quotation!;
   const implemented: ClaimSpec = { ...claim, assertion: "implemented: PostToolUseOutcome", target: { kind: "quotation", signals: ["PostToolUseOutcome"], claimScope: "implemented" } };
@@ -150,6 +229,35 @@ describe("import blocks and signal proximity", () => {
   it("treats names inside a multi-line import block as import-only", () => {
     const text = "import {\n  type PostToolUseOutcome,\n  runHooks,\n} from './engine';\nexport const x = 1;";
     expect(assess(implemented(["PostToolUseOutcome"]), [bounded("blk", text)]).status).toBe("partial");
+  });
+
+  it.each(["import type", "export"])("treats a commented multiline %s as import-only", (opener) => {
+    const text = `${opener} {\n  /* c */\n  runHooks,\n} from './hooks';`;
+    expect(assess(implemented(["runHooks"]), [bounded("commented", text)]).status).toBe("partial");
+  });
+
+  it("ignores import syntax inside a template literal", () => {
+    const text = "const code = `\nimport {\n  runHooks,\n} from './hooks';\n`;";
+    expect(assess(implemented(["runHooks"]), [bounded("template", text)]).status).toBe("supported");
+  });
+
+  it("grades an import containing 32,000 comment markers within 200 ms", () => {
+    const text = `import {\n  /* ${"//x".repeat(32_000)}\r comment ends here */\n  runHooks,\n} from './hooks';`;
+    const observed = bounded("long-comment", text);
+    const claim = implemented(["runHooks"]);
+    const started = performance.now();
+    const result = assess(claim, [observed]);
+    expect(performance.now() - started).toBeLessThan(200);
+    expect(result.status).toBe("partial");
+  });
+
+  it.each([
+    ["split import", 'import\n{\n  runHooks,\n  config\n}\nfrom "./engine"'],
+    ["type import", "import type {\n  runHooks,\n  config\n}\nfrom './engine'"],
+    ["split re-export", "export {\n  runHooks,\n  config\n}\nfrom './engine'"],
+  ])("treats a %s as a reference and recognizes the following implementation", (_label, text) => {
+    expect(assess(implemented(["runHooks"]), [bounded("import", text)]).status).toBe("partial");
+    expect(assess(implemented(["runHooks"]), [bounded("body", `${text}\nrunHooks();`)]).status).toBe("supported");
   });
 
   it("does not mistake destructuring exports for an import block", () => {

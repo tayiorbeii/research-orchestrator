@@ -101,33 +101,40 @@ to the checkout. For a built installation run `research-orchestrator doctor`.
 The script checks Node and whether the compiled CLI loads. If the build is
 missing, it prints a repair command for the checkout. It makes no repairs.
 
-Doctor reports only `configured`, `placeholder` or `missing` for the kit's `.env`.
+Doctor reports the kit's `.env` status without printing its contents.
 Environment overrides and existing `gh` authentication can make a live mode
-available even without a `.env` file. Doctor checks `gh` authentication and
-checks explicit `GITHUB_TOKEN`/`GH_TOKEN` credentials with `GET /user`. A check
-cannot guarantee search quota or repository access.
+available without a `.env` file. Read the separate `gh CLI` and `REST token`
+readiness lines and the `quota:` line before starting live `find`. The quota
+line shows remaining `code_search` and `core` requests and the code-search reset
+time, or reports unavailable quota. Doctor warns when fewer than three
+code-search requests remain. The quota check reserves no capacity.
 
 Exit 0 gives a live recommendation and commands. Exit 1 from the checkout
 script means fix Node or the build. Exit 2 means verify manually. Never print,
 source or edit credentials to diagnose startup. Keep the caller's cwd for files.
 
-### Interpreting results and switching providers
+### Interpreting results and manual fallback
 
 Check `readiness.status` in plan output before running `find`. Live `find`
 defaults to `--mode github` (using `GhGitHubEvidenceProvider` when `gh` is
 authenticated, or `GitHubEvidenceProvider` over REST when `GITHUB_TOKEN`/`GH_TOKEN`
-is set). If GitHub credentials are absent, live modes fail closed with
-`provider_not_configured` and never fall back silently to mock. Omit `--resume`
-when changing providers (e.g. between `mock` and `github`). If GitHub is
-unavailable, use authorized primary sources and report the limitation.
+is set). These are two routes to the same live search provider. If neither GitHub
+route is ready, doctor recommends manual mode. Verify directly against authorized
+primary sources and record those findings separately. Manual mode is a workflow,
+with no `--mode manual` flag. A live invocation with missing credentials returns
+`provider_not_configured`. Mock mode is only for synthetic smoke tests. Omit
+`--resume` when changing providers (e.g. between `mock` and `github`).
 
 A partial 2/6 means two questions passed and some required questions remain open.
 Complete 5/6 is possible when one is optional. A transport warning can refer to
 a single request. `provider_rate_limited` means the provider rejected a query
-for lack of quota. Use primary sources or wait for the quota to reset. Keep
-the request itself out of `localArtifacts`. The CLI ignores self-references
-so JSON keys do not become search terms. Check decisive findings at their cited revisions and use
-unsatisfied facts and next reads to target gaps. Preserve the original status.
+for lack of quota. With the shared cache enabled, `find` reports an advisory
+`quota:` line on stderr when quota is known. Quota waits happen only within
+the run deadline. Use primary sources for unresolved facts or wait to start a
+fresh run until the quota resets. Keep the request itself out of `localArtifacts`.
+The CLI ignores self-references so JSON keys do not become search terms. Check
+decisive findings at their cited revisions and use unsatisfied facts and next
+reads to target gaps. Preserve the original status.
 Finish with a citation or an explicit unresolved decision and next step for
 each required question.
 
@@ -150,15 +157,17 @@ Turns a goal into grounded planning artifacts.
 
 | Flag | Required | Default | Description |
 | --- | --- | --- | --- |
-| `--goal <string>` | ✅ | — | Research goal in plain English. |
+| `--goal <string>` | — | — | Research goal in plain English. Pass `--goal` or `--brief`. |
 | `--out <dir>` | ✅ | — | Output directory for artifacts (created if missing). |
+| `--slug <slug>` | — | brief ID or goal key | Override the run ID slug. Lowercased and limited to 80 letters, digits, hyphens, or underscores. |
 | `--mode <mode>` | — | `github` | `github` \| `gh` \| `mock`. |
 | `--mock` | — | — | Shorthand for `--mode mock` (deterministic, no network). |
 | `--max-candidates <n>` | — | `40` live, `25` mock | Cap how many candidate repos are collected. |
 | `--max-repos-to-prove <n>` | — | unset | Cap deep proof reads (limits GitHub API calls / quota). |
 | `--deadline-minutes <n>` | — | 30 live / 1 mock | Wall-clock limit for the whole run. A full multi-question live run can take tens of minutes; raise it rather than letting reads stop with `run deadline reached`. |
 | `--budget <k=n,...>` | — | live: queryUnits 32, fileReads 150, 16/repo; mock: 16/48/12 | Operator budget overrides, e.g. `fileReads=120,fileReadsPerRepo=16,queryUnits=32`. Keys: `maxQuestions queryUnits reconnaissanceReads fileReads fileReadsPerRepo refinementRounds refinementProbes deadlineMs`. A brief itself cannot raise budgets (`budget_explicitly_raised`); these flags can. |
-| `--no-cache` | — | off | Skip reading/writing `.research-cache/`. |
+| `--cache-dir <dir>` | — | user cache | Override the shared cache root. See §12 for precedence. |
+| `--no-cache` | — | off | Bypass the shared evidence cache and skip saving this run. |
 | `--allow-inconclusive` | — | off | Exit `0` for an inconclusive run instead of `2`. |
 | `--brief <file>` | — | — | Execute a structured, validated research brief. |
 | `--resume <run-id>` | — | — | Carry prior budget consumption forward; requires `--brief`. |
@@ -341,8 +350,9 @@ lock down (see §9).
 
 Live research uses the owned GitHub evidence adapters (`GhGitHubEvidenceProvider`
 when `gh auth login` is configured, or `GitHubEvidenceProvider` over REST when
-`GITHUB_TOKEN`/`GH_TOKEN` is set). Both modes pin file reads to an immutable
-commit SHA and cache public responses in `.research-cache/store.sqlite`.
+`GITHUB_TOKEN`/`GH_TOKEN` is set). Both routes pin file reads to an immutable
+commit SHA and cache public responses in `store.sqlite` under the shared cache
+root.
 
 ### 7.1 One-time setup
 
@@ -355,14 +365,32 @@ Authenticate with `gh auth login` (recommended) or copy `.env.example` to `.env`
 and set `GITHUB_TOKEN` / `GH_TOKEN`. The CLI loads the kit `.env` automatically;
 explicit environment variables always win.
 
+Run `bash scripts/install-skill.sh` from the built checkout to refresh the
+versioned Claude skill. The installer backs up the previous skill directory to
+`${CLAUDE_SKILL_BACKUP_DIR:-$HOME/.claude/skill-backups}/research-orchestrator.<timestamp>-<pid>`.
+Keep the backup directory outside `${CLAUDE_SKILLS_DIR:-$HOME/.claude/skills}`
+so Claude discovers only the current installation.
+
 ### 7.2 Running live `find`
 
+From the project root, run doctor first and read its quota line. Run at most
+two live `find` commands concurrently per GitHub identity or stagger starts
+about 60 seconds apart. Use `--out <project>/docs/research/<slug>/` for each
+run and give it the same `--slug` for the run ID. Create the directory before
+redirecting stdout and stderr into `find.log`.
+
 ```bash
-node dist/cli.js find \
+node "$KIT/dist/cli.js" doctor
+# Continue when doctor reports a ready route and you've checked the quota line.
+slug=express-routing
+out="docs/research/$slug"
+mkdir -p "$out"
+node "$KIT/dist/cli.js" find \
   --brief brief.json \
-  --out .research/live \
+  --slug "$slug" \
+  --out "$out" \
   --mode github \
-  --max-repos-to-prove 3
+  --max-repos-to-prove 3 > "$out/find.log" 2>&1
 ```
 
 Pass `--mode gh` to require the GitHub CLI adapter explicitly.
@@ -455,7 +483,7 @@ It speaks MCP over stdio and exposes **22 strict-schema tools**:
 | Tool | Purpose |
 | --- | --- |
 | `research.planResearch` | Draft or validate a brief and return vocabulary needs without provider calls. |
-| `research.findImplementations` | Execute a brief or conservative goal input; supports resume and budget overrides. |
+| `research.findImplementations` | Execute a brief or conservative goal input; supports `slug`, resume, and budget overrides. |
 | `research.scoreRepos` | Score candidate repos against a feature spec. |
 | `research.explainRepoPattern` | Extract the implementation pattern from evidence. |
 | `research.writePlanArtifact` | Render a plan/checklist from a research run. |
@@ -547,10 +575,26 @@ Notes:
 | `evidence.json` | Evidence anchors: repo, file path, line range, snippet, proof type. |
 | `implementation-checklist.md` | Actionable build checklist. |
 
-**Cache:** run transcripts + feature specs live in `.research-cache/`
-(gitignored). Re-runs with the same goal reuse cached probes/candidates unless
-you pass `--no-cache`. The `.research/` directory holds your `--out` outputs
-(also gitignored).
+**Run IDs.** The explicit CLI `--slug` or MCP `slug` wins, followed by a
+caller-supplied brief ID and then the goal-derived key. Brief IDs starting with
+`goal-` are treated as auto-generated and leave the goal-derived key in effect.
+The slug identifies the run independently of `--out`. Pass the full prior run ID
+to `--resume`.
+
+**Cache.** The SQLite database and JSON run data share the first applicable
+cache root listed below. The CLI and MCP resolve it to an absolute path.
+
+1. CLI `--cache-dir <dir>`.
+2. `RESEARCH_ORCHESTRATOR_CACHE_DIR`.
+3. `$XDG_CACHE_HOME/research-orchestrator`.
+4. `~/Library/Caches/research-orchestrator` on macOS.
+5. `%LOCALAPPDATA%\research-orchestrator` on Windows when set.
+6. `~/.cache/research-orchestrator` otherwise.
+
+By default `find` writes only the four artifacts to the project or `--out`.
+The shell creates `find.log` when you redirect output. A cache path explicitly
+set inside the project or the output directory places cache files there.
+Use `--no-cache` to bypass the evidence cache and skip saving the run.
 
 > **Redaction:** every artifact write passes through `redactSecrets()`, which
 > scrubs `ghp_/gho_/ghs_/github_pat_`, `re_…`, `sk_live_/sk_test_`, AWS keys,

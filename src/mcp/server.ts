@@ -25,19 +25,22 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
   server.server.setRequestHandler(ListToolsRequestSchema, () => ({
     tools: Array.from(tools.values(), ({ definition }) => definition),
   }));
-  server.server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
+  server.server.setRequestHandler(CallToolRequestSchema, async ({ params }, extra) => {
     const tool = tools.get(params.name);
     if (!tool) throw new McpError(ErrorCode.InvalidParams, `Tool ${params.name} not found`);
     const invalid = await validateToolInput(tool, params.arguments);
     if (invalid) throw new McpError(ErrorCode.InvalidParams, invalid);
     const deadlineMs = getTimeoutMs(params.name);
+    const timeout = new AbortController();
+    const signal = AbortSignal.any([extra.signal, timeout.signal]);
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       return await Promise.race([
-        callLegacyTool(tool, params.arguments),
+        callLegacyTool(tool, params.arguments, signal),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
             reject(new McpError(ErrorCode.InternalError, "Tool call timed out."));
+            timeout.abort();
           }, deadlineMs);
           timer.unref?.();
         }),

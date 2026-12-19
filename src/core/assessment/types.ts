@@ -4,6 +4,7 @@ import { configValueAssessor } from "./configValue.js";
 import { dependencyDeclarationAssessor } from "./dependencyDeclaration.js";
 import { workflowCommandAssessor } from "./workflowCommand.js";
 import { sameSubject, verdict } from "./verdict.js";
+import { referenceLinesForObservation } from "./referenceLines.js";
 import { classifySourcePath, isTestSourcePath } from "../sourceSelection.js";
 
 export type ClaimTarget =
@@ -48,39 +49,45 @@ export const SAME_SUBJECT_RULE =
   "A composite claim binds to one repository and revision context; observations from different subjects cannot be combined.";
 
 const exactSourceQuotationAssessor: ClaimAssessor = (claim, observations) => {
+  const target = claim.target?.kind === "quotation" ? claim.target : undefined;
   const matching = observations.filter((observation) =>
     sameSubject(claim, observation) &&
-    (claim.target?.kind !== "quotation" || !claim.target.claimScope || quotationScopeAllows(claim.target, observation)),
+    (!target?.claimScope || quotationScopeAllows(target, observation)),
   );
-  const supporting = matching.find((observation) =>
-    isAssessableObservation(observation) &&
-    (claim.target?.kind !== "quotation" || quotationScopeAllows(claim.target, observation)) &&
-    observation.anchor !== undefined &&
-    isExactQuotationSupport(observation.anchor) &&
-    anchorBoundToObservation(observation) &&
-    (claim.target?.kind === "quotation"
-      ? (claim.target.path === undefined || observation.path === claim.target.path) &&
-        claim.target.signals.length > 0 &&
-        claim.target.signals.every((signal) => signal.length > 0 && observation.excerpt?.includes(signal)) &&
-        signalsNearby(observation.excerpt ?? "", claim.target.signals)
-      : observation.excerpt?.includes(claim.assertion)),
-  );
-  // A signal that appears only on import/use/require/re-export lines shows the
-  // name is referenced, not that the behavior is implemented there: keep it as
-  // a partial lead instead of support for implemented/unscoped source claims.
-  const importOnly = supporting && claim.target?.kind === "quotation" && claim.target.claimScope !== "advertised" &&
-    supporting.kind === "repository_file" && classifySourcePath(supporting.path ?? "") !== undefined &&
-    claim.target.signals.some((signal) => !signalOnSubstantiveLine(supporting.excerpt ?? "", signal));
-  if (importOnly) {
-    return verdict(claim, "exact_source_quotation", "partial", [supporting!.id],
+  let supporting: SourceObservation | undefined;
+  let importOnly: SourceObservation | undefined;
+  for (const observation of matching) {
+    if (!isAssessableObservation(observation) || (target && !quotationScopeAllows(target, observation)) ||
+        !observation.anchor || !isExactQuotationSupport(observation.anchor)) continue;
+    const bound = boundAnchorRange(observation);
+    if (!bound) continue;
+
+    if (target) {
+      if (target.path !== undefined && observation.path !== target.path) continue;
+      const window = quotationSignalWindow(bound.excerpt, bound.start, bound.end);
+      if (!containsQuotationSignals(window.text, target.signals) || !signalsNearby(window.text, target.signals)) continue;
+      if (target.claimScope !== "advertised" && observation.kind === "repository_file" &&
+          classifySourcePath(observation.path ?? "") !== undefined &&
+          hasImportOnlySignal(observation, bound.excerpt, window.start, window.end, target.signals)) {
+        importOnly ??= observation;
+        continue;
+      }
+    } else if (!observation.excerpt?.includes(claim.assertion)) {
+      continue;
+    }
+    supporting = observation;
+    break;
+  }
+  if (!supporting && importOnly) {
+    return verdict(claim, "exact_source_quotation", "partial", [importOnly.id],
       "The source mentions a required signal only on import, use, require, or re-export lines; that is a lead, not evidence of implementation.",
       ["Import lines establish a reference, not behavior."],
-      ["Read the file where the imported name is defined or used."], supporting!.origin);
+      ["Read the file where the imported name is defined or used."], importOnly.origin);
   }
   const nonEngineOnly = matching.length > 0 && !matching.some(isAssessableObservation);
   const assessedObservation = supporting ?? matching.find(isAssessableObservation);
   const limitations = supporting ? ["Supports only that the source states the quoted text."] : [];
-  if (supporting && claim.target?.kind === "quotation" && claim.target.claimScope === "tested") {
+  if (supporting && target?.claimScope === "tested") {
     limitations.push("Supports published test assertions only; it does not establish that the tests ran or passed.");
   }
   if (supporting?.kind === "issue_proposal" && supporting.issueState === "closed") {
@@ -88,7 +95,7 @@ const exactSourceQuotationAssessor: ClaimAssessor = (claim, observations) => {
   }
   const status = supporting ? "supported" : matching.length === 0 || nonEngineOnly ? "not_assessed" : "unsupported";
   const rationale = supporting
-    ? claim.target?.kind === "quotation"
+    ? target
       ? "One same-subject source observation from the requested path contains every required quotation signal."
       : "The same-subject source observation contains the exact asserted quotation."
     : nonEngineOnly
@@ -114,41 +121,40 @@ function outOfScopeRationale(claim: ClaimSpec, observations: readonly SourceObse
     return "No observation was available for the claim's repository and revision context.";
   }
   const signals = claim.target.signals;
-  const leads = subject.filter((observation) => signals.length > 0 && signals.every((signal) => observation.excerpt?.includes(signal)))
-    .map((observation) => observation.path ?? observation.id);
+  const leads = subject.filter((observation) => {
+    const bound = boundAnchorRange(observation);
+    return bound && containsQuotationSignals(quotationSignalWindow(bound.excerpt, bound.start, bound.end).text, signals);
+  }).map((observation) => observation.path ?? observation.id);
   return `${subject.length} observation(s) were read for this repository, but none is a source file in "${claim.target.claimScope}" scope` +
     (leads.length > 0 ? `; ${leads.slice(0, 3).join(", ")} state${leads.length === 1 ? "s" : ""} the signals outside that scope (a lead, not proof).` : ".");
 }
 
-const IMPORT_LINE =/^\s*(?:import\b|export\s+(?:\*|\{[^}]*\})\s+from\b|from\s+[\w.]+\s+import\b|(?:pub(?:\([^)]*\))?\s+)?use\s+[\w:{}, *]+;|#include\b|(?:const|let|var)\s+[^=]+=\s*require\()/;
-
-/** Lines that belong to import statements, including multi-line
- * `import { … } from` (JS/TS) and `use a::{ … };` (Rust) blocks. */
-function importLineMask(lines: readonly string[]): boolean[] {
-  const mask = lines.map((line) => IMPORT_LINE.test(line));
-  let open: "js" | "rs" | undefined;
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i]!;
-    if (!open) {
-      if (/^\s*(?:import\s+(?:type\s+)?(?:[\w$]+\s*,\s*)?|export\s+(?:type\s+)?)\{[^}]*$/.test(line)) { open = "js"; mask[i] = true; }
-      else if (/^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+[\w:]*\{[^}]*$/.test(line)) { open = "rs"; mask[i] = true; }
-      continue;
-    }
-    mask[i] = true;
-    if ((open === "js" && /\}\s*from\b/.test(line)) || (open === "rs" && /\}\s*;/.test(line))) open = undefined;
-  }
-  return mask;
-}
-
-/** True when the signal occurs on at least one line that is not an import. */
-function signalOnSubstantiveLine(excerpt: string, signal: string): boolean {
+function hasImportOnlySignal(observation: SourceObservation, excerpt: string, start: number, end: number, signals: readonly string[]): boolean {
   const lines = excerpt.split(/\r?\n/);
-  const mask = importLineMask(lines);
-  return lines.some((line, index) => line.includes(signal) && !mask[index]);
+  const { spans, offset } = referenceLinesForObservation(observation, lines);
+  const window = lines.slice(start, end);
+  return signals.some((signal) => !window.some((line, index) => matchesQuotationSignal(line, signal) && spans[offset + start + index] === undefined));
 }
 
-/** Window within which a multi-signal quotation's signals must co-occur. */
+/** Maximum line distance from the citation and between related quotation signals. */
 export const QUOTATION_SIGNAL_WINDOW_LINES = 12;
+
+function quotationSignalWindow(excerpt: string, anchorStart: number, anchorEnd: number) {
+  const lines = excerpt.split("\n");
+  const start = Math.max(0, anchorStart - QUOTATION_SIGNAL_WINDOW_LINES);
+  const end = Math.min(lines.length, anchorEnd + QUOTATION_SIGNAL_WINDOW_LINES);
+  const text = lines.slice(start, end).join("\n");
+  // Preserve line endings inside the window for exact matches.
+  return { start, end, text: end < lines.length && text.endsWith("\r") ? text.slice(0, -1) : text };
+}
+
+function containsQuotationSignals(excerpt: string, signals: readonly string[]): boolean {
+  return signals.length > 0 && signals.every((signal) => matchesQuotationSignal(excerpt, signal));
+}
+
+export function matchesQuotationSignal(text: string, signal: string): boolean {
+  return signal.length > 0 && text.includes(signal);
+}
 
 /**
  * Several required signals must appear close together: two strings in
@@ -158,10 +164,10 @@ export const QUOTATION_SIGNAL_WINDOW_LINES = 12;
 function signalsNearby(excerpt: string, signals: readonly string[]): boolean {
   if (signals.length < 2) return true;
   const lines = excerpt.split(/\r?\n/);
-  const positions = signals.map((signal) => lines.flatMap((line, index) => line.includes(signal) ? [index] : []));
+  const positions = signals.map((signal) => lines.flatMap((line, index) => matchesQuotationSignal(line, signal) ? [index] : []));
   if (positions.some((list) => list.length === 0)) return false;
-  // Some line of the first signal must have every other signal within the window.
-  return positions[0]!.some((anchor) => positions.slice(1).every((list) => list.some((index) => Math.abs(index - anchor) <= QUOTATION_SIGNAL_WINDOW_LINES)));
+  // Any required signal can center the window, regardless of the order in the claim.
+  return positions.flat().some((anchor) => positions.every((list) => list.some((index) => Math.abs(index - anchor) <= QUOTATION_SIGNAL_WINDOW_LINES)));
 }
 
 function isIgnoreFile(path: string): boolean {
@@ -191,18 +197,20 @@ function quotationScopeAllows(target: Extract<ClaimTarget, { kind: "quotation" }
   return observation.kind !== "repository_file" || classifySourcePath(observation.path ?? "") !== undefined;
 }
 
-function anchorBoundToObservation(observation: SourceObservation): boolean {
+function boundAnchorRange(observation: SourceObservation): { excerpt: string; start: number; end: number } | undefined {
   const anchor = observation.anchor;
   if (!anchor || anchor.repo !== observation.repo || anchor.path !== observation.path ||
       anchor.startLine === undefined || anchor.endLine === undefined ||
       observation.startLine === undefined || observation.endLine === undefined ||
       anchor.startLine < observation.startLine || anchor.endLine > observation.endLine ||
-      (observation.resolvedRevision !== undefined && anchor.ref !== observation.resolvedRevision)) return false;
-  const excerptLines = observation.excerpt?.split(/\r?\n/);
-  if (!excerptLines || !anchor.matchText) return false;
+      (observation.resolvedRevision !== undefined && anchor.ref !== observation.resolvedRevision)) return undefined;
+  const excerpt = observation.excerpt;
+  if (excerpt === undefined || !anchor.matchText) return undefined;
+  const excerptLines = excerpt.split(/\r?\n/);
   const start = anchor.startLine - observation.startLine;
-  const end = anchor.endLine - observation.startLine;
-  return excerptLines.slice(start, end + 1).join("\n").includes(anchor.matchText);
+  const end = anchor.endLine - observation.startLine + 1;
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start || end > excerptLines.length) return undefined;
+  return excerptLines.slice(start, end).join("\n").includes(anchor.matchText) ? { excerpt, start, end } : undefined;
 }
 
 export const claimAssessorRegistry: Readonly<Record<string, ClaimAssessor>> = {

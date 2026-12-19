@@ -34,6 +34,7 @@ afterEach(async () => {
 
 async function fixture() {
   const cwd = await mkdtemp(join(tmpdir(), "research-unified-"));
+  const cacheDir = await mkdtemp(join(process.env.RESEARCH_ORCHESTRATOR_CACHE_DIR!, "unified-"));
   dirs.push(cwd);
   const bin = join(cwd, "bin");
   const log = join(cwd, "gh-requests.log");
@@ -101,6 +102,7 @@ process.stdout.write("HTTP/2 " + status + "\\r\\nContent-Type: " + type + "\\r\\
 `, { mode: 0o755 });
   const env = {
     ...process.env,
+    RESEARCH_ORCHESTRATOR_CACHE_DIR: cacheDir,
     PATH: `${dirname(process.execPath)}:${bin}:${process.env.PATH ?? ""}`,
     GITHUB_TOKEN: "",
     GH_TOKEN: "",
@@ -190,6 +192,15 @@ describe("unified surfaces", () => {
       expect(JSON.parse((await receive(8)).result?.content?.[0]?.text ?? "{}")).toMatchObject({ repo, number: 12, title: "Track example issue" });
       send("tools/call", { name: "gh.searchIssues", arguments: { query: "Track", unexpected: true } }, 9);
       expect((await receive(9)).error).toMatchObject({ code: -32602, message: expect.stringContaining("unexpected") });
+      const findArgs = { goal: "Find examples of a package declaration.", mode: "github", slug: "example-lookup", budgetOverrides: { queryUnits: 0 } };
+      for (const [id, name] of [[10, "research.find"], [11, "research.findImplementations"]] as const) {
+        expect(tools.find((tool) => tool.name === name)?.inputSchema).toHaveProperty("properties.slug");
+        send("tools/call", { name, arguments: findArgs }, id);
+        const reply = await receive(id);
+        expect(reply.error).toBeUndefined();
+        expect(reply.result?.isError).not.toBe(true);
+        expect(JSON.parse(reply.result?.content?.[0]?.text ?? "{}")).toMatchObject({ mode: "github", runId: expect.stringMatching(/^run_example-lookup_/) });
+      }
       child.stdin.end();
       for (;;) {
         const { done, value } = await responses.next();
@@ -198,7 +209,9 @@ describe("unified surfaces", () => {
       }
       expect(await closed).toEqual([0, null]);
       expect(stderr).toContain("MCP server listening on stdio");
-      expect(frames.filter(({ id }) => id !== undefined)).toHaveLength(9);
+      expect(stderr.split("\n").filter((line) => line.startsWith("[research-orchestrator] quota:")))
+        .toEqual(Array(2).fill("[research-orchestrator] quota: code_search 10/10 remaining"));
+      expect(frames.filter(({ id }) => id !== undefined)).toHaveLength(11);
     } finally {
       child.kill();
     }
@@ -227,24 +240,27 @@ describe("unified surfaces", () => {
     const args = ["find", "--brief", "brief.json", "--budget", "queryUnits=0,refinementRounds=0"];
     const first = await invoke(work, [...args, "--mode", "github", "--out", "first"]);
     expect(first.code, first.stderr + first.stdout + await readFile(work.log, "utf8")).toBe(0);
+    expect(first.stderr).toContain("[research-orchestrator] quota: code_search 10/10 remaining\n");
     const id = first.stdout.match(/Research run (\S+)/)?.[1];
     expect(id).toBeTruthy();
-    const db = join(work.cwd, ".research-cache", "store.sqlite");
+    const db = join(work.env.RESEARCH_ORCHESTRATOR_CACHE_DIR, "store.sqlite");
     await access(db);
     const reads = async () => (await readFile(work.log, "utf8")).split("\n").filter((line) => line.includes("/contents/package.json?ref=" + sha));
     expect(await reads()).toHaveLength(1);
 
-    const resumed = await invoke(work, [...args, "--mode", "github", "--resume", id!, "--out", "second"]);
+    const resumed = await invoke(work, [...args, "--mode", "github", "--resume", id!, "--slug", "follow-up", "--out", "second"]);
     expect(resumed.code, resumed.stderr + resumed.stdout).toBe(0);
     expect(resumed.stdout).toContain("status: complete");
     expect(await reads()).toHaveLength(1);
     const childId = resumed.stdout.match(/Research run (\S+)/)?.[1];
-    const saved = JSON.parse(await readFile(join(work.cwd, ".research-cache", "runs", childId + ".json"), "utf8"));
+    expect(childId).toMatch(/^run_follow-up_\d+_[a-f0-9]{8}$/);
+    const saved = JSON.parse(await readFile(join(work.env.RESEARCH_ORCHESTRATOR_CACHE_DIR, "runs", childId + ".json"), "utf8"));
     expect(saved).toMatchObject({ parentRunId: id, providerName: "github", outcome: { status: "complete" } });
     expect(saved.observations).toEqual(expect.arrayContaining([expect.objectContaining({ resolvedRevision: sha, path: "package.json" })]));
 
     const alias = await invoke(work, [...args, "--mode", "gh", "--resume", id!, "--out", "gh-resume"]);
     expect(alias.code, alias.stderr + alias.stdout).toBe(0);
+    await expect(access(join(work.cwd, ".research-cache"))).rejects.toMatchObject({ code: "ENOENT" });
     expect(await reads()).toHaveLength(1);
 
     const bypassed = await invoke(work, [...args, "--mode", "github", "--no-cache", "--resume", id!, "--out", "uncached"]);
@@ -253,6 +269,7 @@ describe("unified surfaces", () => {
   }, 30_000);
 
   it("projects GitHub, repository, cache, and schema commands across flags and JSON input", async () => {
+    // This integration test launches each CLI command in its own Node process.
     const work = await fixture();
     const read = async (args: string[], input?: unknown) => {
       const result = await invoke(work, args, input);
@@ -310,7 +327,7 @@ describe("unified surfaces", () => {
     const invalid = await invoke(work, ["schema", "--input", "-"], { unexpected: true });
     expect(invalid.code).toBe(1);
     expect(invalid.stderr).toContain("unexpected");
-  }, 40_000);
+  }, 90_000);
 
   it("uses injected REST fetch and retains pinned public hits across managed providers", async () => {
     const { cwd } = await fixture();
@@ -403,42 +420,45 @@ describe("unified surfaces", () => {
     };
     await writeFile(join(work.cwd, "private-brief.json"), JSON.stringify(privateBrief));
     const privRun = await invoke(work, ["find", "--brief", "private-brief.json", "--mode", "github", "--out", "private-out", "--budget", "queryUnits=0,refinementRounds=0"]);
-    expect(privRun.code, privRun.stderr + privRun.stdout).toBe(0);
+    expect(privRun.code, privRun.stderr + privRun.stdout).toBe(2);
+    expect(privRun.stdout).toContain("status: inconclusive");
     expect(privRun.stdout).toContain("Run was not cached locally because repository visibility could not be confirmed as public.");
-    await expect(access(join(work.cwd, ".research-cache", "runs"))).rejects.toMatchObject({ code: "ENOENT" });
-    await expect(access(join(work.cwd, ".research-cache", "features"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(access(join(work.env.RESEARCH_ORCHESTRATOR_CACHE_DIR, "store.sqlite"))).resolves.toBeUndefined();
+    await expect(access(join(work.env.RESEARCH_ORCHESTRATOR_CACHE_DIR, "runs"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(access(join(work.env.RESEARCH_ORCHESTRATOR_CACHE_DIR, "features"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(access(join(work.cwd, ".research-cache"))).rejects.toMatchObject({ code: "ENOENT" });
     const privEvidenceRaw = await readFile(join(work.cwd, "private-out", "evidence.json"), "utf8");
     const privEvidence = JSON.parse(privEvidenceRaw) as {
       observations: Array<{ excerpt?: string; redacted?: boolean }>;
       assessments: Array<{ limitations: string[] }>;
     };
-    expect(privEvidence.observations[0]?.excerpt).toBeUndefined();
-    expect(privEvidence.observations[0]?.redacted).toBe(true);
-    expect(privEvidence.assessments[0]?.limitations.join(" ")).toContain("omitted");
+    expect(privEvidence).toMatchObject({ observations: [], assessments: [], status: "inconclusive" });
     for (const artifact of ["evidence.json", "research.md", "plan.md", "implementation-checklist.md"]) {
       const text = await readFile(join(work.cwd, "private-out", artifact), "utf8");
       expect(text, artifact).not.toContain("1.2.3");
       expect(text, artifact).not.toContain('"dependencies"');
       expect(text, artifact).not.toContain("node ./scripts/internal-helper.mjs");
     }
-    expect(privEvidenceRaw).toContain("source reference: example/restricted: details omitted for private or unconfirmed-visibility repository.");
+    expect(privEvidenceRaw).toContain("items withheld: repository not confirmed public.");
+    expect(privEvidenceRaw).not.toContain("example/restricted");
     expect(await readFile(join(work.cwd, "private-out", "research.md"), "utf8")).not.toContain("node ./scripts/internal-helper.mjs");
 
     // Mode-omitted default `find` also protects private repository content from all written artifacts.
     const defaultPrivRun = await invoke(work, ["find", "--brief", "private-brief.json", "--out", "private-default-out", "--budget", "queryUnits=0,refinementRounds=0"]);
-    expect(defaultPrivRun.code, defaultPrivRun.stderr + defaultPrivRun.stdout).toBe(0);
+    expect(defaultPrivRun.code, defaultPrivRun.stderr + defaultPrivRun.stdout).toBe(2);
     for (const artifact of ["evidence.json", "research.md", "plan.md", "implementation-checklist.md"]) {
       const text = await readFile(join(work.cwd, "private-default-out", artifact), "utf8");
       expect(text, artifact).not.toContain("1.2.3");
     }
 
-    // --no-cache also skips .research-cache on public find --input
+    // --no-cache also skips the configured cache on public find --input.
     const uncached = await invoke(work, ["find", "--no-cache", "--cache-dir", "no-cache-dir", "--input", "-"], {
       brief: { ...privateBrief, id: "public-uncached", seeds: [{ repo, origin: "user_supplied", paths: ["package.json"] }] },
       mode: "github",
     });
     expect(uncached.code, uncached.stderr + uncached.stdout).toBe(0);
-    await expect(access(join(work.cwd, "no-cache-dir", "runs"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(uncached.stderr).not.toContain("[research-orchestrator] quota:");
+    await expect(access(join(work.cwd, "no-cache-dir"))).rejects.toMatchObject({ code: "ENOENT" });
 
     // Strict CLI flag rejections
     for (const badArgs of [

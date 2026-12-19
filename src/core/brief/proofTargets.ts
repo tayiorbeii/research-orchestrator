@@ -1,4 +1,4 @@
-import type { FeatureSpec, ProofRequirement } from "../../schemas/index.js";
+import type { FeatureSpec } from "../../schemas/index.js";
 import type { ResearchBrief } from "../../schemas/researchBrief.js";
 import { factLabel } from "../assessment/briefCoverage.js";
 import { defaultManifestsForEcosystem, inferEcosystemsFromHints } from "../assessment/dependencyManifests.js";
@@ -6,11 +6,12 @@ import type { ProofTargets } from "../collectEvidence.js";
 import { normalizeFeatureSpec } from "../normalizeFeatureSpec.js";
 
 /** One read requirement per brief fact; the key is the fact's position. */
-export function briefProofRequirements(brief: ResearchBrief): ProofRequirement[] {
+export function briefProofRequirements(brief: ResearchBrief, exactQuotations?: boolean): ProofTargets["requirements"][number][] {
   return brief.questions.flatMap((question) => question.obligations.flatMap((obligation, obligationIndex) => obligation.facts.map((fact, factIndex) => ({
     key: `${question.id}_${obligationIndex}_${factIndex}`,
     description: factLabel(fact),
     required: question.required,
+    ...(exactQuotations === undefined ? {} : { exactQuotation: exactQuotations && fact.kind === "quotation" }),
     signals: fact.kind === "dependency" ? [fact.packageName]
       : fact.kind === "config" ? [fact.keyPath, ...(fact.value === undefined ? [] : [String(fact.value)])]
       : fact.kind === "workflow" ? [fact.command]
@@ -36,11 +37,14 @@ export function briefDeclaredPaths(brief: ResearchBrief): string[] {
  * What evidence collection looks for in a brief run. Derived from the facts
  * alone: the goal sentence contributes nothing to which files are read.
  */
-export function proofTargetsFromBrief(brief: ResearchBrief): ProofTargets {
+export function proofTargetsFromBrief(brief: ResearchBrief, { exactQuotations = true } = {}): ProofTargets {
   return {
     goal: brief.goal,
     goalKind: "research",
-    requirements: briefProofRequirements(brief),
+    requirements: briefProofRequirements(brief, exactQuotations),
+    hasAdvertisedQuotations: brief.questions.some((question) =>
+      question.obligations.some((obligation) => obligation.facts.some((fact) =>
+        fact.kind === "quotation" && fact.claimScope === "advertised"))),
     likelyFiles: briefDeclaredPaths(brief),
     ecosystem: [...new Set([...(brief.ecosystems ?? []), ...(brief.languages ?? [])].map((name) => name.toLowerCase()))],
     requiredConcepts: [],

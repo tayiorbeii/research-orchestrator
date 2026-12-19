@@ -1,10 +1,12 @@
-import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { planRequest } from "../src/cli.js";
+import * as kitEnv from "../src/kitEnv.js";
+import { runCli as runKitCli } from "../src/surfaces/cli.js";
 import type { ResearchBrief } from "../src/schemas/researchBrief.js";
 
 // CLI tests run the built entry point, as the installed binary does. Spawning `tsx src/cli.ts`
@@ -93,11 +95,19 @@ describe("CLI status contract", () => {
   it("exits zero when a goal term is stated in a fixture source file", async () => {
     const result = await runCli(
       "Build a Next.js + Convex app with email magic links via Resend.",
+      ["--slug", "foo-bar"],
     );
     // Goal words are alternative leads: `convex/auth.ts` stating `Resend` satisfies the drafted question.
     expect(result.code, result.stderr).toBe(0);
+    expect(result.stdout).toContain("Research run run_mock_foo-bar ");
     expect(result.stdout).toContain("status: complete");
     expect(result.stdout).toContain("selected: 1");
+  });
+
+  it("rejects a slug with no usable characters", async () => {
+    const result = await runCli("Find an example package declaration", ["--slug", " _!?- "]);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("Slug must contain at least one letter (a-z) or digit (0-9) after sanitizing.");
   });
 
   it("exits two for an inconclusive run", async () => {
@@ -120,12 +130,13 @@ describe("CLI status contract", () => {
   it("surfaces typed cache read errors through the CLI", async () => {
     const cwd = await mkdtemp(join(tmpdir(), "research-orchestrator-cli-cache-"));
     tempDirs.push(cwd);
-    await mkdir(join(cwd, ".research-cache", "runs"), { recursive: true });
-    await writeFile(join(cwd, ".research-cache", "runs", "broken-run.json"), "{broken", "utf8");
+    const runs = join(process.env.RESEARCH_ORCHESTRATOR_CACHE_DIR!, "runs");
+    await mkdir(runs, { recursive: true });
+    await writeFile(join(runs, "broken-run.json"), "{broken", "utf8");
     const corrupt = await runArtifactsCli("broken-run", cwd);
     expect(corrupt.code).toBe(1);
     expect(corrupt.stderr).toContain("error [corrupt_json]");
-
+    await expect(access(join(cwd, ".research-cache"))).rejects.toMatchObject({ code: "ENOENT" });
   });
 });
 
@@ -138,6 +149,29 @@ const brief: ResearchBrief = {
 };
 
 describe("CLI entry point", () => {
+  it("uses the cache directory from the kit environment before resolving its default", async () => {
+    const kit = await mkdtemp(join(tmpdir(), "research-kit-"));
+    tempDirs.push(kit);
+    const cache = join(kit, "configured-cache");
+    await writeFile(join(kit, ".env"), `RESEARCH_ORCHESTRATOR_CACHE_DIR="${cache}"\n`);
+    const load = kitEnv.loadKitEnv;
+    const loadFixture = vi.spyOn(kitEnv, "loadKitEnv").mockImplementation(() => load(kit));
+    const stdout = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    vi.stubEnv("RESEARCH_ORCHESTRATOR_CACHE_DIR", undefined);
+    vi.stubEnv("XDG_CACHE_HOME", join(kit, "default-cache"));
+    try {
+      expect(await runKitCli([
+        "find", "--mock", "--goal", "Research package declarations",
+        "--out", join(kit, "out"), "--allow-inconclusive",
+      ])).toBe(0);
+      expect(await readdir(join(cache, "runs"))).toHaveLength(1);
+    } finally {
+      vi.unstubAllEnvs();
+      stdout.mockRestore();
+      loadFixture.mockRestore();
+    }
+  });
+
   it("recommends manual verification when no credential is available", () => {
     const result = spawnSync(process.execPath, [CLI_ENTRY, "doctor"], {
       env: { PATH: "", GITHUB_TOKEN: "", GH_TOKEN: "" }, encoding: "utf8",
@@ -158,7 +192,7 @@ describe("CLI entry point", () => {
     const id = parent.stdout.match(/Research run (\S+)/)?.[1];
     expect(id).toBeTruthy();
     const result = spawnSync(process.execPath, [...args, "--resume", id!, "--mode", "github"], {
-      cwd, encoding: "utf8", env: { GITHUB_TOKEN: "fake" },
+      cwd, encoding: "utf8", env: { GITHUB_TOKEN: "fake", RESEARCH_ORCHESTRATOR_CACHE_DIR: process.env.RESEARCH_ORCHESTRATOR_CACHE_DIR },
     });
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("remove --resume and use a new --out directory");
