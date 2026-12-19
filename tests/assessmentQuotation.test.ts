@@ -231,6 +231,26 @@ describe("import blocks and signal proximity", () => {
     expect(assess(implemented(["PostToolUseOutcome"]), [bounded("blk", text)]).status).toBe("partial");
   });
 
+  it.each(["import type", "export"])("treats a commented multiline %s as import-only", (opener) => {
+    const text = `${opener} {\n  /* c */\n  runHooks,\n} from './hooks';`;
+    expect(assess(implemented(["runHooks"]), [bounded("commented", text)]).status).toBe("partial");
+  });
+
+  it("ignores import syntax inside a template literal", () => {
+    const text = "const code = `\nimport {\n  runHooks,\n} from './hooks';\n`;";
+    expect(assess(implemented(["runHooks"]), [bounded("template", text)]).status).toBe("supported");
+  });
+
+  it("grades an import containing 32,000 comment markers within 200 ms", () => {
+    const text = `import {\n  /* ${"//x".repeat(32_000)}\r comment ends here */\n  runHooks,\n} from './hooks';`;
+    const observed = bounded("long-comment", text);
+    const claim = implemented(["runHooks"]);
+    const started = performance.now();
+    const result = assess(claim, [observed]);
+    expect(performance.now() - started).toBeLessThan(200);
+    expect(result.status).toBe("partial");
+  });
+
   it.each([
     ["split import", 'import\n{\n  runHooks,\n  config\n}\nfrom "./engine"'],
     ["type import", "import type {\n  runHooks,\n  config\n}\nfrom './engine'"],

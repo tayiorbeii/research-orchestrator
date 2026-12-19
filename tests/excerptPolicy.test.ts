@@ -240,6 +240,18 @@ describe("source evidence windows", () => {
     expect(observations[0]).toMatchObject({ startLine: 1, endLine: 42 });
   });
 
+  it("keeps both boundaries of a 41-line commented import in a 400-line file", async () => {
+    const lines = Array<string>(400).fill(`// ${"x".repeat(35)}`);
+    lines[70] = "import type {";
+    lines[71] = "  /* comment";
+    lines[89] = "  */";
+    lines[90] = "  scheduleAfter,";
+    lines[110] = "} from './scheduler';";
+    const { observations } = await collect(lines, ["scheduleAfter"]);
+    expect(observations[0]).toMatchObject({ startLine: 71, endLine: 111 });
+    expect(supports(["scheduleAfter"], observations)).toBe("partial");
+  });
+
   it("preserves independent facts far apart in one file with exact ranges and hashes", async () => {
     const lines = Array.from({ length: 1800 }, (_, index) => `// filler ${index} ${"x".repeat(30)}`);
     lines[40] = "scheduleAfter();";
