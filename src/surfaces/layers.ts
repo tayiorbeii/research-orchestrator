@@ -76,6 +76,8 @@ export function evidenceProviderEffect(input: EvidenceOptions & LiveLayerOptions
       return yield* Effect.fail(providerNotConfigured("GitHub CLI", "Install gh and authenticate it for github.com, then retry."));
     }
     const restToken = hasGh ? undefined : githubRestTokenFromEnv();
+    // gh selects environment credentials in the opposite order from the REST adapter.
+    const quotaToken = hasGh ? process.env.GH_TOKEN || process.env.GITHUB_TOKEN || undefined : restToken;
     if (!hasGh && !restToken && !input.fetchImpl) {
       return yield* Effect.fail(providerNotConfigured("GitHub", "Run `gh auth login` or set GITHUB_TOKEN/GH_TOKEN, then retry."));
     }
@@ -84,7 +86,7 @@ export function evidenceProviderEffect(input: EvidenceOptions & LiveLayerOptions
       : getRestProvider(input, restToken);
 
     const { cache, quota } = yield* Effect.mapError(
-      Layer.build(sqliteLayer(input, restToken)).pipe(Effect.map((context) => Context.get(context, SqliteServices))),
+      Layer.build(sqliteLayer(input, quotaToken)).pipe(Effect.map((context) => Context.get(context, SqliteServices))),
       () => new ResearchError("incomplete_results", "The SQLite evidence cache could not be opened.", { recoverable: false }),
     );
     const deadline: RunDeadline = {};
@@ -92,7 +94,7 @@ export function evidenceProviderEffect(input: EvidenceOptions & LiveLayerOptions
       ? new GhGitHubEvidenceProvider({ runner, cache, quota, quotaWait: { deadline, signal }, metadataTtlMs: 0 })
       : getRestProvider(input, restToken, quota, deadline);
     const { CachedEvidenceProvider } = yield* asEffect(() => import("../adapters/sqlite-store/index.js"));
-    const cached = new CachedEvidenceProvider(provider, cache, quota, { metadataTtlMs: 0 });
+    const cached = new CachedEvidenceProvider(provider, cache, quota, { metadataTtlMs: 0, signal });
     attachRunDeadline(cached, deadline);
     return cached;
   });

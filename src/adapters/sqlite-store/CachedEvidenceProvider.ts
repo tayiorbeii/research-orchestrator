@@ -6,13 +6,13 @@ import type { EvidenceProvider, FileEvidence, FileReadRequest, RepoRef, RepoSear
 import type { QuotaResource } from "../../core/ports/QuotaCoordinator.js";
 import {
   collectRepoAliases,
-  inferRepoVisibility,
   isCachedVisibilityResult,
   markCachedVisibilityResult,
   markObservedRepoVisibility,
+  readLiveRepoVisibility,
   readObservedRepoVisibility,
+  rethrowVisibilityAbort,
   VERIFY_REPO_VISIBILITY_LIVE,
-  type LiveVisibilityVerifiableProvider,
   type ObservedRepoVisibility,
 } from "../../core/ports/ResearchRuntime.js";
 import type { SearchProbe } from "../../schemas/index.js";
@@ -25,6 +25,7 @@ export interface CachedEvidenceProviderOptions {
   readonly ttlMs?: number;
   readonly metadataTtlMs?: number;
   readonly maxWaitMs?: number;
+  readonly signal?: AbortSignal;
   /** Supply known visibility when the provider's normalized responses omit it. */
   readonly repoIsPrivate?: (repo: string) => boolean | undefined;
 }
@@ -119,31 +120,16 @@ export class CachedEvidenceProvider implements EvidenceProvider {
     return this.cacheRepoRead("getRepoMetadata", input, () => this.provider.getRepoMetadata(input), () => true, this.metadataTtlMs);
   }
 
-  async [VERIFY_REPO_VISIBILITY_LIVE](repo: string): Promise<ObservedRepoVisibility> {
+  async [VERIFY_REPO_VISIBILITY_LIVE](repo: string, signal = this.options.signal): Promise<ObservedRepoVisibility> {
+    signal?.throwIfAborted();
     let observed: ObservedRepoVisibility;
     try {
-      const verifiable = this.provider as EvidenceProvider & LiveVisibilityVerifiableProvider;
-      observed = await this.call("core", async (): Promise<ObservedRepoVisibility> => {
-        if (typeof verifiable[VERIFY_REPO_VISIBILITY_LIVE] === "function") {
-          return verifiable[VERIFY_REPO_VISIBILITY_LIVE](repo);
-        }
-        const meta = await this.provider.getRepoMetadata({ repo });
-        if (isCachedVisibilityResult(meta)) {
-          return {
-            repo,
-            ...(meta.repo ? { canonicalRepo: meta.repo } : {}),
-            visibility: "unknown",
-          };
-        }
-        return {
-          repo,
-          ...(meta.repo ? { canonicalRepo: meta.repo } : {}),
-          visibility: inferRepoVisibility(meta),
-        };
-      });
-    } catch {
+      observed = await this.call("core", () => readLiveRepoVisibility(this.provider, repo, signal), 1, signal);
+    } catch (error) {
+      rethrowVisibilityAbort(error, signal);
       observed = { repo, visibility: "unknown" };
     }
+    signal?.throwIfAborted();
     this.linkAlias(repo, observed.canonicalRepo);
     if (observed.visibility === "private" || observed.visibility === "internal") {
       this.setRepoVisibility(repo, "private");
@@ -198,7 +184,9 @@ export class CachedEvidenceProvider implements EvidenceProvider {
     let result: FileEvidence;
     try {
       result = await this.call("core", () => this.provider.getFile(input));
+      this.options.signal?.throwIfAborted();
     } catch (error) {
+      rethrowVisibilityAbort(error, this.options.signal);
       const observed = readObservedRepoVisibility(error);
       if (observed) {
         this.linkAlias(input.repo, observed.canonicalRepo);
@@ -422,7 +410,9 @@ export class CachedEvidenceProvider implements EvidenceProvider {
     let value: T;
     try {
       value = await this.call("core", run);
+      this.options.signal?.throwIfAborted();
     } catch (error) {
+      rethrowVisibilityAbort(error, this.options.signal);
       if (operation === "getRepoMetadata") {
         this.downgradeToUnknown(input.repo);
         await this.clearRepoCacheAliases(input.repo);
@@ -472,7 +462,8 @@ export class CachedEvidenceProvider implements EvidenceProvider {
     return currentValue;
   }
 
-  private async call<T>(resource: QuotaResource, run: () => Promise<T>, units = 1): Promise<T> {
+  private async call<T>(resource: QuotaResource, run: () => Promise<T>, units = 1, signal = this.options.signal): Promise<T> {
+    signal?.throwIfAborted();
     const underlyingQuota = (this.provider as { readonly quotaCoordinator?: unknown }).quotaCoordinator;
     if (underlyingQuota === this.quota) {
       return run();
@@ -485,9 +476,11 @@ export class CachedEvidenceProvider implements EvidenceProvider {
       if (readyAt > maxWaitUntil || (deadlineAt !== undefined && readyAt >= deadlineAt)) {
         throw new ResearchError("rate_limited", `Provider quota unavailable for ${resource} (${attempt.reason}).`);
       }
-      await sleep(attempt.waitMs);
+      await sleep(attempt.waitMs, undefined, { signal });
+      signal?.throwIfAborted();
       attempt = await Effect.runPromise(this.quota.tryReserveWithWait(resource, units));
     }
+    signal?.throwIfAborted();
     try {
       return await run();
     } catch (error) {

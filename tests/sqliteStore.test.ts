@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { Effect, Layer } from "effect";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MockEvidenceProvider } from "../src/adapters/MockEvidenceProvider.js";
+import { FileResearchCache } from "../src/cache/FileResearchCache.js";
 import {
   CachedEvidenceProvider,
   hashSearchCacheKey,
@@ -17,9 +18,12 @@ import {
   type ResearchDb,
 } from "../src/adapters/sqlite-store/index.js";
 import { ResearchError } from "../src/core/errors.js";
+import { draftBriefFromGoal } from "../src/core/brief/draftBriefFromGoal.js";
+import { executeBrief } from "../src/core/brief/executeBrief.js";
 import { CacheStorePort } from "../src/core/ports/CacheStore.js";
 import { QuotaCoordinatorPort } from "../src/core/ports/QuotaCoordinator.js";
-import { markCachedVisibilityResult, readObservedRepoVisibility, trackRepoVisibility } from "../src/core/ports/ResearchRuntime.js";
+import { findImplementations } from "../src/core/contracts/findImplementations.js";
+import { markCachedVisibilityResult, readObservedRepoVisibility, trackRepoVisibility, VERIFY_REPO_VISIBILITY_LIVE } from "../src/core/ports/ResearchRuntime.js";
 import type { SearchProbe } from "../src/schemas/index.js";
 
 const repo = "example/source";
@@ -55,6 +59,52 @@ beforeEach(() => {
 afterEach(() => {
   handle.close();
   rmSync(root, { recursive: true, force: true });
+});
+
+it("preserves shared blobs and drains only the in-flight visibility checks when a find is aborted", async () => {
+  const controller = new AbortController();
+  const firstBatch = Promise.withResolvers<void>();
+  const firstCheck = Promise.withResolvers<void>();
+  const remainingChecks = Promise.withResolvers<void>();
+  const repos = [repo, ...Array.from({ length: 5 }, (_, index) => `example/repo-${index}`)];
+  const runs = new FileResearchCache(root);
+  const input = { goal: "Find examples of a package declaration.", noCache: true };
+  const inner = mockProvider();
+  const baseline = await executeBrief(draftBriefFromGoal(input.goal), { provider: inner, deterministic: true });
+  run(cache.putPublicBlob({ repo, sha, bytes: Buffer.from("public source") }));
+  const verify = vi.fn(async (name: string) => {
+    if (verify.mock.calls.length === 4) firstBatch.resolve();
+    if (name === repo) await firstCheck.promise;
+    else if (repos.indexOf(name) < 4) await remainingChecks.promise;
+    controller.signal.throwIfAborted();
+    return { repo: name, visibility: "public" as const };
+  });
+  const provider = new CachedEvidenceProvider(Object.assign(inner, {
+    getRepoMetadata: async ({ repo: name }: { repo: string }) => ({ repo: name, owner: "example", name: name.split("/")[1]!, visibility: "public" as const }),
+    [VERIFY_REPO_VISIBILITY_LIVE]: verify,
+  }), cache, quota);
+  const pending = findImplementations({ ...input, mode: "github" }, {
+    provider, runs, signal: controller.signal,
+    executeBrief: async (_brief, deps) => {
+      for (const name of repos) await deps.provider.getRepoMetadata({ repo: name });
+      return { ...baseline, selectedRepos: repos };
+    },
+  });
+  const outcome = pending.catch((error: unknown) => error);
+  try {
+    expect(await Promise.race([firstBatch.promise.then(() => "in flight"), outcome])).toBe("in flight");
+    controller.abort(new Error("find cancelled"));
+    firstCheck.resolve();
+    const tick = new Promise((resolve) => setImmediate(() => resolve("still draining")));
+    expect(await Promise.race([outcome, tick])).toBe("still draining");
+  } finally {
+    firstCheck.resolve();
+    remainingChecks.resolve();
+    await outcome;
+  }
+  expect(await outcome).toBe(controller.signal.reason);
+  expect(run(cache.getPublicBlob(repo, sha))).toBeDefined();
+  expect(verify.mock.calls.map(([name]) => name)).toEqual(repos.slice(0, 4));
 });
 
 describe("SQLite store", () => {

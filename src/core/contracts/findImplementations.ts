@@ -128,8 +128,7 @@ export async function findImplementations(parsed: FindImplementationsInput, deps
       if (state === "public") publicBefore.add(key);
     }
     const reposToVerify = collectPublicReposForReverification(run, evidence, visibility);
-    await mapWithConcurrency(reposToVerify, 4, (repo) => verifyLiveRepoVisibility(provider, repo));
-    signal?.throwIfAborted();
+    await mapWithConcurrency(reposToVerify, 4, (repo) => verifyLiveRepoVisibility(provider, repo, signal), signal);
     const downgradedRepos = new Set<string>();
     for (const key of publicBefore) {
       if (visibility.get(key) !== "public") downgradedRepos.add(key);
@@ -249,19 +248,22 @@ async function mapWithConcurrency<T>(
   items: readonly T[],
   concurrency: number,
   worker: (item: T) => Promise<unknown>,
+  signal?: AbortSignal,
 ): Promise<void> {
-  if (items.length === 0) return;
   let nextIndex = 0;
   const workerCount = Math.min(concurrency, items.length);
-  await Promise.all(
+  const settled = await Promise.allSettled(
     Array.from({ length: workerCount }, async () => {
-      while (nextIndex < items.length) {
+      while (nextIndex < items.length && !signal?.aborted) {
         const current = items[nextIndex]!;
         nextIndex += 1;
         await worker(current);
       }
     }),
   );
+  signal?.throwIfAborted();
+  const failure = settled.find((result) => result.status === "rejected");
+  if (failure) throw failure.reason;
 }
 
 function withLegacyTerms(brief: import("../../schemas/researchBrief.js").ResearchBrief, terms: string[]) {

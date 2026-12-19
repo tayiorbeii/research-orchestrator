@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
@@ -105,6 +105,45 @@ it("shares the REST quota scope when the same selected credential has a differen
     expect(await scope("fixture-fallback")).toBe(await scope());
   } finally {
     vi.unstubAllEnvs();
+  }
+});
+
+it("shares quota across gh and REST for the same token and isolates distinct gh tokens", async () => {
+  const bin = mkdtempSync(join(tmpdir(), "research-gh-scope-"));
+  writeFileSync(join(bin, "gh"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  const fetchImpl = async () => Response.json({});
+  async function scope(mode: "gh" | "github") {
+    const managed = await resolveManagedEvidenceProvider({ mode, ...(mode === "github" ? { fetchImpl } : {}) });
+    try {
+      return (managed.provider as CachedEvidenceProvider).quotaCoordinator.authScopeHash;
+    } finally {
+      await managed.close();
+    }
+  }
+  try {
+    vi.stubEnv("PATH", bin);
+    vi.stubEnv("GITHUB_TOKEN", "fixture-fallback");
+    vi.stubEnv("GH_TOKEN", "fixture-first");
+    const first = await scope("gh");
+    vi.stubEnv("GH_TOKEN", "fixture-second");
+    const second = await scope("gh");
+    expect(first).not.toBe(second);
+
+    vi.stubEnv("GITHUB_TOKEN", undefined);
+    expect(await scope("github")).toBe(second);
+    vi.stubEnv("GH_TOKEN", undefined);
+    vi.stubEnv("GITHUB_TOKEN", "fixture-first");
+    expect(await scope("gh")).toBe(first);
+    expect(await scope("github")).toBe(first);
+    vi.stubEnv("GITHUB_TOKEN", undefined);
+    const storedAccount = await scope("gh");
+    expect(storedAccount).not.toBe(first);
+    vi.stubEnv("GH_TOKEN", "");
+    vi.stubEnv("GITHUB_TOKEN", "");
+    expect(await scope("gh")).toBe(storedAccount);
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(bin, { recursive: true, force: true });
   }
 });
 

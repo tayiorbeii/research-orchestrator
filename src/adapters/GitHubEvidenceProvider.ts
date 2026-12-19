@@ -30,6 +30,7 @@ import {
   inferRepoVisibility,
   markObservedRepoVisibility,
   VERIFY_REPO_VISIBILITY_LIVE,
+  rethrowVisibilityAbort,
   type ObservedRepoVisibility,
   type RepoVisibilityState,
 } from "../core/ports/ResearchRuntime.js";
@@ -374,6 +375,7 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
       this.assertConfigured();
       const endpoint = repositoryPath(repo);
       const raw = await this.sendRaw(endpoint, { resource: "core" });
+      this.quotaWait?.signal?.throwIfAborted();
       if (raw.status !== 200) {
         return { repo, visibility: "unknown" };
       }
@@ -393,7 +395,8 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
         ...(canonicalRepo ? { canonicalRepo } : {}),
         visibility,
       };
-    } catch {
+    } catch (error) {
+      rethrowVisibilityAbort(error, this.quotaWait?.signal);
       return {
         repo,
         ...(canonicalRepo ? { canonicalRepo } : {}),

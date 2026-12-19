@@ -56,13 +56,76 @@ it("rejects an overslept quota wait before retrying the reservation", async () =
   expect(f.tryReserveWithWait).toHaveBeenCalledTimes(1);
 });
 
+it("skips the reservation when the deadline has already elapsed", async () => {
+  const f = fixture(1_000);
+  await expect(reserveWithWait(f.quota, "code_search", 1, f.options))
+    .rejects.toMatchObject({ code: "rate_limited" });
+  expect(f.tryReserveWithWait).not.toHaveBeenCalled();
+});
+
+it.each(["REST", "gh"] as const)("keeps a late %s grant accounted for without sending a request", async (transport) => {
+  const f = fixture(1_100);
+  let now = 1_000;
+  const release = vi.fn(() => Effect.void);
+  const reservation = { ...f.reservation, release };
+  const tryReserveWithWait = () => Effect.sync(() => {
+    now = 1_100;
+    return { allowed: true as const, waitMs: 0 as const, reservation };
+  });
+  const quota = { ...f.quota, tryReserveWithWait: transport === "gh" ? tryReserveWithWait : undefined,
+    reserve: () => Effect.map(tryReserveWithWait(), (attempt) => attempt.reservation) };
+  const quotaWait = { ...f.options, now: () => now };
+  const run = vi.fn(async () => ({ stdout: Buffer.from("HTTP/2 200\r\nContent-Type: application/json\r\n\r\n{}"), exitCode: 0 }));
+  const fetchImpl = vi.fn(async () => Response.json({}));
+  const pending = transport === "gh"
+    ? new GhApi({ quota, quotaWait, runner: { run } }).request("search/code", [], "code_search")
+    : new GitHubEvidenceProvider({ quota, quotaWait, fetchImpl }).checkAuth();
+  await expect(pending).rejects.toMatchObject({ code: "rate_limited" });
+  expect(release).not.toHaveBeenCalled();
+  expect(fetchImpl).not.toHaveBeenCalled();
+  expect(run).not.toHaveBeenCalled();
+});
+
+it("passes cancellation to the custom sleeper so it can clear its timer", async () => {
+  const f = fixture(1_201);
+  const controller = new AbortController();
+  const entered = Promise.withResolvers<void>();
+  const cleared = vi.fn();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const sleep = vi.fn((ms: number, signal?: AbortSignal) => new Promise<void>((resolve, reject) => {
+    timer = setTimeout(resolve, ms);
+    signal?.addEventListener("abort", () => {
+      clearTimeout(timer);
+      cleared();
+      reject(signal.reason);
+    }, { once: true });
+    entered.resolve();
+  }));
+  try {
+    const pending = reserveWithWait(f.quota, "code_search", 1, { ...f.options, sleep, signal: controller.signal });
+    await entered.promise;
+    controller.abort();
+    await expect(pending).rejects.toBe(controller.signal.reason);
+    expect(cleared).toHaveBeenCalledOnce();
+    expect(sleep).toHaveBeenCalledWith(f.waitMs, controller.signal);
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
 it.each(["REST", "gh"] as const)("aborts a waiting %s search without starting a request", async (transport) => {
   const f = fixture(1_201);
   const controller = new AbortController();
   const entered = Promise.withResolvers<void>();
   const quotaWait = {
     ...f.options, signal: controller.signal,
-    sleep: (ms: number) => { entered.resolve(); return f.sleep(ms).then(() => new Promise<void>(() => {})); },
+    sleep: async (ms: number, signal?: AbortSignal) => {
+      await f.sleep(ms);
+      await new Promise<void>((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+        entered.resolve();
+      });
+    },
   };
   const run = vi.fn(async () => ({ stdout: Buffer.from("HTTP/2 200\r\nContent-Type: application/json\r\n\r\n{}"), exitCode: 0 }));
   const fetchImpl = vi.fn(async () => Response.json({ items: [] }));

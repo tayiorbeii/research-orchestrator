@@ -8,6 +8,7 @@ import {
   markCachedVisibilityResult,
   markObservedRepoVisibility,
   VERIFY_REPO_VISIBILITY_LIVE,
+  rethrowVisibilityAbort,
   type ObservedRepoVisibility,
   type RepoVisibilityState,
 } from "../../core/ports/ResearchRuntime.js";
@@ -98,11 +99,13 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
   private readonly maxTreeRequests: number;
   private readonly mutableRefTtlMs: number;
   private readonly metadataTtlMs: number;
+  private readonly runSignal?: AbortSignal;
   private readonly metadata = new Map<string, TimedMemo<RepoMetadata>>();
   private readonly revisions = new Map<string, TimedMemo<RevisionResolution>>();
 
   constructor(config: GhGitHubEvidenceProviderConfig = {}) {
     this.api = new GhApi(config);
+    this.runSignal = config.quotaWait?.signal;
     this.pullRequests = new GhPullRequests(this.api);
     const budget = config.maxTreeRequests ?? 25;
     if (!Number.isSafeInteger(budget) || budget < 1) throw new Error("maxTreeRequests must be a positive integer.");
@@ -204,6 +207,7 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
     let canonicalRepo: string | undefined;
     try {
       const frame = await this.api.request(repositoryPath(repo));
+      this.runSignal?.throwIfAborted();
       if (frame.status !== 200) {
         this.clearRepoMemos(repo);
         return { repo, visibility: "unknown" };
@@ -223,7 +227,8 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
         ...(canonicalRepo ? { canonicalRepo } : {}),
         visibility,
       };
-    } catch {
+    } catch (error) {
+      rethrowVisibilityAbort(error, this.runSignal);
       this.clearRepoMemos(repo, canonicalRepo);
       return {
         repo,

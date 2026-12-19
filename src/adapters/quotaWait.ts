@@ -10,7 +10,7 @@ export interface RunDeadline {
 export interface QuotaWaitOptions {
   deadline?: RunDeadline;
   now?: () => number;
-  sleep?: (ms: number) => Promise<void>;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   signal?: AbortSignal;
 }
 
@@ -34,16 +34,27 @@ export async function reserveWithWait(
   const { signal } = opts;
   signal?.throwIfAborted();
   const deadlineAt = opts.deadline?.deadlineAt;
+  const now = opts.now ?? Date.now;
+  // SQLite can block past the deadline. Keep any grant received that late counted conservatively.
+  const checkDeadline = () => {
+    if (deadlineAt !== undefined && now() >= deadlineAt) {
+      throw new ResearchError("rate_limited", `GitHub quota wait for ${resource} reached the run deadline.`);
+    }
+  };
   if (deadlineAt === undefined || !quota.tryReserveWithWait) {
+    checkDeadline();
     const reservation = await Effect.runPromise(quota.reserve(resource, units));
+    checkDeadline();
     if (reservation) return reservation;
     if (refusalError) throw refusalError(await Effect.runPromise(quota.snapshot(resource)));
     throw new ResearchError("rate_limited", `Provider quota unavailable for ${resource}.`);
   }
 
-  const now = opts.now ?? Date.now;
   for (;;) {
+    signal?.throwIfAborted();
+    checkDeadline();
     const attempt = await Effect.runPromise(quota.tryReserveWithWait(resource, units));
+    checkDeadline();
     if (attempt.allowed) return attempt.reservation;
     if (!(now() + attempt.waitMs < deadlineAt)) {
       throw new ResearchError(
@@ -56,14 +67,10 @@ export async function reserveWithWait(
     } else {
       await setTimeout(attempt.waitMs, undefined, { signal });
     }
-    signal?.throwIfAborted();
-    if (now() >= deadlineAt) {
-      throw new ResearchError("rate_limited", `GitHub quota wait for ${resource} reached the run deadline.`);
-    }
   }
 }
 
-function sleepWithSignal(sleep: (ms: number) => Promise<void>, ms: number, signal?: AbortSignal): Promise<void> {
+function sleepWithSignal(sleep: NonNullable<QuotaWaitOptions["sleep"]>, ms: number, signal?: AbortSignal): Promise<void> {
   if (!signal) return sleep(ms);
   signal.throwIfAborted();
   return new Promise<void>((resolve, reject) => {
@@ -71,7 +78,7 @@ function sleepWithSignal(sleep: (ms: number) => Promise<void>, ms: number, signa
     signal.addEventListener("abort", abort, { once: true });
     Promise.resolve().then(() => {
       signal.throwIfAborted();
-      return sleep(ms);
+      return sleep(ms, signal);
     }).then(resolve, reject)
       .finally(() => signal.removeEventListener("abort", abort));
   });
