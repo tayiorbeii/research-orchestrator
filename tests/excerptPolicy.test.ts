@@ -112,7 +112,7 @@ describe("questions that share one large file", () => {
 });
 
 // Ported from upstream 869038a/f6e5d82 (origin/main) onto ProofTargets.
-describe("large-source evidence windows", () => {
+describe("source evidence windows", () => {
   const path = "src/lifecycle.ts";
   const lifecycle: CandidateRepo = { repo: "org/lifecycle", owner: "org", name: "lifecycle", defaultBranch: "main", discoveredBy: [], matchedPaths: [path], candidateSignals: [] };
 
@@ -132,6 +132,30 @@ describe("large-source evidence windows", () => {
       target: { kind: "quotation", path, signals, claimScope: "implemented" },
     }, observations).status;
   }
+
+  it("cites both the Windows and POSIX calls in distinct windows of one small file", async () => {
+    const lines = Array<string>(82).fill("// source");
+    lines[28] = "exec('taskkill /pid ' + pid);";
+    lines[81] = "process.kill(pid, signal);";
+    const { anchors, observations } = await collect(lines, ["taskkill", "process.kill"]);
+    expect(anchors.map((anchor) => anchor.startLine)).toEqual([29, 82]);
+    for (const [signal, line] of [["taskkill", 29], ["process.kill", 82]] as const) {
+      const result = claimAssessorRegistry.exact_source_quotation!({
+        claimId: signal, questionId: "lifecycle", subject: { repo: lifecycle.repo }, assertion: signal,
+        target: { kind: "quotation", path, signals: [signal], claimScope: "implemented" },
+      }, observations);
+      expect(result.status).toBe("supported");
+      expect(observations.find((observation) => observation.id === result.requiredObservationIds[0])?.anchor?.startLine).toBe(line);
+    }
+  });
+
+  it("keeps taskkill unsupported when only the POSIX call is present", async () => {
+    const lines = Array<string>(82).fill("// source");
+    lines[81] = "process.kill(pid, signal);";
+    const { observations } = await collect(lines, ["taskkill", "process.kill"]);
+    expect(supports(["process.kill"], observations)).toBe("supported");
+    expect(supports(["taskkill"], observations)).toBe("unsupported");
+  });
 
   it("preserves independent facts far apart in one file with exact ranges and hashes", async () => {
     const lines = Array.from({ length: 1800 }, (_, index) => `// filler ${index} ${"x".repeat(30)}`);

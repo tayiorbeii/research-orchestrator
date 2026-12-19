@@ -150,6 +150,13 @@ describe("quotation signals near the cited anchor", () => {
     expect(assess(quotation("index.js", ["taskkill /pid"]), [source]).status).toBe("supported");
   });
 
+  it("rejects anchors that extend past the actual excerpt", () => {
+    const source = anchoredObservation("index.js", 82, processLines);
+    const overlong = { ...source, excerpt: source.excerpt!.split("\n").slice(0, 63).join("\n"),
+      anchor: { ...source.anchor!, endLine: 83 } };
+    expect(assess(quotation("index.js", ["process.kill"]), [overlong]).status).toBe("unsupported");
+  });
+
   it("rejects a required signal 40 lines from the citation even when the signals also co-occur there", () => {
     const source = anchoredObservation("index.js", 30, {
       30: "function run() {",
