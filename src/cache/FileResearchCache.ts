@@ -1,5 +1,6 @@
 import { decodeSync } from "../schemas/schemaHelpers.js";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { resolveCacheDir } from "./cacheDir.js";
 import { join } from "node:path";
 import type { ResearchRun } from "../schemas/index.js";
 import { ResearchRunSchema, ResearchRunV2Schema, detectRunVersion } from "../schemas/index.js";
@@ -133,7 +134,7 @@ export function migrateLegacyCachedRun(raw: unknown): unknown {
 /**
  * File-based research-run cache (docs/01_architecture.md §9).
  *
- * .research-cache/
+ * <cache-dir>/
  *   runs/<run-id>.json
  *   repos/owner__repo.json
  *   features/<feature-key>.json
@@ -143,7 +144,7 @@ export function migrateLegacyCachedRun(raw: unknown): unknown {
  */
 export class FileResearchCache {
   constructor(
-    private readonly rootDir: string = ".research-cache",
+    private readonly rootDir: string = resolveCacheDir(),
     private readonly options: { persistPrivateEvidence?: boolean } = {},
   ) {}
 
@@ -165,7 +166,7 @@ export class FileResearchCache {
       evidenceOrigin: sanitizedRun.evidenceOrigin ?? "legacy_unvalidated" as const,
     };
     const dir = this.path("runs");
-    await mkdir(dir, { recursive: true });
+    await mkdir(dir, { recursive: true, mode: 0o700 });
     const file = join(dir, `${sanitize(run.id)}.json`);
     await writeFile(file, JSON.stringify(redactResearchRun(versionedRun as ResearchRun), null, 2), "utf8");
     await this.indexFeature(versionedRun);
@@ -257,7 +258,7 @@ export class FileResearchCache {
       return "";
     }
     const dir = this.path("repos");
-    await mkdir(dir, { recursive: true });
+    await mkdir(dir, { recursive: true, mode: 0o700 });
     const file = join(dir, `${sanitize(repo.replace("/", "__"))}.json`);
     await writeFile(file, JSON.stringify(redactObject(notes), null, 2), "utf8");
     return file;
@@ -277,7 +278,7 @@ export class FileResearchCache {
 
   private async indexFeature(run: ResearchRun): Promise<void> {
     const dir = this.path("features");
-    await mkdir(dir, { recursive: true });
+    await mkdir(dir, { recursive: true, mode: 0o700 });
     const file = join(dir, `${sanitize(run.featureSpec.featureKey)}.json`);
     let existing: { runs: string[] } = { runs: [] };
     try {

@@ -26,7 +26,10 @@ export const findCapability = implement(defineContract("research.find", {
   const runtime = yield* ResearchRuntimePort;
   const injected = yield* EvidenceProviderPort;
   const provider = injected ?? (yield* runtime.evidence(input).pipe(Effect.mapError(capabilityFailure)));
-  return yield* attempt(() => findImplementations(input, { provider, runs: runtime.runs, noCache: runtime.noCache, onBudgets: runtime.onBudgets })).pipe(Effect.map(jsonOutput));
+  return yield* attempt(() => findImplementations(input, {
+    provider, runs: runtime.runs, noCache: runtime.noCache, onBudgets: runtime.onBudgets,
+    ...runtime.findQuota?.(provider),
+  })).pipe(Effect.map(jsonOutput));
 }).pipe(Effect.scoped));
 
 export const artifactsCapability = implement(defineContract("research.artifacts", {

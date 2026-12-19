@@ -1,6 +1,6 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
@@ -85,4 +85,34 @@ it("coordinates 24 reservations across two OS processes without exceeding 10 cod
     await Promise.allSettled(children.map((child) => child.done));
     rmSync(root, { recursive: true, force: true });
   }
+}, 15_000);
+
+it("uses one quota window when processes open the default cache from different directories", () => {
+  const root = process.env.RESEARCH_ORCHESTRATOR_CACHE_DIR!;
+  const firstCwd = mkdtempSync(join(root, "cwd-first-"));
+  const secondCwd = mkdtempSync(join(root, "cwd-second-"));
+  const layers = new URL("../src/surfaces/layers.ts", import.meta.url).href;
+  const quotaPort = new URL("../src/core/ports/QuotaCoordinator.ts", import.meta.url).href;
+  const script = `
+    import { Effect } from "effect";
+    import { sqliteLayer } from ${JSON.stringify(layers)};
+    import { QuotaCoordinatorPort } from ${JSON.stringify(quotaPort)};
+    process.chdir(process.argv[1]);
+    const units = Number(process.argv[2]);
+    const result = await Effect.runPromise(Effect.gen(function* () {
+      const quota = yield* QuotaCoordinatorPort;
+      const reservation = yield* quota.reserve("code_search", units);
+      const { remaining } = yield* quota.snapshot("code_search");
+      return { reserved: Boolean(reservation), remaining };
+    }).pipe(Effect.provide(sqliteLayer())));
+    process.stdout.write(JSON.stringify(result));
+  `;
+  const reserve = (cwd: string, units: number) => JSON.parse(execFileSync(process.execPath, [
+    "--import", "tsx", "--input-type=module", "--eval", script, cwd, String(units),
+  ], { encoding: "utf8", env: { ...process.env, GITHUB_TOKEN: "", GH_TOKEN: "" }, timeout: 10_000 }));
+
+  expect(reserve(firstCwd, 6)).toEqual({ reserved: true, remaining: 4 });
+  expect(reserve(secondCwd, 5)).toEqual({ reserved: false, remaining: 4 });
+  expect(existsSync(join(root, "store.sqlite"))).toBe(true);
+  for (const cwd of [firstCwd, secondCwd]) expect(existsSync(join(cwd, ".research-cache"))).toBe(false);
 }, 15_000);

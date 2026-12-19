@@ -310,7 +310,7 @@ describe("legacy cache compatibility & default github mode", () => {
     tempDirs.push(dir);
     const cliResult = await spawnCli(
       ["find", "--goal", "TypeScript Schema.Struct from effect", "--out", join(dir, "out"), "--no-cache"],
-      { env: { PATH: "", GITHUB_TOKEN: "", GH_TOKEN: "" } },
+      { env: { PATH: "", GITHUB_TOKEN: "", GH_TOKEN: "", RESEARCH_ORCHESTRATOR_CACHE_DIR: process.env.RESEARCH_ORCHESTRATOR_CACHE_DIR } },
     );
     expect(cliResult.code).toBe(1);
     expect(cliResult.stderr).toContain("error [provider_not_configured]");
@@ -509,7 +509,7 @@ process.exit(0);
     // 3. CLI `find --resume` exits non-zero and issues zero provider/HTTP requests.
     const cliRes = await spawnCli(
       ["find", "--brief", briefPath, "--resume", runId, "--out", join(root, "resumed"), "--mode", "github", "--cache-dir", cacheDir],
-      { env: { PATH: `${binDir}:${process.env.PATH ?? ""}`, GITHUB_TOKEN: "", GH_TOKEN: "" } },
+      { env: { PATH: `${binDir}:${process.env.PATH ?? ""}`, GITHUB_TOKEN: "", GH_TOKEN: "", RESEARCH_ORCHESTRATOR_CACHE_DIR: process.env.RESEARCH_ORCHESTRATOR_CACHE_DIR } },
     );
     expect(cliRes.code).toBe(1);
     expect(cliRes.stderr).toContain("error [invalid_resume]");

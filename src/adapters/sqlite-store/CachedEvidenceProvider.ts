@@ -16,6 +16,7 @@ import {
   type ObservedRepoVisibility,
 } from "../../core/ports/ResearchRuntime.js";
 import type { SearchProbe } from "../../schemas/index.js";
+import { runDeadlineOf } from "../quotaWait.js";
 import { isImmutableSha, redactCacheText, searchQueryRedactor } from "./privacy.js";
 import { hashSearchCacheKey, type SqliteCacheStore } from "./SqliteCacheStore.js";
 import type { SqliteQuotaCoordinator } from "./SqliteQuotaCoordinator.js";
@@ -24,8 +25,6 @@ export interface CachedEvidenceProviderOptions {
   readonly ttlMs?: number;
   readonly metadataTtlMs?: number;
   readonly maxWaitMs?: number;
-  /** Delegate quota checks to an underlying provider using the same coordinator. */
-  readonly delegateQuota?: boolean;
   /** Supply known visibility when the provider's normalized responses omit it. */
   readonly repoIsPrivate?: (repo: string) => boolean | undefined;
 }
@@ -95,6 +94,10 @@ export class CachedEvidenceProvider implements EvidenceProvider {
     const searchPullRequests = provider.searchPullRequests?.bind(provider);
     if (searchPullRequests) this.searchPullRequests = (input) => this.call("search", () => searchPullRequests(input));
     this.cloneRepo = provider.cloneRepo?.bind(provider);
+  }
+
+  get quotaCoordinator(): SqliteQuotaCoordinator {
+    return this.quota;
   }
 
   searchCapabilities() {
@@ -471,13 +474,15 @@ export class CachedEvidenceProvider implements EvidenceProvider {
 
   private async call<T>(resource: QuotaResource, run: () => Promise<T>, units = 1): Promise<T> {
     const underlyingQuota = (this.provider as { readonly quotaCoordinator?: unknown }).quotaCoordinator;
-    if (this.options.delegateQuota ?? underlyingQuota === this.quota) {
+    if (underlyingQuota === this.quota) {
       return run();
     }
-    const deadline = performance.now() + this.maxWaitMs;
+    const maxWaitUntil = Date.now() + this.maxWaitMs;
+    const deadlineAt = runDeadlineOf(this)?.deadlineAt;
     let attempt = await Effect.runPromise(this.quota.tryReserveWithWait(resource, units));
     while (!attempt.allowed) {
-      if (attempt.waitMs > deadline - performance.now()) {
+      const readyAt = Date.now() + attempt.waitMs;
+      if (readyAt > maxWaitUntil || (deadlineAt !== undefined && readyAt >= deadlineAt)) {
         throw new ResearchError("rate_limited", `Provider quota unavailable for ${resource} (${attempt.reason}).`);
       }
       await sleep(attempt.waitMs);

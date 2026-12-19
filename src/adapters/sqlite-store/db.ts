@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { Effect } from "effect";
 
 export interface ResearchDbOptions {
-  /** Project directory containing the default .research-cache directory. */
+  /** Base for relative database paths. Application callers pass an absolute dbPath. */
   readonly rootDir?: string;
   /** Absolute path or a path relative to rootDir. */
   readonly dbPath?: string;

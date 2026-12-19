@@ -120,12 +120,13 @@ describe("CLI status contract", () => {
   it("surfaces typed cache read errors through the CLI", async () => {
     const cwd = await mkdtemp(join(tmpdir(), "research-orchestrator-cli-cache-"));
     tempDirs.push(cwd);
-    await mkdir(join(cwd, ".research-cache", "runs"), { recursive: true });
-    await writeFile(join(cwd, ".research-cache", "runs", "broken-run.json"), "{broken", "utf8");
+    const runs = join(process.env.RESEARCH_ORCHESTRATOR_CACHE_DIR!, "runs");
+    await mkdir(runs, { recursive: true });
+    await writeFile(join(runs, "broken-run.json"), "{broken", "utf8");
     const corrupt = await runArtifactsCli("broken-run", cwd);
     expect(corrupt.code).toBe(1);
     expect(corrupt.stderr).toContain("error [corrupt_json]");
-
+    await expect(access(join(cwd, ".research-cache"))).rejects.toMatchObject({ code: "ENOENT" });
   });
 });
 
@@ -158,7 +159,7 @@ describe("CLI entry point", () => {
     const id = parent.stdout.match(/Research run (\S+)/)?.[1];
     expect(id).toBeTruthy();
     const result = spawnSync(process.execPath, [...args, "--resume", id!, "--mode", "github"], {
-      cwd, encoding: "utf8", env: { GITHUB_TOKEN: "fake" },
+      cwd, encoding: "utf8", env: { GITHUB_TOKEN: "fake", RESEARCH_ORCHESTRATOR_CACHE_DIR: process.env.RESEARCH_ORCHESTRATOR_CACHE_DIR },
     });
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("remove --resume and use a new --out directory");

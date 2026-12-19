@@ -4,6 +4,7 @@ import { providerNotConfigured, ResearchError } from "../../core/errors.js";
 import type { CacheStore } from "../../core/ports/CacheStore.js";
 import type { QuotaCoordinator, QuotaResource, RateLimitHeaderUpdate } from "../../core/ports/QuotaCoordinator.js";
 import { markCachedVisibilityResult } from "../../core/ports/ResearchRuntime.js";
+import { reserveWithWait, type QuotaWaitOptions } from "../quotaWait.js";
 import { createGhRunner, GhRunnerError, type GhCommandRunner } from "./ghRunner.js";
 import { decodeHttpBody, parseHttpFrame, type HttpFrame } from "./httpFrameParser.js";
 
@@ -11,6 +12,7 @@ export interface GhGitHubEvidenceProviderConfig {
   runner?: GhCommandRunner;
   cache?: CacheStore;
   quota?: QuotaCoordinator;
+  quotaWait?: QuotaWaitOptions;
   hostname?: string;
   maxTreeRequests?: number;
   secondaryCooldownMs?: number;
@@ -49,6 +51,7 @@ export class GhApi {
   private readonly runner: GhCommandRunner;
   private readonly cache?: CacheStore;
   private readonly quota?: QuotaCoordinator;
+  private readonly quotaWait?: QuotaWaitOptions;
   private readonly secondaryCooldownMs: number;
   private readonly now: () => Date;
 
@@ -60,6 +63,7 @@ export class GhApi {
     this.runner = config.runner ?? createGhRunner();
     this.cache = config.cache;
     this.quota = config.quota;
+    this.quotaWait = config.quotaWait;
     this.secondaryCooldownMs = config.secondaryCooldownMs ?? DEFAULT_SECONDARY_COOLDOWN_MS;
     this.now = config.now ?? (() => new Date());
   }
@@ -93,17 +97,12 @@ export class GhApi {
   }
 
   async request(endpoint: string, args: string[] = [], resource: QuotaResource = "core"): Promise<HttpFrame> {
-    const reservation = this.quota ? await Effect.runPromise(this.quota.reserve(resource, 1)) : undefined;
-    if (this.quota && !reservation) {
-      const snapshot = await Effect.runPromise(this.quota.snapshot(resource));
-      const cooldownUntil = "cooldownUntil" in snapshot && typeof (snapshot as { cooldownUntil?: unknown }).cooldownUntil === "number"
-        ? (snapshot as { cooldownUntil: number }).cooldownUntil
-        : undefined;
-      throw new GhRateLimitError({
+    const reservation = this.quota
+      ? await reserveWithWait(this.quota, resource, 1, this.quotaWait, (snapshot) => new GhRateLimitError({
         ...snapshot,
-        ...(cooldownUntil !== undefined ? { retryAfterMs: Math.max(0, cooldownUntil - this.nowMs()) } : {}),
-      });
-    }
+        ...(snapshot.cooldownUntil !== undefined ? { retryAfterMs: Math.max(0, snapshot.cooldownUntil - this.nowMs()) } : {}),
+      }))
+      : undefined;
     let result;
     try {
       result = await this.runner.run(["api", "--include", "--hostname", this.hostname, endpoint, ...args]);

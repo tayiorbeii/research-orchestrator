@@ -1,4 +1,5 @@
 import { Schema } from "effect";
+import { resolveCacheDir } from "../cache/cacheDir.js";
 import { capabilityFailure, sanitizeFailure, capabilityFailureSchema } from "../core/contracts/failure.js";
 import { redactLocalArtifactText } from "../core/redact.js";
 import { loadKitEnv } from "../kitEnv.js";
@@ -26,7 +27,7 @@ function extractSurfaceOptions(argv: string[]) {
       args.push(arg);
     }
   }
-  return { args, options };
+  return { args, options: { ...options, cacheDir: resolveCacheDir(options.cacheDir) } };
 }
 
 export async function runCli(argv: string[]): Promise<number> {
