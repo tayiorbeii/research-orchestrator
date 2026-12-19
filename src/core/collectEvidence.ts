@@ -292,7 +292,8 @@ export async function collectEvidence(
     }
     // One read can establish facts for several questions. Each hit cluster stays
     // its own observation (original line numbers, own hash); the densest leads.
-    const windows = compactLargeObservation(sourceObservation, anchors, lines, file.startLine ?? 1, isManifest);
+    const firstLine = file.startLine ?? 1;
+    const windows = observationWindows(sourceObservation, anchors, lines, firstLine, isManifest);
     Object.assign(sourceObservation, windows[0]);
     for (const window of windows.slice(1)) observations.push({ ...window, id: `obs_${candidate.owner}_${candidate.name}_${nextSequence()}` });
   }
@@ -356,7 +357,7 @@ const MAX_WINDOWS_PER_FILE = 6;
  * is an exact slice with its own line range and hash, so unrelated regions
  * cannot combine into code the file does not contain.
  */
-function compactLargeObservation(
+function observationWindows(
   source: SourceObservation,
   anchors: EvidenceAnchor[],
   lines: string[],
@@ -364,7 +365,9 @@ function compactLargeObservation(
   isManifest: boolean,
 ): SourceObservation[] {
   const text = source.excerpt;
-  if (text === undefined || text.length <= WHOLE_FILE_EXCERPT_BYTES || (isManifest && text.length <= WHOLE_MANIFEST_EXCERPT_BYTES)) return [source];
+  if (text === undefined) return [source];
+  const keepWhole = text.length <= (isManifest ? WHOLE_MANIFEST_EXCERPT_BYTES : WHOLE_FILE_EXCERPT_BYTES);
+  if (keepWhole && !source.anchor) return [source];
   const relevantAnchors = anchors.filter((anchor) => anchor.repo === source.repo && anchor.path === source.path);
   if (relevantAnchors.length === 0) {
     delete source.excerpt;
@@ -376,6 +379,9 @@ function compactLargeObservation(
   }
   const lastLine = firstLine + lines.length - 1;
   const window = QUOTATION_SIGNAL_WINDOW_LINES;
+  if (keepWhole) {
+    return [source, ...distinctAnchorWindows(source, relevantAnchors, lines, firstLine, firstLine, lastLine)];
+  }
   const hits = relevantAnchors
     .map((anchor) => ({ line: anchor.startLine ?? firstLine, signal: anchor.matchedSignal?.toLowerCase() ?? "" }))
     .sort((left, right) => left.line - right.line);
@@ -395,24 +401,57 @@ function compactLargeObservation(
   const kept = [ranked[0]!, ...ranked.slice(1).sort((left, right) => left.start - right.start)];
   const retainedAnchors = new Set<EvidenceAnchor>();
   const windows = kept.map(({ start, end }) => {
-    const excerpt = lines.slice(start - firstLine, end - firstLine + 1).join("\n");
     const inside = relevantAnchors.filter((anchor) => anchor.startLine !== undefined && anchor.startLine >= start && anchor.startLine <= end);
     for (const anchor of inside) retainedAnchors.add(anchor);
-    const cropped = start > firstLine || end < lastLine;
-    return {
-      ...source,
-      ...(cropped && source.readStatus === "complete" ? { readStatus: "partial" as const } : {}),
-      ...(cropped && !source.truncationNotice ? { truncationNotice: "Excerpt cropped around signal hits from a larger file." } : {}),
-      excerpt, startLine: start, endLine: end,
-      contentHash: createHash("sha256").update(excerpt).digest("hex"),
-      anchor: inside.at(-1),
-    };
+    return excerptWindow(source, lines, firstLine, start, end, inside.at(-1));
   });
+  const extraWindows = windows.flatMap((observation) =>
+    distinctAnchorWindows(observation, relevantAnchors, lines, firstLine, observation.startLine!, observation.endLine!));
   for (let index = anchors.length - 1; index >= 0; index -= 1) {
     const anchor = anchors[index]!;
     if (anchor.repo === source.repo && anchor.path === source.path && !retainedAnchors.has(anchor)) anchors.splice(index, 1);
   }
-  return windows;
+  return [...windows, ...extraWindows.slice(0, MAX_WINDOWS_PER_FILE - windows.length)];
+}
+
+function distinctAnchorWindows(
+  source: SourceObservation,
+  anchors: EvidenceAnchor[],
+  lines: string[],
+  firstLine: number,
+  start: number,
+  end: number,
+): SourceObservation[] {
+  if (source.anchor?.startLine === undefined) return [];
+  const cited = [source.anchor.startLine];
+  const observations: SourceObservation[] = [];
+  const radius = QUOTATION_SIGNAL_WINDOW_LINES;
+  // Keep the existing primary citation. Add a bounded excerpt for each
+  // additional citation whose signal window does not overlap those kept.
+  for (let index = anchors.length - 1; index >= 0; index -= 1) {
+    const anchor = anchors[index]!;
+    const line = anchor.startLine;
+    if (line === undefined || line < start || line > end ||
+        cited.some((previous) => Math.abs(previous - line) <= 2 * radius)) continue;
+    cited.push(line);
+    observations.push(excerptWindow(source, lines, firstLine, Math.max(start, line - radius), Math.min(end, line + radius), anchor));
+  }
+  return observations;
+}
+
+function excerptWindow(
+  source: SourceObservation, lines: string[], firstLine: number, start: number, end: number, anchor?: EvidenceAnchor,
+): SourceObservation {
+  const excerpt = lines.slice(start - firstLine, end - firstLine + 1).join("\n");
+  const cropped = start > firstLine || end < firstLine + lines.length - 1;
+  return {
+    ...source,
+    ...(cropped && source.readStatus === "complete" ? { readStatus: "partial" as const } : {}),
+    ...(cropped && !source.truncationNotice ? { truncationNotice: "Excerpt cropped around signal hits from a larger file." } : {}),
+    excerpt, startLine: start, endLine: end,
+    contentHash: createHash("sha256").update(excerpt).digest("hex"),
+    anchor,
+  };
 }
 
 function inferredReadStatus(file: Awaited<ReturnType<EvidenceProvider["getFile"]>>): SourceObservation["readStatus"] {

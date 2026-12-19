@@ -25,6 +25,17 @@ it("prefers XDG over the platform default", () => {
     .toBe(join(xdg, "research-orchestrator"));
 });
 
+it("skips relative OS cache paths and continues to the next default", () => {
+  expect(resolveCacheDir(undefined, { XDG_CACHE_HOME: "relative", LOCALAPPDATA: appdata }, "win32", home))
+    .toBe(join(appdata, "research-orchestrator"));
+  expect(resolveCacheDir(undefined, { XDG_CACHE_HOME: "relative", LOCALAPPDATA: "relative" }, "win32", home))
+    .toBe(join(home, ".cache", "research-orchestrator"));
+  expect(resolveCacheDir(undefined, { XDG_CACHE_HOME: "relative" }, "darwin", home))
+    .toBe(join(home, "Library", "Caches", "research-orchestrator"));
+  expect(resolveCacheDir(undefined, { ...env, RESEARCH_ORCHESTRATOR_CACHE_DIR: "relative" }, "darwin", home))
+    .toBe(resolve("relative"));
+});
+
 it.each([
   ["darwin", {}, join(home, "Library", "Caches", "research-orchestrator")],
   ["win32", { LOCALAPPDATA: appdata }, join(appdata, "research-orchestrator")],
@@ -41,7 +52,7 @@ it("falls back to a temporary directory when home is empty", () => {
 it("resolves the same absolute default from two working directories", () => {
   const moduleUrl = new URL("../src/cache/cacheDir.ts", import.meta.url).href;
   const script = `import { resolveCacheDir } from ${JSON.stringify(moduleUrl)};
-    process.stdout.write(resolveCacheDir(undefined, {}, "linux", process.argv[1]));`;
+    process.stdout.write(resolveCacheDir(undefined, { XDG_CACHE_HOME: "relative" }, "linux", process.argv[1]));`;
   const cwd1 = mkdtempSync(join(root, "first-"));
   const cwd2 = mkdtempSync(join(root, "second-"));
   for (const cwd of [cwd1, cwd2]) {

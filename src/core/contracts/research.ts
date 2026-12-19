@@ -25,11 +25,24 @@ export const findCapability = implement(defineContract("research.find", {
 }), (input) => Effect.gen(function* () {
   const runtime = yield* ResearchRuntimePort;
   const injected = yield* EvidenceProviderPort;
-  const provider = injected ?? (yield* runtime.evidence(input).pipe(Effect.mapError(capabilityFailure)));
-  return yield* attempt(() => findImplementations(input, {
-    provider, runs: runtime.runs, noCache: runtime.noCache, onBudgets: runtime.onBudgets,
-    ...runtime.findQuota?.(provider),
-  })).pipe(Effect.map(jsonOutput));
+  const cancellation = new AbortController();
+  const { signal } = cancellation;
+  const provider = injected ?? (yield* runtime.evidence({ ...input, signal }).pipe(Effect.mapError(capabilityFailure)));
+  let run: ReturnType<typeof findImplementations> | undefined;
+  return yield* attempt(() => {
+    run = findImplementations(input, {
+      provider, runs: runtime.runs, noCache: runtime.noCache, onBudgets: runtime.onBudgets, signal,
+      ...runtime.findQuota?.(provider),
+    });
+    return run;
+  }).pipe(
+    Effect.onInterrupt(() => Effect.promise(async () => {
+      cancellation.abort();
+      // Let the request release any unused reservation before SQLite closes.
+      await run?.catch(() => {});
+    })),
+    Effect.map(jsonOutput),
+  );
 }).pipe(Effect.scoped));
 
 export const artifactsCapability = implement(defineContract("research.artifacts", {

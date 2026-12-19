@@ -97,6 +97,7 @@ export function collectRepoAliases(
 export interface EvidenceOptions {
   mode?: "mock" | "github" | "gh";
   noCache?: boolean;
+  signal?: AbortSignal;
 }
 
 export interface FindQuotaHooks {

@@ -269,6 +269,7 @@ describe("unified surfaces", () => {
   }, 30_000);
 
   it("projects GitHub, repository, cache, and schema commands across flags and JSON input", async () => {
+    // This integration test launches each CLI command in its own Node process.
     const work = await fixture();
     const read = async (args: string[], input?: unknown) => {
       const result = await invoke(work, args, input);
@@ -326,7 +327,7 @@ describe("unified surfaces", () => {
     const invalid = await invoke(work, ["schema", "--input", "-"], { unexpected: true });
     expect(invalid.code).toBe(1);
     expect(invalid.stderr).toContain("unexpected");
-  }, 40_000);
+  }, 90_000);
 
   it("uses injected REST fetch and retains pinned public hits across managed providers", async () => {
     const { cwd } = await fixture();

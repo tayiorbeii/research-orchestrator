@@ -39,7 +39,7 @@ export function legacyTools(options: LiveLayerOptions = {}) {
     "Find, score, and optionally prove repositories that implement a requested feature. Defaults to github mode; pass mode:'mock' for deterministic offline fixtures or mode:'gh' to require the GitHub CLI.",
     findImplementationsBaseInputSchema,
     findImplementationsInputSchema,
-    (input) => findImplementations(input, {}, options),
+    (input, signal) => findImplementations(input, {}, { ...options, signal }),
   );
   register(
     tools,
@@ -103,7 +103,7 @@ export function legacyInputError(tool: RegisteredTool, input: unknown): string |
 }
 
 export async function callLegacyTool(tool: RegisteredTool, input: unknown, signal?: AbortSignal) {
-  if (tool.call) return tool.call(input);
+  if (tool.call) return tool.call(input, signal);
   if (!tool.handler) throw new Error(`Tool ${tool.definition.name} has no handler.`);
   try {
     const result = await tool.handler(input, signal);
@@ -122,7 +122,7 @@ export interface RegisteredTool {
   inputSchema?: Schema.ConstraintDecoder<unknown>;
   validate?: (input: unknown) => Promise<string | undefined>;
   handler?: (input: unknown, signal?: AbortSignal) => Promise<unknown>;
-  call?: (input: unknown) => Promise<{ isError?: boolean; content: Array<{ type: "text"; text: string }> }>;
+  call?: (input: unknown, signal?: AbortSignal) => Promise<{ isError?: boolean; content: Array<{ type: "text"; text: string }> }>;
 }
 
 function register(

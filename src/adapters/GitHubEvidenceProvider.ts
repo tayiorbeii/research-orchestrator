@@ -48,6 +48,10 @@ export interface GitHubEvidenceProviderConfig {
   now?: () => Date;
 }
 
+export function githubRestTokenFromEnv(env = process.env): string | undefined {
+  return env.GITHUB_TOKEN?.trim() || env.GH_TOKEN?.trim() || undefined;
+}
+
 const DEFAULT_SECONDARY_COOLDOWN_MS = 60_000;
 const MAX_FILE_BYTES = 100 * 1024 * 1024;
 const MAX_PR_FILES = 3_000;
@@ -90,8 +94,7 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
   constructor(config: GitHubEvidenceProviderConfig = {}) {
     this.token =
       config.token?.trim() ||
-      process.env.GITHUB_TOKEN?.trim() ||
-      process.env.GH_TOKEN?.trim() ||
+      githubRestTokenFromEnv() ||
       config.getGhToken?.();
     this.baseUrl = config.baseUrl ?? "https://api.github.com";
     this.fetchImpl = config.fetchImpl ?? fetch;
@@ -126,8 +129,11 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
     this.assertConfigured();
     const safePath = path.split("?")[0]!;
     const resource = options.resource ?? "core";
-    if (this.quota) {
-      await reserveWithWait(this.quota, resource, 1, this.quotaWait, ({ cooldownUntil }) => {
+    const runSignal = this.quotaWait?.signal;
+    const signal = options.signal && runSignal ? AbortSignal.any([options.signal, runSignal]) : options.signal ?? runSignal;
+    signal?.throwIfAborted();
+    const reservation = this.quota
+      ? await reserveWithWait(this.quota, resource, 1, { ...this.quotaWait, signal }, ({ cooldownUntil }) => {
         const retryAfterMs = cooldownUntil === undefined ? undefined : Math.max(0, cooldownUntil - this.now().getTime());
         return new ResearchError("rate_limited", `GitHub quota unavailable for ${safePath}.`, {
           recoverable: true,
@@ -135,10 +141,15 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
             ? `Retry after ${retryAfterMs} ms or wait for the rate-limit window.`
             : "Wait for the rate-limit window or use a token with more quota.",
         });
-      });
+      })
+      : undefined;
+    if (signal?.aborted) {
+      if (reservation) await Effect.runPromise(reservation.release());
+      signal.throwIfAborted();
     }
+    const requestTimeout = options.signal ?? AbortSignal.timeout(30_000);
     const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
-      signal: options.signal ?? AbortSignal.timeout(30_000),
+      signal: runSignal ? AbortSignal.any([runSignal, requestTimeout]) : requestTimeout,
       headers: {
         ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
         Accept: options.accept ?? "application/vnd.github+json",

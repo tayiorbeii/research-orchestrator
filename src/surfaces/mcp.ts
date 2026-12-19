@@ -39,7 +39,7 @@ export function ownedCapabilityTools(options: LiveLayerOptions = {}): Map<string
         const message = squashed instanceof Error ? squashed.message : String(squashed);
         return redactLocalArtifactText(`Input validation error: Invalid arguments for tool ${contract.name}: ${message}`);
       },
-      call: async (input) => {
+      call: async (input, signal) => {
         const exit = await Effect.runPromiseExit(
           Effect.scoped(
             decode(input ?? {}).pipe(
@@ -48,6 +48,7 @@ export function ownedCapabilityTools(options: LiveLayerOptions = {}): Map<string
               Effect.provide(layer),
             ),
           ),
+          { signal },
         );
         if (Exit.isSuccess(exit)) {
           return { content: [{ type: "text" as const, text: JSON.stringify(exit.value, null, 2) }] };

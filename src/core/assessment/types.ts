@@ -220,6 +220,7 @@ function boundAnchorRange(observation: SourceObservation): { excerpt: string; st
   const excerptLines = excerpt.split(/\r?\n/);
   const start = anchor.startLine - observation.startLine;
   const end = anchor.endLine - observation.startLine + 1;
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start || end > excerptLines.length) return undefined;
   return excerptLines.slice(start, end).join("\n").includes(anchor.matchText) ? { excerpt, start, end } : undefined;
 }
 

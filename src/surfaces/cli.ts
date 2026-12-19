@@ -32,8 +32,9 @@ function extractSurfaceOptions(argv: string[]) {
 
 export async function runCli(argv: string[]): Promise<number> {
   try {
+    const envStatus = loadKitEnv();
     const { args, options } = extractSurfaceOptions(argv);
-    options.envStatus = loadKitEnv();
+    options.envStatus = envStatus;
     const [initial] = args;
     const parsed = parseArgs(args);
     const first = initial?.startsWith("--") && initial !== "--help" ? parsed.command : initial;

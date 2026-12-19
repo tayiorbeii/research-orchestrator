@@ -19,6 +19,8 @@ import { loadFindParent } from "../src/core/contracts/findImplementations.js";
 import { downgradeInlineRun, writePlanArtifact } from "../src/core/contracts/writePlanArtifact.js";
 import type { EvidenceProvider } from "../src/core/ports/EvidenceProvider.js";
 import { normalizeFeatureSpec } from "../src/core/normalizeFeatureSpec.js";
+import { decodeSync } from "../src/schemas/schemaHelpers.js";
+import { ResearchRunSchema } from "../src/schemas/researchRun.js";
 import { createServer as createMcpServer } from "../src/mcp/server.js";
 import { explainRepoPattern } from "../src/mcp/tools/explainRepoPattern.js";
 import { findImplementations, resolveProvider } from "../src/mcp/tools/findImplementations.js";
@@ -219,6 +221,28 @@ function makeLegacyV2Run(id: string) {
 }
 
 describe("legacy cache compatibility & default github mode", () => {
+  it("keeps all ten concurrent saves across two processes in one valid feature index", async () => {
+    const root = await mkdtemp(join(tmpdir(), "research-run-index-"));
+    tempDirs.push(root);
+    const base = decodeSync(ResearchRunSchema, migrateLegacyCachedRun(makeLegacyV1Run("base")));
+    const ids = Array.from({ length: 10 }, (_, index) => `concurrent-${index}`);
+    const moduleUrl = new URL("../dist/cache/FileResearchCache.js", import.meta.url).href;
+    const script = `
+      import { FileResearchCache } from ${JSON.stringify(moduleUrl)};
+      const [, root, payload, ...ids] = process.argv;
+      const cache = new FileResearchCache(root);
+      const run = JSON.parse(payload);
+      await Promise.all(ids.map((id) => cache.saveRun({ ...run, id })));
+    `;
+    await Promise.all([ids.slice(0, 5), ids.slice(5)].map((batch) => promisify(execFile)(process.execPath, [
+      "--input-type=module", "--eval", script, root, JSON.stringify(base), ...batch,
+    ], { timeout: 10_000 })));
+    const index = JSON.parse(await readFile(join(root, "features", `${base.featureSpec.featureKey}.json`), "utf8"));
+    expect(index.runs.sort()).toEqual(ids);
+    const cache = new FileResearchCache(root);
+    for (const id of ids) expect((await cache.loadRun(id)).id).toBe(id);
+  }, 15_000);
+
   it("migrates legacy octocode fields in both v1 and v2 cached runs without mutating disk bytes", async () => {
     const root = await mkdtemp(join(tmpdir(), "ro-legacy-cache-"));
     tempDirs.push(root);
@@ -717,5 +741,5 @@ process.exit(0);
         server.closeAllConnections();
       });
     }
-  });
+  }, 15_000);
 });

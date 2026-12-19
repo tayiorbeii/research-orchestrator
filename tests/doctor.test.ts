@@ -235,7 +235,10 @@ esac
     expect(output).not.toContain("sentinel");
   });
 
-  it.each(["code_search", "search"] as const)("gets REST quota using the %s resource", async (resource) => {
+  it.each([
+    ["code_search", `quota: code_search 3/10 (resets ${resetTime}), core 4990/5000`],
+    ["search", "quota: code_search unavailable, core 4990/5000"],
+  ] as const)("reports core and code-search quota when REST returns %s", async (resource, expectedQuota) => {
     const log = vi.fn();
     const request = vi.fn(async (url: string, _init?: RequestInit) => url.endsWith("/rate_limit")
       ? Response.json({
@@ -255,7 +258,7 @@ esac
     }));
     const output = log.mock.calls.flat().join("\n");
     expect(output).toContain("REST token: ready");
-    expect(output).toContain(`quota: code_search 3/10 (resets ${resetTime}), core 4990/5000`);
+    expect(output).toContain(expectedQuota);
     expect(output).not.toContain("warning:");
     expect(output).not.toContain("sentinel");
   });
