@@ -3,6 +3,7 @@ import { Effect } from "effect";
 import { repoVisibility } from "./githubVisibility.js";
 import { repositoryPath } from "./github-gh/ghApi.js";
 import { sliceFile } from "./github-gh/fileSlicer.js";
+import { reserveWithWait, type QuotaWaitOptions } from "./quotaWait.js";
 import { isFullCommitSha } from "../core/citations/verifyCitations.js";
 import type { QuotaCoordinator, QuotaResource, RateLimitHeaderUpdate } from "../core/ports/QuotaCoordinator.js";
 import type {
@@ -42,6 +43,7 @@ export interface GitHubEvidenceProviderConfig {
   /** Optional credential lookup for callers that supply their own credential store. */
   getGhToken?: () => string | undefined;
   quota?: QuotaCoordinator;
+  quotaWait?: QuotaWaitOptions;
   secondaryCooldownMs?: number;
   now?: () => Date;
 }
@@ -81,6 +83,7 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
   private readonly fetchImpl: typeof fetch;
   private readonly hasInjectedFetch: boolean;
   private readonly quota: QuotaCoordinator | undefined;
+  private readonly quotaWait?: QuotaWaitOptions;
   private readonly secondaryCooldownMs: number;
   private readonly now: () => Date;
 
@@ -94,6 +97,7 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
     this.fetchImpl = config.fetchImpl ?? fetch;
     this.hasInjectedFetch = config.fetchImpl !== undefined;
     this.quota = config.quota;
+    this.quotaWait = config.quotaWait;
     this.secondaryCooldownMs = config.secondaryCooldownMs ?? DEFAULT_SECONDARY_COOLDOWN_MS;
     this.now = config.now ?? (() => new Date());
   }
@@ -122,18 +126,15 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
     this.assertConfigured();
     const safePath = path.split("?")[0]!;
     const resource = options.resource ?? "core";
-    const reservation = this.quota ? await Effect.runPromise(this.quota.reserve(resource, 1)) : undefined;
-    if (this.quota && !reservation) {
-      const snapshot = await Effect.runPromise(this.quota.snapshot(resource));
-      const cooldownUntil = "cooldownUntil" in snapshot && typeof (snapshot as { cooldownUntil?: unknown }).cooldownUntil === "number"
-        ? (snapshot as { cooldownUntil: number }).cooldownUntil
-        : undefined;
-      const retryAfterMs = cooldownUntil === undefined ? undefined : Math.max(0, cooldownUntil - this.now().getTime());
-      throw new ResearchError("rate_limited", `GitHub quota unavailable for ${safePath}.`, {
-        recoverable: true,
-        suggestedAction: retryAfterMs !== undefined
-          ? `Retry after ${retryAfterMs} ms or wait for the rate-limit window.`
-          : "Wait for the rate-limit window or use a token with more quota.",
+    if (this.quota) {
+      await reserveWithWait(this.quota, resource, 1, this.quotaWait, ({ cooldownUntil }) => {
+        const retryAfterMs = cooldownUntil === undefined ? undefined : Math.max(0, cooldownUntil - this.now().getTime());
+        return new ResearchError("rate_limited", `GitHub quota unavailable for ${safePath}.`, {
+          recoverable: true,
+          suggestedAction: retryAfterMs !== undefined
+            ? `Retry after ${retryAfterMs} ms or wait for the rate-limit window.`
+            : "Wait for the rate-limit window or use a token with more quota.",
+        });
       });
     }
     const response = await this.fetchImpl(`${this.baseUrl}${path}`, {

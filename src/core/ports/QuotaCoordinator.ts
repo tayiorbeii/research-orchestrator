@@ -15,6 +15,8 @@ export interface QuotaSnapshot {
   readonly remaining?: number;
   /** Unix timestamp in milliseconds. */
   readonly resetsAt?: number;
+  /** Unix timestamp in milliseconds. */
+  readonly cooldownUntil?: number;
 }
 
 export interface RateLimitHeaderUpdate extends QuotaSnapshot {
@@ -24,6 +26,11 @@ export interface RateLimitHeaderUpdate extends QuotaSnapshot {
 
 export interface QuotaCoordinator {
   reserve(resource: QuotaResource, units: number): Effect.Effect<QuotaReservation | undefined, Error>;
+  tryReserveWithWait?(resource: QuotaResource, units: number): Effect.Effect<
+    | { readonly allowed: true; readonly reservation: QuotaReservation }
+    | { readonly allowed: false; readonly waitMs: number; readonly reason: string },
+    Error
+  >;
   snapshot(resource: QuotaResource): Effect.Effect<QuotaSnapshot, Error>;
   updateFromHeaders(update: RateLimitHeaderUpdate): Effect.Effect<void, Error>;
 }

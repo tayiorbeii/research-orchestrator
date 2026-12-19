@@ -192,6 +192,14 @@ describe("unified surfaces", () => {
       expect(JSON.parse((await receive(8)).result?.content?.[0]?.text ?? "{}")).toMatchObject({ repo, number: 12, title: "Track example issue" });
       send("tools/call", { name: "gh.searchIssues", arguments: { query: "Track", unexpected: true } }, 9);
       expect((await receive(9)).error).toMatchObject({ code: -32602, message: expect.stringContaining("unexpected") });
+      const findArgs = { goal: "Find examples of a package declaration.", mode: "github", budgetOverrides: { queryUnits: 0 } };
+      for (const [id, name] of [[10, "research.find"], [11, "research.findImplementations"]] as const) {
+        send("tools/call", { name, arguments: findArgs }, id);
+        const reply = await receive(id);
+        expect(reply.error).toBeUndefined();
+        expect(reply.result?.isError).not.toBe(true);
+        expect(JSON.parse(reply.result?.content?.[0]?.text ?? "{}")).toMatchObject({ mode: "github" });
+      }
       child.stdin.end();
       for (;;) {
         const { done, value } = await responses.next();
@@ -200,7 +208,9 @@ describe("unified surfaces", () => {
       }
       expect(await closed).toEqual([0, null]);
       expect(stderr).toContain("MCP server listening on stdio");
-      expect(frames.filter(({ id }) => id !== undefined)).toHaveLength(9);
+      expect(stderr.split("\n").filter((line) => line.startsWith("[research-orchestrator] quota:")))
+        .toEqual(Array(2).fill("[research-orchestrator] quota: code_search 10/10 remaining"));
+      expect(frames.filter(({ id }) => id !== undefined)).toHaveLength(11);
     } finally {
       child.kill();
     }
@@ -229,6 +239,7 @@ describe("unified surfaces", () => {
     const args = ["find", "--brief", "brief.json", "--budget", "queryUnits=0,refinementRounds=0"];
     const first = await invoke(work, [...args, "--mode", "github", "--out", "first"]);
     expect(first.code, first.stderr + first.stdout + await readFile(work.log, "utf8")).toBe(0);
+    expect(first.stderr).toContain("[research-orchestrator] quota: code_search 10/10 remaining\n");
     const id = first.stdout.match(/Research run (\S+)/)?.[1];
     expect(id).toBeTruthy();
     const db = join(work.env.RESEARCH_ORCHESTRATOR_CACHE_DIR, "store.sqlite");
@@ -443,7 +454,8 @@ describe("unified surfaces", () => {
       mode: "github",
     });
     expect(uncached.code, uncached.stderr + uncached.stdout).toBe(0);
-    await expect(access(join(work.cwd, "no-cache-dir", "runs"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(uncached.stderr).not.toContain("[research-orchestrator] quota:");
+    await expect(access(join(work.cwd, "no-cache-dir"))).rejects.toMatchObject({ code: "ENOENT" });
 
     // Strict CLI flag rejections
     for (const badArgs of [

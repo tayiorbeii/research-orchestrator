@@ -4,7 +4,7 @@ import { findImplementations as find, findImplementationsInputSchema, type FindD
 import { ResearchError } from "../../core/errors.js";
 import type { EvidenceOptions } from "../../core/ports/ResearchRuntime.js";
 import { decodeStrictSync } from "../../schemas/schemaHelpers.js";
-import { resolveManagedEvidenceProvider, type LiveLayerOptions } from "../../surfaces/layers.js";
+import { findQuotaHooks, resolveManagedEvidenceProvider, type LiveLayerOptions } from "../../surfaces/layers.js";
 
 export { findImplementationsBaseInputSchema, findImplementationsInputSchema, type FindImplementationsInput } from "../../core/contracts/findImplementations.js";
 
@@ -32,7 +32,10 @@ export async function findImplementations(
   const providerOptions: EvidenceOptions = { mode: parsed.mode, noCache: parsed.noCache ?? options.noCache };
   const managed = await resolveManagedEvidenceProvider({ ...options, ...providerOptions, cacheDir });
   try {
-    return await find(parsed, { ...deps, provider: managed.provider, runs: new FileResearchCache(cacheDir), noCache: options.noCache });
+    return await find(parsed, {
+      ...deps, provider: managed.provider, runs: new FileResearchCache(cacheDir), noCache: options.noCache,
+      ...findQuotaHooks(managed.provider),
+    });
   } finally {
     await managed.close();
   }

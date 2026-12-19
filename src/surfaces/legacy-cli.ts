@@ -189,7 +189,7 @@ export async function commandFind(flags: Map<string, string | boolean>, options:
   const resumeRun = typeof resumeId === "string"
     ? await loadFindParent(runs, resumeId, mode === "gh" ? "github" : mode, brief?.id)
     : undefined;
-  const { resolveManagedEvidenceProvider } = await import("./layers.js");
+  const { findQuotaHooks, resolveManagedEvidenceProvider } = await import("./layers.js");
   const managed = await resolveManagedEvidenceProvider({ ...options, cacheDir, mode });
   try {
     const run = await findImplementations({
@@ -199,6 +199,7 @@ export async function commandFind(flags: Map<string, string | boolean>, options:
     }, {
       provider: managed.provider, runs, resumeRun,
       onBudgets: (budgets) => process.stderr.write(`[research-orchestrator] budgets: ${describeBudgets(budgets)}\n`),
+      ...findQuotaHooks(managed.provider),
     });
     const status = run.outcome ?? { status: "inconclusive", reasons: [] };
     process.stdout.write(`Research run ${run.runId} (${mode} mode${run.evidenceOrigin === "synthetic_mock" ? ", SYNTHETIC MOCK FIXTURE" : ""})\n`);
@@ -270,6 +271,7 @@ export function planRequest(request: Record<string, unknown>, deps: { draftBrief
 }
 
 export function runBriefInput(brief: import("../schemas/researchBrief.js").ResearchBrief, deps: ExecuteBriefDeps) {
+  // The direct brief entry point leaves provider deadline setup to its caller.
   return executeBrief(brief, deps);
 }
 

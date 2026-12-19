@@ -4,6 +4,7 @@ import type { BudgetLimits } from "../../schemas/researchBrief.js";
 import type { CacheStore } from "./CacheStore.js";
 import type { ResearchRun } from "../../schemas/researchRun.js";
 import type { EvidenceProvider } from "./EvidenceProvider.js";
+import type { QuotaSnapshot } from "./QuotaCoordinator.js";
 import { ResearchError } from "../errors.js";
 
 export type RepoVisibilityState = "public" | "private" | "internal" | "unknown";
@@ -98,8 +99,14 @@ export interface EvidenceOptions {
   noCache?: boolean;
 }
 
+export interface FindQuotaHooks {
+  onDeadline?: (deadlineAt: number) => void;
+  quotaSnapshot?: () => QuotaSnapshot | undefined;
+}
+
 export interface ResearchRuntime {
   evidence(options: EvidenceOptions): Effect.Effect<EvidenceProvider, unknown, Scope.Scope>;
+  findQuota?(provider: EvidenceProvider): FindQuotaHooks;
   runs: RunStore;
   cache(): Effect.Effect<CacheStore, unknown, Scope.Scope>;
   doctor(): Promise<{ ready: boolean; lines: string[] }>;

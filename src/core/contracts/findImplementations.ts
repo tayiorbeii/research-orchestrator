@@ -6,10 +6,12 @@ import { validateBrief } from "../brief/validateBrief.js";
 import { ResearchBriefSchema } from "../../schemas/researchBrief.js";
 import { ResearchError } from "../errors.js";
 import type { EvidenceProvider } from "../ports/EvidenceProvider.js";
+import type { QuotaSnapshot } from "../ports/QuotaCoordinator.js";
 import {
   LEGACY_MIGRATED_PROVIDER,
   trackRepoVisibility,
   verifyLiveRepoVisibility,
+  type FindQuotaHooks,
   type LegacyProviderTagged,
   type RepoVisibilityState,
   type RunStore,
@@ -52,7 +54,7 @@ export const findImplementationsInputSchema = findImplementationsBaseInputSchema
 );
 export type FindImplementationsInput = Schema.Schema.Type<typeof findImplementationsInputSchema>;
 
-export interface FindDependencies {
+export interface FindDependencies extends FindQuotaHooks {
   provider: EvidenceProvider;
   runs: RunStore;
   noCache?: boolean;
@@ -97,6 +99,10 @@ export async function findImplementations(parsed: FindImplementationsInput, deps
   const live = effectiveMode !== "mock";
   const budgets = resolveRunBudgets(brief.budgets, { live, overrides: parsed.budgetOverrides });
   deps.onBudgets?.(budgets);
+  const now = Date.now();
+  const deadlineAt = now + budgets.deadlineMs;
+  deps.onDeadline?.(deadlineAt);
+  reportCodeSearchQuota(deps.quotaSnapshot, now, deadlineAt);
   const run = await (deps.executeBrief ?? executeBrief)({ ...brief, budgets }, {
     provider,
     maxCandidates: parsed.maxCandidates ?? (live ? LIVE_DEFAULT_MAX_CANDIDATES : undefined),
@@ -166,6 +172,24 @@ export async function findImplementations(parsed: FindImplementationsInput, deps
     warnings: run.warnings,
     ...(parsed.outDir ? { artifacts: run.artifacts } : {}),
   };
+}
+
+function reportCodeSearchQuota(readSnapshot: FindQuotaHooks["quotaSnapshot"], now: number, deadlineAt: number): void {
+  let snapshot: QuotaSnapshot | undefined;
+  try {
+    snapshot = readSnapshot?.();
+  } catch {
+    // A failed quota read must not prevent the run.
+    return;
+  }
+  if (snapshot?.resource !== "code_search" || !Number.isFinite(snapshot.remaining) || !Number.isFinite(snapshot.limit)) return;
+  const { remaining, limit, resetsAt } = snapshot;
+  let line = `[research-orchestrator] quota: code_search ${remaining}/${limit} remaining`;
+  if (resetsAt !== undefined && Number.isFinite(resetsAt)) {
+    line += `, resets in ${Math.ceil(Math.max(0, resetsAt - now) / 1_000)}s`;
+    if (resetsAt > deadlineAt) line += "; reset is after this run's deadline — stagger parallel runs (≤2 live runs per GitHub identity)";
+  }
+  process.stderr.write(`${line}\n`);
 }
 
 const SOURCE_REF_PREFIX_RE = /^\s*source reference\s*:\s*([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)\s*:/i;
