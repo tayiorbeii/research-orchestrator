@@ -1,5 +1,5 @@
 import { homedir, tmpdir } from "node:os";
-import { join, resolve, sep } from "node:path";
+import { isAbsolute, join, resolve, sep } from "node:path";
 
 const directoryName = "research-orchestrator";
 
@@ -12,8 +12,10 @@ export function resolveCacheDir(
   try {
     const override = explicit || env.RESEARCH_ORCHESTRATOR_CACHE_DIR;
     if (override) return resolve(override);
-    if (env.XDG_CACHE_HOME) return resolve(env.XDG_CACHE_HOME, directoryName);
-    if (platform === "win32" && env.LOCALAPPDATA) return resolve(env.LOCALAPPDATA, directoryName);
+    if (env.XDG_CACHE_HOME && isAbsolute(env.XDG_CACHE_HOME)) return resolve(env.XDG_CACHE_HOME, directoryName);
+    if (platform === "win32" && env.LOCALAPPDATA && isAbsolute(env.LOCALAPPDATA)) {
+      return resolve(env.LOCALAPPDATA, directoryName);
+    }
     const homeDir = home ?? homedir();
     if (homeDir) {
       return platform === "darwin"
