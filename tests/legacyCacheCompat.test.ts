@@ -1,4 +1,4 @@
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -221,6 +221,32 @@ function makeLegacyV2Run(id: string) {
 }
 
 describe("legacy cache compatibility & default github mode", () => {
+  it("cleans up stale temporary siblings while preserving fresh files in each cache write directory", async () => {
+    const root = await mkdtemp(join(tmpdir(), "research-stale-write-"));
+    tempDirs.push(root);
+    const stale = new Date(Date.now() - 11 * 60_000);
+    const directories = ["runs", "repos", "features"];
+    for (const directory of directories) {
+      const dir = join(root, directory);
+      await mkdir(dir);
+      await writeFile(join(dir, "entry.json.123.old.tmp"), "interrupted write");
+      await utimes(join(dir, "entry.json.123.old.tmp"), stale, stale);
+      await writeFile(join(dir, "entry.json.456.fresh.tmp"), "active write");
+      await writeFile(join(dir, "unrelated.json"), "{}");
+      await utimes(join(dir, "unrelated.json"), stale, stale);
+    }
+    const cache = new FileResearchCache(root);
+    const run = decodeSync(ResearchRunSchema, migrateLegacyCachedRun(makeLegacyV1Run("stale-write")));
+    await cache.saveRun(run);
+    await cache.saveRepoNotes("example/repo", {}, { repoIsPrivate: false });
+    for (const directory of directories) {
+      const dir = join(root, directory);
+      await expect(access(join(dir, "entry.json.123.old.tmp"))).rejects.toMatchObject({ code: "ENOENT" });
+      expect(await readFile(join(dir, "entry.json.456.fresh.tmp"), "utf8")).toBe("active write");
+      expect(await readFile(join(dir, "unrelated.json"), "utf8")).toBe("{}");
+    }
+  });
+
   it("keeps all ten concurrent saves across two processes in one valid feature index", async () => {
     const root = await mkdtemp(join(tmpdir(), "research-run-index-"));
     tempDirs.push(root);

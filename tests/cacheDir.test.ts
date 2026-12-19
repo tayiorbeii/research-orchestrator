@@ -11,6 +11,8 @@ const appdata = join(root, "appdata");
 const xdg = join(root, "xdg");
 const override = join(root, "override");
 const env = { RESEARCH_ORCHESTRATOR_CACHE_DIR: override, XDG_CACHE_HOME: xdg, LOCALAPPDATA: appdata };
+const windowsHome = "C:\\Users\\example";
+const windowsAppdata = "D:\\appdata";
 
 it("resolves an explicit path against cwd ahead of the environment", () => {
   expect(resolveCacheDir("custom-cache", env, "win32", home)).toBe(resolve("custom-cache"));
@@ -21,28 +23,38 @@ it("prefers the cache override over XDG and the platform default", () => {
 });
 
 it("prefers XDG over the platform default", () => {
-  expect(resolveCacheDir(undefined, { XDG_CACHE_HOME: xdg, LOCALAPPDATA: appdata }, "win32", home))
-    .toBe(join(xdg, "research-orchestrator"));
+  expect(resolveCacheDir(undefined, { XDG_CACHE_HOME: "D:\\xdg", LOCALAPPDATA: windowsAppdata }, "win32", windowsHome))
+    .toBe("D:\\xdg\\research-orchestrator");
+  expect(resolveCacheDir(undefined, { XDG_CACHE_HOME: xdg }, "linux", home)).toBe(join(xdg, "research-orchestrator"));
 });
 
 it("skips relative OS cache paths and continues to the next default", () => {
-  expect(resolveCacheDir(undefined, { XDG_CACHE_HOME: "relative", LOCALAPPDATA: appdata }, "win32", home))
-    .toBe(join(appdata, "research-orchestrator"));
-  expect(resolveCacheDir(undefined, { XDG_CACHE_HOME: "relative", LOCALAPPDATA: "relative" }, "win32", home))
-    .toBe(join(home, ".cache", "research-orchestrator"));
+  expect(resolveCacheDir(undefined, { XDG_CACHE_HOME: "relative", LOCALAPPDATA: windowsAppdata }, "win32", windowsHome))
+    .toBe("D:\\appdata\\research-orchestrator");
+  expect(resolveCacheDir(undefined, { XDG_CACHE_HOME: "relative", LOCALAPPDATA: "relative" }, "win32", windowsHome))
+    .toBe("C:\\Users\\example\\.cache\\research-orchestrator");
   expect(resolveCacheDir(undefined, { XDG_CACHE_HOME: "relative" }, "darwin", home))
     .toBe(join(home, "Library", "Caches", "research-orchestrator"));
   expect(resolveCacheDir(undefined, { ...env, RESEARCH_ORCHESTRATOR_CACHE_DIR: "relative" }, "darwin", home))
     .toBe(resolve("relative"));
 });
 
+it("requires drive-qualified or UNC Windows OS cache roots", () => {
+  expect(resolveCacheDir(undefined, { XDG_CACHE_HOME: "\\cache", LOCALAPPDATA: windowsAppdata }, "win32", windowsHome))
+    .toBe("D:\\appdata\\research-orchestrator");
+  expect(resolveCacheDir(undefined, { XDG_CACHE_HOME: "C:cache", LOCALAPPDATA: "\\cache" }, "win32", windowsHome))
+    .toBe("C:\\Users\\example\\.cache\\research-orchestrator");
+  expect(resolveCacheDir(undefined, { XDG_CACHE_HOME: "\\\\server\\share" }, "win32", windowsHome))
+    .toBe("\\\\server\\share\\research-orchestrator");
+});
+
 it.each([
   ["darwin", {}, join(home, "Library", "Caches", "research-orchestrator")],
-  ["win32", { LOCALAPPDATA: appdata }, join(appdata, "research-orchestrator")],
-  ["win32", {}, join(home, ".cache", "research-orchestrator")],
+  ["win32", { LOCALAPPDATA: windowsAppdata }, "D:\\appdata\\research-orchestrator"],
+  ["win32", {}, "C:\\Users\\example\\.cache\\research-orchestrator"],
   ["linux", { LOCALAPPDATA: appdata }, join(home, ".cache", "research-orchestrator")],
 ] as const)("selects the platform default on %s", (platform, variables, expected) => {
-  expect(resolveCacheDir(undefined, variables, platform, home)).toBe(expected);
+  expect(resolveCacheDir(undefined, variables, platform, platform === "win32" ? windowsHome : home)).toBe(expected);
 });
 
 it("falls back to a temporary directory when home is empty", () => {

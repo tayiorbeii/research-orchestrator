@@ -1,9 +1,9 @@
 import { decodeSync } from "../schemas/schemaHelpers.js";
 import { randomUUID } from "node:crypto";
 import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { resolveCacheDir } from "./cacheDir.js";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type { ResearchRun } from "../schemas/index.js";
 import { ResearchRunSchema, ResearchRunV2Schema, detectRunVersion } from "../schemas/index.js";
 import { redactObject, redactResearchRun } from "../core/redact.js";
@@ -168,7 +168,7 @@ export class FileResearchCache {
       evidenceOrigin: sanitizedRun.evidenceOrigin ?? "legacy_unvalidated" as const,
     };
     const dir = this.path("runs");
-    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await prepareWriteDirectory(dir);
     const file = join(dir, `${sanitize(run.id)}.json`);
     await writeJson(file, redactResearchRun(versionedRun as ResearchRun));
     await this.indexFeature(versionedRun);
@@ -260,7 +260,7 @@ export class FileResearchCache {
       return "";
     }
     const dir = this.path("repos");
-    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await prepareWriteDirectory(dir);
     const file = join(dir, `${sanitize(repo.replace("/", "__"))}.json`);
     await writeJson(file, redactObject(notes));
     return file;
@@ -280,7 +280,7 @@ export class FileResearchCache {
 
   private async indexFeature(run: ResearchRun): Promise<void> {
     const dir = this.path("features");
-    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await prepareWriteDirectory(dir);
     const file = join(dir, `${sanitize(run.featureSpec.featureKey)}.json`);
     const [{ DatabaseSync }, { withImmediateTransaction }] = await Promise.all([
       import("node:sqlite"), import("../adapters/sqlite-store/db.js"),
@@ -321,7 +321,23 @@ function readFeatureIndex(file: string): { runs: string[] } {
 }
 
 function temporaryPath(file: string): string {
-  return join(dirname(file), `.${randomUUID()}.tmp`);
+  return `${file}.${process.pid}.${randomUUID()}.tmp`;
+}
+
+async function prepareWriteDirectory(dir: string): Promise<void> {
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const cutoff = Date.now() - 10 * 60_000;
+  const names = await readdir(dir).catch(() => []);
+  for (const name of names) {
+    if (!name.endsWith(".tmp")) continue;
+    const path = join(dir, name);
+    try {
+      const stat = await lstat(path);
+      if (stat.isFile() && stat.mtimeMs < cutoff) await rm(path, { force: true });
+    } catch {
+      // Another save can move or remove a sibling while cleanup runs.
+    }
+  }
 }
 
 async function writeJson(file: string, data: unknown): Promise<void> {
