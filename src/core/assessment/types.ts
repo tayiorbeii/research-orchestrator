@@ -125,30 +125,30 @@ function outOfScopeRationale(claim: ClaimSpec, observations: readonly SourceObse
 
 const IMPORT_LINE =/^\s*(?:import\b|export\s+(?:\*|\{[^}]*\})\s+from\b|from\s+[\w.]+\s+import\b|(?:pub(?:\([^)]*\))?\s+)?use\s+[\w:{}, *]+;|#include\b|(?:const|let|var)\s+[^=]+=\s*require\()/;
 
-/** Lines that belong to import statements, including multi-line
- * `import { … } from` (JS/TS) and `use a::{ … };` (Rust) blocks. */
-function importLineMask(lines: readonly string[]): boolean[] {
-  const mask = lines.map((line) => IMPORT_LINE.test(line));
-  let open: "js" | "rs" | undefined;
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i]!;
-    if (!open) {
-      if (/^\s*(?:import\s+(?:type\s+)?(?:[\w$]+\s*,\s*)?|export\s+(?:type\s+)?)\{[^}]*$/.test(line)) { open = "js"; mask[i] = true; }
-      else if (/^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+[\w:]*\{[^}]*$/.test(line)) { open = "rs"; mask[i] = true; }
-      continue;
+/** Zero-based statement starts for import lines, including JS/TS and Rust blocks. */
+export function importStatementStarts(lines: readonly string[]): Array<number | undefined> {
+  let open: { kind: "js" | "rs"; start: number } | undefined;
+  return lines.map((line, index) => {
+    if (open) {
+      const { kind, start } = open;
+      if (kind === "js" ? /\}\s*from\b/.test(line) : /\}\s*;/.test(line)) open = undefined;
+      return start;
     }
-    mask[i] = true;
-    if ((open === "js" && /\}\s*from\b/.test(line)) || (open === "rs" && /\}\s*;/.test(line))) open = undefined;
-  }
-  return mask;
+    if (/^\s*(?:import\s+(?:type\s+)?(?:[\w$]+\s*,\s*)?|export\s+(?:type\s+)?)\{[^}]*$/.test(line)) {
+      open = { kind: "js", start: index };
+    } else if (/^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+[\w:]*\{[^}]*$/.test(line)) {
+      open = { kind: "rs", start: index };
+    }
+    return open || IMPORT_LINE.test(line) ? index : undefined;
+  });
 }
 
 function hasImportOnlySignal(excerpt: string, start: number, end: number, signals: readonly string[]): boolean {
   const lines = excerpt.split(/\r?\n/);
   // An import block can begin before the window, so classify lines before slicing.
-  const mask = importLineMask(lines);
+  const importStarts = importStatementStarts(lines);
   const window = lines.slice(start, end);
-  return signals.some((signal) => !window.some((line, index) => line.includes(signal) && !mask[start + index]));
+  return signals.some((signal) => !window.some((line, index) => line.includes(signal) && importStarts[start + index] === undefined));
 }
 
 /** Maximum line distance from the citation and between related quotation signals. */

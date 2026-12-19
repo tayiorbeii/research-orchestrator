@@ -41,6 +41,9 @@ export function proofTargetsFromBrief(brief: ResearchBrief): ProofTargets {
     goal: brief.goal,
     goalKind: "research",
     requirements: briefProofRequirements(brief),
+    hasAdvertisedQuotations: brief.questions.some((question) =>
+      question.obligations.some((obligation) => obligation.facts.some((fact) =>
+        fact.kind === "quotation" && fact.claimScope === "advertised"))),
     likelyFiles: briefDeclaredPaths(brief),
     ecosystem: [...new Set([...(brief.ecosystems ?? []), ...(brief.languages ?? [])].map((name) => name.toLowerCase()))],
     requiredConcepts: [],

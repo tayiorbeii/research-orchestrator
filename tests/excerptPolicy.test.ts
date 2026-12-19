@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { collectEvidence, type ProofTargets } from "../src/core/collectEvidence.js";
 import { claimAssessorRegistry } from "../src/core/assessment/types.js";
+import { draftBriefFromGoal } from "../src/core/brief/draftBriefFromGoal.js";
+import { proofTargetsFromBrief } from "../src/core/brief/proofTargets.js";
 import type { EvidenceProvider } from "../src/adapters/EvidenceProvider.js";
 import { MockEvidenceProvider } from "../src/adapters/MockEvidenceProvider.js";
 import type { CandidateRepo } from "../src/schemas/index.js";
@@ -157,6 +159,25 @@ describe("source evidence windows", () => {
     expect(supports(["taskkill"], observations)).toBe("unsupported");
   });
 
+  it.each([19, 400])("supports calls 18 lines apart with overlapping citations in a %i-line file", async (length) => {
+    const lines = Array<string>(length).fill(`// ${"x".repeat(35)}`);
+    lines[0] = "scheduleAfter();";
+    lines[18] = "spawnInvokedChild();";
+    const { observations } = await collect(lines, ["scheduleAfter", "spawnInvokedChild"]);
+    expect(supports(["scheduleAfter"], observations)).toBe("supported");
+    expect(supports(["spawnInvokedChild"], observations)).toBe("supported");
+  });
+
+  it("treats a signal in a cropped multiline import as import-only", async () => {
+    const lines = Array<string>(400).fill(`// ${"x".repeat(35)}`);
+    lines[0] = "import {";
+    for (let index = 1; index < 20; index += 1) lines[index] = `  helper${index},`;
+    lines[20] = "  scheduleAfter } from './scheduler';";
+    const { observations } = await collect(lines, ["scheduleAfter"]);
+    expect(supports(["scheduleAfter"], observations)).toBe("partial");
+    expect(observations[0]?.startLine).toBe(1);
+  });
+
   it("preserves independent facts far apart in one file with exact ranges and hashes", async () => {
     const lines = Array.from({ length: 1800 }, (_, index) => `// filler ${index} ${"x".repeat(30)}`);
     lines[40] = "scheduleAfter();";
@@ -183,4 +204,25 @@ describe("source evidence windows", () => {
     const result = await collect(lines, ["fromPromise", "signal"]);
     expect(supports(["fromPromise", "signal"], result.observations)).toBe("supported");
   });
+});
+
+it("keeps independent citations for documentation that the brief can assess", async () => {
+  const path = "README.md";
+  const docs = { ...candidate, matchedPaths: [path] };
+  const signals = ["scheduled retries", "incremental backoff"];
+  const lines = Array<string>(19).fill("");
+  lines[0] = "Supports scheduled retries.";
+  lines[18] = "Offers incremental backoff.";
+  const brief = draftBriefFromGoal("Find advertised retry capabilities");
+  brief.questions[0]!.obligations[0]!.facts = signals.map((signal) => ({
+    kind: "quotation", path, signals: [signal], claimScope: "advertised",
+  }));
+  const { observations } = await collectEvidence(provider(lines.join("\n")), proofTargetsFromBrief(brief), docs);
+  for (const signal of signals) {
+    const verdict = claimAssessorRegistry.exact_source_quotation!({
+      claimId: signal, questionId: "q", subject: { repo: docs.repo }, assertion: signal,
+      target: { kind: "quotation", path, signals: [signal], claimScope: "advertised" },
+    }, observations);
+    expect(verdict.status).toBe("supported");
+  }
 });

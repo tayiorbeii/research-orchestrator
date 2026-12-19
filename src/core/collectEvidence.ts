@@ -5,12 +5,12 @@ import { EVIDENCE_POLICY_VERSION } from "./evidencePolicy.js";
 import { createHash } from "node:crypto";
 import type { SourceObservation } from "../schemas/researchContracts.js";
 import type { SourceObservationKind } from "../schemas/researchContracts.js";
-import { selectSourceReads, type SourceRead } from "./sourceSelection.js";
+import { classifySourcePath, selectSourceReads, type SourceRead } from "./sourceSelection.js";
 import type { UntouchedSource } from "./sourceSelection.js";
 import { redactObject } from "./redact.js";
 import { isDependencyManifestPath } from "./assessment/dependencyManifests.js";
 import { ResearchError } from "./errors.js";
-import { QUOTATION_SIGNAL_WINDOW_LINES } from "./assessment/types.js";
+import { importStatementStarts, QUOTATION_SIGNAL_WINDOW_LINES } from "./assessment/types.js";
 
 export interface CollectedEvidence {
   anchors: EvidenceAnchor[];
@@ -30,6 +30,8 @@ export interface ProofTargets {
   goal: string;
   goalKind: "application" | "research";
   requirements: readonly ProofRequirement[];
+  /** Whether this brief can use documentation as quotation evidence. */
+  hasAdvertisedQuotations?: boolean;
   /** Paths the caller expects; they only prioritize paths already matched. */
   likelyFiles: readonly string[];
   ecosystem: readonly string[];
@@ -293,7 +295,8 @@ export async function collectEvidence(
     // One read can establish facts for several questions. Each hit cluster stays
     // its own observation (original line numbers, own hash); the densest leads.
     const firstLine = file.startLine ?? 1;
-    const windows = observationWindows(sourceObservation, anchors, lines, firstLine, isManifest);
+    const documentationContextOnly = isDocs && targets.hasAdvertisedQuotations === false;
+    const windows = observationWindows(sourceObservation, anchors, lines, firstLine, isManifest, documentationContextOnly);
     Object.assign(sourceObservation, windows[0]);
     for (const window of windows.slice(1)) observations.push({ ...window, id: `obs_${candidate.owner}_${candidate.name}_${nextSequence()}` });
   }
@@ -344,8 +347,8 @@ const WHOLE_FILE_EXCERPT_BYTES = 8_192;
 const WHOLE_MANIFEST_EXCERPT_BYTES = 131_072;
 /** A cluster stops growing here so a dense file cannot return itself whole. */
 const MAX_CLUSTER_LINES = 80;
-/** Most windows one file may keep; the densest clusters win the slots. */
-const MAX_WINDOWS_PER_FILE = 6;
+/** Most hit clusters one file may keep; the densest clusters win the slots. */
+const MAX_CLUSTERS_PER_FILE = 6;
 
 /**
  * Cut a large file down to the lines an assessor can use. Every hit gets a
@@ -363,6 +366,7 @@ function observationWindows(
   lines: string[],
   firstLine: number,
   isManifest: boolean,
+  documentationContextOnly: boolean,
 ): SourceObservation[] {
   const text = source.excerpt;
   if (text === undefined) return [source];
@@ -379,8 +383,23 @@ function observationWindows(
   }
   const lastLine = firstLine + lines.length - 1;
   const window = QUOTATION_SIGNAL_WINDOW_LINES;
+  const classifyImports = classifySourcePath(source.path ?? "") !== undefined;
+  // Preserve the coalesced excerpts for documentation leads. Any source that
+  // can substantiate a quotation must retain citations within assessor range.
+  const citationSpacing = documentationContextOnly && !classifyImports ? 2 * window : window;
+  let importStarts: ReturnType<typeof importStatementStarts> | undefined;
+  const makeWindow = (start: number, end: number, anchor?: EvidenceAnchor) => {
+    // Keep the opener when a crop starts inside an import. The assessor still
+    // checks signals within the same radius of the citation.
+    if (start > firstLine && classifyImports) {
+      importStarts ??= importStatementStarts(lines);
+      const opener = importStarts[start - firstLine];
+      if (opener !== undefined) start = firstLine + opener;
+    }
+    return excerptWindow(source, lines, firstLine, start, end, anchor);
+  };
   if (keepWhole) {
-    return [source, ...distinctAnchorWindows(source, relevantAnchors, lines, firstLine, firstLine, lastLine)];
+    return [source, ...distinctAnchorWindows(source.anchor, relevantAnchors, firstLine, lastLine, citationSpacing, makeWindow)];
   }
   const hits = relevantAnchors
     .map((anchor) => ({ line: anchor.startLine ?? firstLine, signal: anchor.matchedSignal?.toLowerCase() ?? "" }))
@@ -397,44 +416,44 @@ function observationWindows(
     } else clusters.push({ start, end, signals: new Set([hit.signal]), hits: 1 });
   }
   const ranked = [...clusters].sort((left, right) =>
-    right.signals.size - left.signals.size || right.hits - left.hits || left.start - right.start).slice(0, MAX_WINDOWS_PER_FILE);
+    right.signals.size - left.signals.size || right.hits - left.hits || left.start - right.start).slice(0, MAX_CLUSTERS_PER_FILE);
   const kept = [ranked[0]!, ...ranked.slice(1).sort((left, right) => left.start - right.start)];
   const retainedAnchors = new Set<EvidenceAnchor>();
+  const extraWindows: SourceObservation[] = [];
   const windows = kept.map(({ start, end }) => {
     const inside = relevantAnchors.filter((anchor) => anchor.startLine !== undefined && anchor.startLine >= start && anchor.startLine <= end);
     for (const anchor of inside) retainedAnchors.add(anchor);
-    return excerptWindow(source, lines, firstLine, start, end, inside.at(-1));
+    const primary = inside.at(-1);
+    extraWindows.push(...distinctAnchorWindows(primary, inside, start, end, citationSpacing, makeWindow));
+    return makeWindow(start, end, primary);
   });
-  const extraWindows = windows.flatMap((observation) =>
-    distinctAnchorWindows(observation, relevantAnchors, lines, firstLine, observation.startLine!, observation.endLine!));
   for (let index = anchors.length - 1; index >= 0; index -= 1) {
     const anchor = anchors[index]!;
     if (anchor.repo === source.repo && anchor.path === source.path && !retainedAnchors.has(anchor)) anchors.splice(index, 1);
   }
-  return [...windows, ...extraWindows.slice(0, MAX_WINDOWS_PER_FILE - windows.length)];
+  return [...windows, ...extraWindows];
 }
 
 function distinctAnchorWindows(
-  source: SourceObservation,
+  primary: EvidenceAnchor | undefined,
   anchors: EvidenceAnchor[],
-  lines: string[],
-  firstLine: number,
   start: number,
   end: number,
+  citationSpacing: number,
+  makeWindow: (start: number, end: number, anchor: EvidenceAnchor) => SourceObservation,
 ): SourceObservation[] {
-  if (source.anchor?.startLine === undefined) return [];
-  const cited = [source.anchor.startLine];
+  if (primary?.startLine === undefined) return [];
+  const cited = [primary.startLine];
   const observations: SourceObservation[] = [];
   const radius = QUOTATION_SIGNAL_WINDOW_LINES;
-  // Keep the existing primary citation. Add a bounded excerpt for each
-  // additional citation whose signal window does not overlap those kept.
+  // Keep the existing primary citation and add a bounded excerpt for distant hits.
   for (let index = anchors.length - 1; index >= 0; index -= 1) {
     const anchor = anchors[index]!;
     const line = anchor.startLine;
     if (line === undefined || line < start || line > end ||
-        cited.some((previous) => Math.abs(previous - line) <= 2 * radius)) continue;
+        cited.some((previous) => Math.abs(previous - line) <= citationSpacing)) continue;
     cited.push(line);
-    observations.push(excerptWindow(source, lines, firstLine, Math.max(start, line - radius), Math.min(end, line + radius), anchor));
+    observations.push(makeWindow(Math.max(start, line - radius), Math.min(end, line + radius), anchor));
   }
   return observations;
 }
