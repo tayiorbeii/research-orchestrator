@@ -168,6 +168,37 @@ describe("source evidence windows", () => {
     expect(supports(["spawnInvokedChild"], observations)).toBe("supported");
   });
 
+  it("prefers a substantive citation over an earlier import-only citation", async () => {
+    const lines = Array<string>(45).fill("// source");
+    lines[0] = "scheduleAfter();";
+    lines[25] = "import { scheduleAfter } from './scheduler';";
+    lines[44] = "spawnInvokedChild();";
+    const { observations } = await collect(lines, ["scheduleAfter", "spawnInvokedChild"]);
+    const result = claimAssessorRegistry.exact_source_quotation!({
+      claimId: "schedule", questionId: "lifecycle", subject: { repo: lifecycle.repo }, assertion: "scheduleAfter",
+      target: { kind: "quotation", path, signals: ["scheduleAfter"], claimScope: "implemented" },
+    }, observations);
+    expect(result.status).toBe("supported");
+    expect(observations.find((item) => item.id === result.requiredObservationIds[0])?.anchor?.startLine).toBe(1);
+  });
+
+  it.each([23, 400])("cites the middle hit when it is the only window covering all three signals in a %i-line file", async (length) => {
+    const lines = Array<string>(length).fill(`// ${"x".repeat(35)}`);
+    lines[0] = "prepareRequest();";
+    lines[11] = "sendRequest();";
+    lines[22] = "finishRequest();";
+    const signals = ["prepareRequest", "sendRequest", "finishRequest"];
+    const brief = draftBriefFromGoal("Find how requests are handled");
+    brief.questions[0]!.obligations[0]!.facts = [{ kind: "quotation", path, signals, claimScope: "implemented" }];
+    const { observations } = await collectEvidence(provider(lines.join("\n")), proofTargetsFromBrief(brief), lifecycle);
+    const result = claimAssessorRegistry.exact_source_quotation!({
+      claimId: "request", questionId: "lifecycle", subject: { repo: lifecycle.repo }, assertion: signals.join(" and "),
+      target: { kind: "quotation", path, signals, claimScope: "implemented" },
+    }, observations);
+    expect(result.status).toBe("supported");
+    expect(observations.find((item) => item.id === result.requiredObservationIds[0])?.anchor?.startLine).toBe(12);
+  });
+
   it("treats a signal in a cropped multiline import as import-only", async () => {
     const lines = Array<string>(400).fill(`// ${"x".repeat(35)}`);
     lines[0] = "import {";
@@ -176,6 +207,19 @@ describe("source evidence windows", () => {
     const { observations } = await collect(lines, ["scheduleAfter"]);
     expect(supports(["scheduleAfter"], observations)).toBe("partial");
     expect(observations[0]?.startLine).toBe(1);
+  });
+
+  it("retains the opener and terminator when cropping a split multiline import", async () => {
+    const lines = Array<string>(400).fill(`// ${"x".repeat(35)}`);
+    lines[0] = "import";
+    lines[1] = "{";
+    for (let index = 2; index < 40; index += 1) lines[index] = `  helper${index},`;
+    lines[20] = "  scheduleAfter,";
+    lines[40] = "}";
+    lines[41] = 'from "./scheduler"';
+    const { observations } = await collect(lines, ["scheduleAfter"]);
+    expect(supports(["scheduleAfter"], observations)).toBe("partial");
+    expect(observations[0]).toMatchObject({ startLine: 1, endLine: 42 });
   });
 
   it("preserves independent facts far apart in one file with exact ranges and hashes", async () => {

@@ -54,6 +54,7 @@ const exactSourceQuotationAssessor: ClaimAssessor = (claim, observations) => {
     (!target?.claimScope || quotationScopeAllows(target, observation)),
   );
   let supporting: SourceObservation | undefined;
+  let importOnly: SourceObservation | undefined;
   for (const observation of matching) {
     if (!isAssessableObservation(observation) || (target && !quotationScopeAllows(target, observation)) ||
         !observation.anchor || !isExactQuotationSupport(observation.anchor)) continue;
@@ -67,16 +68,20 @@ const exactSourceQuotationAssessor: ClaimAssessor = (claim, observations) => {
       if (target.claimScope !== "advertised" && observation.kind === "repository_file" &&
           classifySourcePath(observation.path ?? "") !== undefined &&
           hasImportOnlySignal(bound.excerpt, window.start, window.end, target.signals)) {
-        return verdict(claim, "exact_source_quotation", "partial", [observation.id],
-          "The source mentions a required signal only on import, use, require, or re-export lines; that is a lead, not evidence of implementation.",
-          ["Import lines establish a reference, not behavior."],
-          ["Read the file where the imported name is defined or used."], observation.origin);
+        importOnly ??= observation;
+        continue;
       }
     } else if (!observation.excerpt?.includes(claim.assertion)) {
       continue;
     }
     supporting = observation;
     break;
+  }
+  if (!supporting && importOnly) {
+    return verdict(claim, "exact_source_quotation", "partial", [importOnly.id],
+      "The source mentions a required signal only on import, use, require, or re-export lines; that is a lead, not evidence of implementation.",
+      ["Import lines establish a reference, not behavior."],
+      ["Read the file where the imported name is defined or used."], importOnly.origin);
   }
   const nonEngineOnly = matching.length > 0 && !matching.some(isAssessableObservation);
   const assessedObservation = supporting ?? matching.find(isAssessableObservation);
@@ -123,32 +128,52 @@ function outOfScopeRationale(claim: ClaimSpec, observations: readonly SourceObse
     (leads.length > 0 ? `; ${leads.slice(0, 3).join(", ")} state${leads.length === 1 ? "s" : ""} the signals outside that scope (a lead, not proof).` : ".");
 }
 
-const IMPORT_LINE =/^\s*(?:import\b|export\s+(?:\*|\{[^}]*\})\s+from\b|from\s+[\w.]+\s+import\b|(?:pub(?:\([^)]*\))?\s+)?use\s+[\w:{}, *]+;|#include\b|(?:const|let|var)\s+[^=]+=\s*require\()/;
+const JS_IMPORT = /^\s*import\b(?!\s*[.(])/;
+const JS_REEXPORT = /^\s*export\s+(?:type\s+)?[\{*]/;
+const JS_MODULE_SOURCE = /\bfrom\s*(?:'[^']*'|"[^"]*")/;
+const JS_BINDINGS = /^[\s\w${}*,]*$/;
+const RUST_USE = /^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+[\w:]*\{/;
+const SINGLE_IMPORT = /^\s*(?:from\s+[\w.]+\s+import\b|(?:pub(?:\([^)]*\))?\s+)?use\s+[\w:{}, *]+;|#include\b|(?:const|let|var)\s+[^=]+=\s*require\()/;
+const MAX_IMPORT_LINES = 60;
 
-/** Zero-based statement starts for import lines, including JS/TS and Rust blocks. */
-export function importStatementStarts(lines: readonly string[]): Array<number | undefined> {
-  let open: { kind: "js" | "rs"; start: number } | undefined;
-  return lines.map((line, index) => {
-    if (open) {
-      const { kind, start } = open;
-      if (kind === "js" ? /\}\s*from\b/.test(line) : /\}\s*;/.test(line)) open = undefined;
-      return start;
+/** Zero-based spans shared by the quotation assessor and excerpt cropper. */
+export function importStatementSpans(lines: readonly string[]): Array<{ start: number; end: number } | undefined> {
+  const spans: Array<{ start: number; end: number } | undefined> = Array(lines.length);
+  for (let start = 0; start < lines.length; start += 1) {
+    const opener = lines[start]!;
+    const isImport = JS_IMPORT.test(opener);
+    const isReexport = JS_REEXPORT.test(opener);
+    const isRustUse = RUST_USE.test(opener);
+    let end = isImport || SINGLE_IMPORT.test(opener) ? start : undefined;
+    if (isImport || isReexport || isRustUse) {
+      const limit = Math.min(lines.length, start + MAX_IMPORT_LINES);
+      for (let index = start; index < limit; index += 1) {
+        const line = lines[index]!;
+        if (isRustUse ? /\}\s*;/.test(line) : JS_MODULE_SOURCE.test(line) || /^\s*import\s*['"]/.test(line)) {
+          end = index;
+          break;
+        }
+        const code = line.replace(/\/\/.*$/, "").trimEnd();
+        if (code.endsWith(";")) {
+          if (isImport && (index === start || JS_BINDINGS.test(code.slice(0, -1)))) end = index;
+          break;
+        }
+        if (index > start && !isRustUse && !JS_BINDINGS.test(code)) break;
+      }
     }
-    if (/^\s*(?:import\s+(?:type\s+)?(?:[\w$]+\s*,\s*)?|export\s+(?:type\s+)?)\{[^}]*$/.test(line)) {
-      open = { kind: "js", start: index };
-    } else if (/^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+[\w:]*\{[^}]*$/.test(line)) {
-      open = { kind: "rs", start: index };
-    }
-    return open || IMPORT_LINE.test(line) ? index : undefined;
-  });
+    if (end === undefined) continue;
+    spans.fill({ start, end }, start, end + 1);
+    start = end;
+  }
+  return spans;
 }
 
 function hasImportOnlySignal(excerpt: string, start: number, end: number, signals: readonly string[]): boolean {
   const lines = excerpt.split(/\r?\n/);
   // An import block can begin before the window, so classify lines before slicing.
-  const importStarts = importStatementStarts(lines);
+  const importSpans = importStatementSpans(lines);
   const window = lines.slice(start, end);
-  return signals.some((signal) => !window.some((line, index) => line.includes(signal) && importStarts[start + index] === undefined));
+  return signals.some((signal) => !window.some((line, index) => line.includes(signal) && importSpans[start + index] === undefined));
 }
 
 /** Maximum line distance from the citation and between related quotation signals. */
@@ -177,8 +202,8 @@ function signalsNearby(excerpt: string, signals: readonly string[]): boolean {
   const lines = excerpt.split(/\r?\n/);
   const positions = signals.map((signal) => lines.flatMap((line, index) => line.includes(signal) ? [index] : []));
   if (positions.some((list) => list.length === 0)) return false;
-  // Some line of the first signal must have every other signal within the window.
-  return positions[0]!.some((anchor) => positions.slice(1).every((list) => list.some((index) => Math.abs(index - anchor) <= QUOTATION_SIGNAL_WINDOW_LINES)));
+  // Any required signal can center the window, regardless of the order in the claim.
+  return positions.flat().some((anchor) => positions.every((list) => list.some((index) => Math.abs(index - anchor) <= QUOTATION_SIGNAL_WINDOW_LINES)));
 }
 
 function isIgnoreFile(path: string): boolean {

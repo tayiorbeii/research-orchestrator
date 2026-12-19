@@ -10,7 +10,7 @@ import type { UntouchedSource } from "./sourceSelection.js";
 import { redactObject } from "./redact.js";
 import { isDependencyManifestPath } from "./assessment/dependencyManifests.js";
 import { ResearchError } from "./errors.js";
-import { importStatementStarts, QUOTATION_SIGNAL_WINDOW_LINES } from "./assessment/types.js";
+import { importStatementSpans, QUOTATION_SIGNAL_WINDOW_LINES } from "./assessment/types.js";
 
 export interface CollectedEvidence {
   anchors: EvidenceAnchor[];
@@ -296,7 +296,7 @@ export async function collectEvidence(
     // its own observation (original line numbers, own hash); the densest leads.
     const firstLine = file.startLine ?? 1;
     const documentationContextOnly = isDocs && targets.hasAdvertisedQuotations === false;
-    const windows = observationWindows(sourceObservation, anchors, lines, firstLine, isManifest, documentationContextOnly);
+    const windows = observationWindows(sourceObservation, anchors, lines, firstLine, isManifest, documentationContextOnly, targets.requirements);
     Object.assign(sourceObservation, windows[0]);
     for (const window of windows.slice(1)) observations.push({ ...window, id: `obs_${candidate.owner}_${candidate.name}_${nextSequence()}` });
   }
@@ -367,6 +367,7 @@ function observationWindows(
   firstLine: number,
   isManifest: boolean,
   documentationContextOnly: boolean,
+  requirements: readonly ProofRequirement[],
 ): SourceObservation[] {
   const text = source.excerpt;
   if (text === undefined) return [source];
@@ -387,19 +388,19 @@ function observationWindows(
   // Preserve the coalesced excerpts for documentation leads. Any source that
   // can substantiate a quotation must retain citations within assessor range.
   const citationSpacing = documentationContextOnly && !classifyImports ? 2 * window : window;
-  let importStarts: ReturnType<typeof importStatementStarts> | undefined;
+  const multiSignalFacts = citationSpacing === window ? requirements.filter(({ signals }) => signals.length > 1) : [];
+  let importSpans: ReturnType<typeof importStatementSpans> | undefined;
   const makeWindow = (start: number, end: number, anchor?: EvidenceAnchor) => {
-    // Keep the opener when a crop starts inside an import. The assessor still
-    // checks signals within the same radius of the citation.
-    if (start > firstLine && classifyImports) {
-      importStarts ??= importStatementStarts(lines);
-      const opener = importStarts[start - firstLine];
-      if (opener !== undefined) start = firstLine + opener;
+    // Preserve whole import statements at the crop boundaries for classification.
+    if (classifyImports && (start > firstLine || end < lastLine)) {
+      importSpans ??= importStatementSpans(lines);
+      start = firstLine + (importSpans[start - firstLine]?.start ?? start - firstLine);
+      end = firstLine + (importSpans[end - firstLine]?.end ?? end - firstLine);
     }
     return excerptWindow(source, lines, firstLine, start, end, anchor);
   };
   if (keepWhole) {
-    return [source, ...distinctAnchorWindows(source.anchor, relevantAnchors, firstLine, lastLine, citationSpacing, makeWindow)];
+    return [source, ...distinctAnchorWindows(source.anchor, relevantAnchors, firstLine, lastLine, citationSpacing, multiSignalFacts, makeWindow)];
   }
   const hits = relevantAnchors
     .map((anchor) => ({ line: anchor.startLine ?? firstLine, signal: anchor.matchedSignal?.toLowerCase() ?? "" }))
@@ -424,7 +425,7 @@ function observationWindows(
     const inside = relevantAnchors.filter((anchor) => anchor.startLine !== undefined && anchor.startLine >= start && anchor.startLine <= end);
     for (const anchor of inside) retainedAnchors.add(anchor);
     const primary = inside.at(-1);
-    extraWindows.push(...distinctAnchorWindows(primary, inside, start, end, citationSpacing, makeWindow));
+    extraWindows.push(...distinctAnchorWindows(primary, inside, start, end, citationSpacing, multiSignalFacts, makeWindow));
     return makeWindow(start, end, primary);
   });
   for (let index = anchors.length - 1; index >= 0; index -= 1) {
@@ -440,20 +441,33 @@ function distinctAnchorWindows(
   start: number,
   end: number,
   citationSpacing: number,
+  multiSignalFacts: readonly ProofRequirement[],
   makeWindow: (start: number, end: number, anchor: EvidenceAnchor) => SourceObservation,
 ): SourceObservation[] {
   if (primary?.startLine === undefined) return [];
   const cited = [primary.startLine];
   const observations: SourceObservation[] = [];
   const radius = QUOTATION_SIGNAL_WINDOW_LINES;
+  const addCitation = (anchor: EvidenceAnchor, line: number) => {
+    cited.push(line);
+    observations.push(makeWindow(Math.max(start, line - radius), Math.min(end, line + radius), anchor));
+  };
   // Keep the existing primary citation and add a bounded excerpt for distant hits.
   for (let index = anchors.length - 1; index >= 0; index -= 1) {
     const anchor = anchors[index]!;
     const line = anchor.startLine;
     if (line === undefined || line < start || line > end ||
         cited.some((previous) => Math.abs(previous - line) <= citationSpacing)) continue;
-    cited.push(line);
-    observations.push(makeWindow(Math.max(start, line - radius), Math.min(end, line + radius), anchor));
+    addCitation(anchor, line);
+  }
+  for (const { key, signals } of multiSignalFacts) {
+    const hits = anchors.filter((anchor) => anchor.role === key);
+    const positions = signals.map((signal) => hits.filter((anchor) => anchor.matchedSignal === signal).map((anchor) => anchor.startLine!));
+    const coversFact = (center: number) => positions.every((positionsForSignal) =>
+      positionsForSignal.some((line) => Math.abs(center - line) <= radius));
+    if (cited.some(coversFact)) continue;
+    const center = hits.find((anchor) => coversFact(anchor.startLine!));
+    if (center) addCitation(center, center.startLine!);
   }
   return observations;
 }

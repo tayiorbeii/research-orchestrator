@@ -231,6 +231,15 @@ describe("import blocks and signal proximity", () => {
     expect(assess(implemented(["PostToolUseOutcome"]), [bounded("blk", text)]).status).toBe("partial");
   });
 
+  it.each([
+    ["split import", 'import\n{\n  runHooks,\n  config\n}\nfrom "./engine"'],
+    ["type import", "import type {\n  runHooks,\n  config\n}\nfrom './engine'"],
+    ["split re-export", "export {\n  runHooks,\n  config\n}\nfrom './engine'"],
+  ])("treats a %s as a reference and recognizes the following implementation", (_label, text) => {
+    expect(assess(implemented(["runHooks"]), [bounded("import", text)]).status).toBe("partial");
+    expect(assess(implemented(["runHooks"]), [bounded("body", `${text}\nrunHooks();`)]).status).toBe("supported");
+  });
+
   it("does not mistake destructuring exports for an import block", () => {
     const text = "import { convexAuth } from '@convex-dev/auth/server';\nexport const { auth, signIn } = convexAuth({\n  providers: [],\n});";
     expect(assess(implemented(["convexAuth"]), [bounded("destructure", text, "convex/auth.ts")]).status).toBe("supported");
