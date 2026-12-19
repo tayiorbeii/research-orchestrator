@@ -10,7 +10,7 @@ import type { UntouchedSource } from "./sourceSelection.js";
 import { redactObject } from "./redact.js";
 import { isDependencyManifestPath } from "./assessment/dependencyManifests.js";
 import { ResearchError } from "./errors.js";
-import { importStatementSpans, QUOTATION_SIGNAL_WINDOW_LINES } from "./assessment/types.js";
+import { importStatementSpans, matchesQuotationSignal, QUOTATION_SIGNAL_WINDOW_LINES } from "./assessment/types.js";
 
 export interface CollectedEvidence {
   anchors: EvidenceAnchor[];
@@ -389,6 +389,7 @@ function observationWindows(
   // can substantiate a quotation must retain citations within assessor range.
   const citationSpacing = documentationContextOnly && !classifyImports ? 2 * window : window;
   const multiSignalFacts = citationSpacing === window ? requirements.filter(({ signals }) => signals.length > 1) : [];
+  const sourceLine = (line: number) => lines[line - firstLine] ?? "";
   let importSpans: ReturnType<typeof importStatementSpans> | undefined;
   const makeWindow = (start: number, end: number, anchor?: EvidenceAnchor) => {
     // Preserve whole import statements at the crop boundaries for classification.
@@ -400,7 +401,7 @@ function observationWindows(
     return excerptWindow(source, lines, firstLine, start, end, anchor);
   };
   if (keepWhole) {
-    return [source, ...distinctAnchorWindows(source.anchor, relevantAnchors, firstLine, lastLine, citationSpacing, multiSignalFacts, makeWindow)];
+    return [source, ...distinctAnchorWindows(source.anchor, relevantAnchors, firstLine, lastLine, citationSpacing, multiSignalFacts, sourceLine, makeWindow)];
   }
   const hits = relevantAnchors
     .map((anchor) => ({ line: anchor.startLine ?? firstLine, signal: anchor.matchedSignal?.toLowerCase() ?? "" }))
@@ -425,7 +426,7 @@ function observationWindows(
     const inside = relevantAnchors.filter((anchor) => anchor.startLine !== undefined && anchor.startLine >= start && anchor.startLine <= end);
     for (const anchor of inside) retainedAnchors.add(anchor);
     const primary = inside.at(-1);
-    extraWindows.push(...distinctAnchorWindows(primary, inside, start, end, citationSpacing, multiSignalFacts, makeWindow));
+    extraWindows.push(...distinctAnchorWindows(primary, inside, start, end, citationSpacing, multiSignalFacts, sourceLine, makeWindow));
     return makeWindow(start, end, primary);
   });
   for (let index = anchors.length - 1; index >= 0; index -= 1) {
@@ -442,6 +443,7 @@ function distinctAnchorWindows(
   end: number,
   citationSpacing: number,
   multiSignalFacts: readonly ProofRequirement[],
+  sourceLine: (line: number) => string,
   makeWindow: (start: number, end: number, anchor: EvidenceAnchor) => SourceObservation,
 ): SourceObservation[] {
   if (primary?.startLine === undefined) return [];
@@ -461,7 +463,8 @@ function distinctAnchorWindows(
     addCitation(anchor, line);
   }
   for (const { key, signals } of multiSignalFacts) {
-    const hits = anchors.filter((anchor) => anchor.role === key);
+    const hits = anchors.filter(({ role, startLine, matchedSignal }) => role === key && startLine !== undefined &&
+      matchedSignal !== undefined && matchesQuotationSignal(sourceLine(startLine), matchedSignal));
     const positions = signals.map((signal) => hits.filter((anchor) => anchor.matchedSignal === signal).map((anchor) => anchor.startLine!));
     const coversFact = (center: number) => positions.every((positionsForSignal) =>
       positionsForSignal.some((line) => Math.abs(center - line) <= radius));

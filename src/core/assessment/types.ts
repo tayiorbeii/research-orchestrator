@@ -189,7 +189,11 @@ function quotationSignalWindow(excerpt: string, anchorStart: number, anchorEnd: 
 }
 
 function containsQuotationSignals(excerpt: string, signals: readonly string[]): boolean {
-  return signals.length > 0 && signals.every((signal) => signal.length > 0 && excerpt.includes(signal));
+  return signals.length > 0 && signals.every((signal) => matchesQuotationSignal(excerpt, signal));
+}
+
+export function matchesQuotationSignal(text: string, signal: string): boolean {
+  return signal.length > 0 && text.includes(signal);
 }
 
 /**
@@ -200,7 +204,7 @@ function containsQuotationSignals(excerpt: string, signals: readonly string[]): 
 function signalsNearby(excerpt: string, signals: readonly string[]): boolean {
   if (signals.length < 2) return true;
   const lines = excerpt.split(/\r?\n/);
-  const positions = signals.map((signal) => lines.flatMap((line, index) => line.includes(signal) ? [index] : []));
+  const positions = signals.map((signal) => lines.flatMap((line, index) => matchesQuotationSignal(line, signal) ? [index] : []));
   if (positions.some((list) => list.length === 0)) return false;
   // Any required signal can center the window, regardless of the order in the claim.
   return positions.flat().some((anchor) => positions.every((list) => list.some((index) => Math.abs(index - anchor) <= QUOTATION_SIGNAL_WINDOW_LINES)));

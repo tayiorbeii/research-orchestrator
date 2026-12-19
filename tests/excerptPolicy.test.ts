@@ -199,6 +199,24 @@ describe("source evidence windows", () => {
     expect(observations.find((item) => item.id === result.requiredObservationIds[0])?.anchor?.startLine).toBe(12);
   });
 
+  it("cites the exact middle hit despite lowercase decoys near the primary citation", async () => {
+    const lines = Array<string>(100).fill("// source");
+    const signals = ["prepareRequest", "sendRequest", "finishRequest"];
+    for (const [index, signal] of signals.entries()) {
+      lines[index * 11] = `${signal}();`;
+      lines[74 + index * 3] = `${signal.toLowerCase()}();`;
+    }
+    const brief = draftBriefFromGoal("Find how requests are handled");
+    brief.questions[0]!.obligations[0]!.facts = [{ kind: "quotation", path, signals, claimScope: "implemented" }];
+    const { observations } = await collectEvidence(provider(lines.join("\n")), proofTargetsFromBrief(brief), lifecycle);
+    const result = claimAssessorRegistry.exact_source_quotation!({
+      claimId: "request", questionId: "lifecycle", subject: { repo: lifecycle.repo }, assertion: signals.join(" and "),
+      target: { kind: "quotation", path, signals, claimScope: "implemented" },
+    }, observations);
+    expect(result.status).toBe("supported");
+    expect(observations.find((item) => item.id === result.requiredObservationIds[0])?.anchor?.startLine).toBe(12);
+  });
+
   it("treats a signal in a cropped multiline import as import-only", async () => {
     const lines = Array<string>(400).fill(`// ${"x".repeat(35)}`);
     lines[0] = "import {";
