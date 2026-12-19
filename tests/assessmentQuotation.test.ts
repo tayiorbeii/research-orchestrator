@@ -112,6 +112,78 @@ describe("same-subject quotation targets", () => {
   });
 });
 
+describe("quotation signals near the cited anchor", () => {
+  const assess = claimAssessorRegistry.exact_source_quotation!;
+  const excerptStart = 20;
+  const excerptEnd = 95;
+
+  function anchoredObservation(path: string, anchorLine: number, sourceLines: Record<number, string>): SourceObservation {
+    const lines = Array.from({ length: excerptEnd - excerptStart + 1 }, (_, index) => sourceLines[excerptStart + index] ?? "");
+    const source = observation(`line-${anchorLine}`, lines.join("\n"), path);
+    return {
+      ...source, startLine: excerptStart, endLine: excerptEnd,
+      anchor: { ...source.anchor!, startLine: anchorLine, endLine: anchorLine, matchText: sourceLines[anchorLine]! },
+    };
+  }
+
+  function quotation(path: string, signals: string[]): ClaimSpec {
+    return { ...claim, assertion: signals.join(" and "), target: { kind: "quotation", path, signals } };
+  }
+
+  const processLines = {
+    27: "switch (process.platform) {",
+    28: "  case 'win32':",
+    29: "    exec('taskkill /pid ' + pid + ' /T /F', callback);",
+    30: "    break;",
+    31: "  default:",
+    82: "    process.kill(pid, signal);",
+    83: "}",
+  };
+
+  it("rejects a taskkill signal cited at the distant POSIX call", () => {
+    const source = anchoredObservation("index.js", 82, processLines);
+    expect(assess(quotation("index.js", ["taskkill /pid"]), [source]).status).toBe("unsupported");
+  });
+
+  it("supports the same taskkill signal cited at the command", () => {
+    const source = anchoredObservation("index.js", 29, processLines);
+    expect(assess(quotation("index.js", ["taskkill /pid"]), [source]).status).toBe("supported");
+  });
+
+  it("rejects a required signal 40 lines from the citation even when the signals also co-occur there", () => {
+    const source = anchoredObservation("index.js", 30, {
+      30: "function run() {",
+      42: "  checkStatus();",
+      66: "  checkStatus();",
+      70: "  retryRequest();",
+      71: "}",
+    });
+    expect(assess(quotation("index.js", ["checkStatus", "retryRequest"]), [source]).status).toBe("unsupported");
+  });
+
+  it("supports two signals near a one-line citation, including the last line in the window", () => {
+    const source = anchoredObservation("index.js", 30, {
+      30: "function run() {",
+      36: "  checkStatus();",
+      42: "  retryRequest();",
+      43: "}",
+    });
+    expect(assess(quotation("index.js", ["checkStatus", "retryRequest"]), [source]).status).toBe("supported");
+  });
+
+  it("keeps a cited import as a partial lead when the only substantive use is distant", () => {
+    const source = anchoredObservation("index.js", 40, {
+      27: "import {",
+      28: "  retryRequest,",
+      29: "} from './requests.js';",
+      40: "function run() {",
+      80: "  retryRequest();",
+      81: "}",
+    });
+    expect(assess(quotation("index.js", ["retryRequest"]), [source]).status).toBe("partial");
+  });
+});
+
 describe("import-only mentions are leads, not implementation proof", () => {
   const assess = claimAssessorRegistry.exact_source_quotation!;
   const implemented: ClaimSpec = { ...claim, assertion: "implemented: PostToolUseOutcome", target: { kind: "quotation", signals: ["PostToolUseOutcome"], claimScope: "implemented" } };
