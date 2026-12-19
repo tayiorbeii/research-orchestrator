@@ -4,10 +4,8 @@ import { configValueAssessor } from "./configValue.js";
 import { dependencyDeclarationAssessor } from "./dependencyDeclaration.js";
 import { workflowCommandAssessor } from "./workflowCommand.js";
 import { sameSubject, verdict } from "./verdict.js";
-import { importStatementSpans } from "../importStatementSpans.js";
+import { referenceLinesForObservation } from "./referenceLines.js";
 import { classifySourcePath, isTestSourcePath } from "../sourceSelection.js";
-
-export { importStatementSpans };
 
 export type ClaimTarget =
   | { kind: "dependency"; packageName: string; constraint?: string; file?: string }
@@ -70,7 +68,7 @@ const exactSourceQuotationAssessor: ClaimAssessor = (claim, observations) => {
       if (!containsQuotationSignals(window.text, target.signals) || !signalsNearby(window.text, target.signals)) continue;
       if (target.claimScope !== "advertised" && observation.kind === "repository_file" &&
           classifySourcePath(observation.path ?? "") !== undefined &&
-          hasImportOnlySignal(bound.excerpt, window.start, window.end, target.signals)) {
+          hasImportOnlySignal(observation, bound.excerpt, window.start, window.end, target.signals)) {
         importOnly ??= observation;
         continue;
       }
@@ -131,12 +129,11 @@ function outOfScopeRationale(claim: ClaimSpec, observations: readonly SourceObse
     (leads.length > 0 ? `; ${leads.slice(0, 3).join(", ")} state${leads.length === 1 ? "s" : ""} the signals outside that scope (a lead, not proof).` : ".");
 }
 
-function hasImportOnlySignal(excerpt: string, start: number, end: number, signals: readonly string[]): boolean {
+function hasImportOnlySignal(observation: SourceObservation, excerpt: string, start: number, end: number, signals: readonly string[]): boolean {
   const lines = excerpt.split(/\r?\n/);
-  // An import block can begin before the window, so classify lines before slicing.
-  const importSpans = importStatementSpans(lines);
+  const { spans, offset } = referenceLinesForObservation(observation, lines);
   const window = lines.slice(start, end);
-  return signals.some((signal) => !window.some((line, index) => matchesQuotationSignal(line, signal) && importSpans[start + index] === undefined));
+  return signals.some((signal) => !window.some((line, index) => matchesQuotationSignal(line, signal) && spans[offset + start + index] === undefined));
 }
 
 /** Maximum line distance from the citation and between related quotation signals. */

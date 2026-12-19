@@ -10,7 +10,8 @@ import type { UntouchedSource } from "./sourceSelection.js";
 import { redactObject } from "./redact.js";
 import { isDependencyManifestPath } from "./assessment/dependencyManifests.js";
 import { ResearchError } from "./errors.js";
-import { importStatementSpans, matchesQuotationSignal, QUOTATION_SIGNAL_WINDOW_LINES } from "./assessment/types.js";
+import { matchesQuotationSignal, QUOTATION_SIGNAL_WINDOW_LINES } from "./assessment/types.js";
+import { referenceLineSpans, rememberReferenceLines } from "./assessment/referenceLines.js";
 
 export interface CollectedEvidence {
   anchors: EvidenceAnchor[];
@@ -29,7 +30,7 @@ export interface CollectedEvidence {
 export interface ProofTargets {
   goal: string;
   goalKind: "application" | "research";
-  requirements: readonly ProofRequirement[];
+  requirements: readonly (ProofRequirement & { exactQuotation?: boolean })[];
   /** Whether this brief can use documentation as quotation evidence. */
   hasAdvertisedQuotations?: boolean;
   /** Paths the caller expects; they only prioritize paths already matched. */
@@ -40,7 +41,8 @@ export interface ProofTargets {
 }
 
 export function proofTargetsFromFeatureSpec(spec: FeatureSpec): ProofTargets {
-  return { goal: spec.goal, goalKind: spec.goalKind, requirements: spec.proofRequirements, likelyFiles: spec.likelyFiles, ecosystem: spec.stack, requiredConcepts: spec.requiredConcepts };
+  const requirements = spec.proofRequirements.map((requirement) => ({ ...requirement, exactQuotation: false }));
+  return { goal: spec.goal, goalKind: spec.goalKind, requirements, likelyFiles: spec.likelyFiles, ecosystem: spec.stack, requiredConcepts: spec.requiredConcepts };
 }
 
 const DOCS_PATH_PATTERN = /(^|\/)readme(\.|$)|\.mdx?$|(^|\/)docs\//i;
@@ -77,6 +79,8 @@ export async function collectEvidence(
   const observations: SourceObservation[] = [];
   const warnings: string[] = [];
   const untouched: UntouchedSource[] = [];
+  const quotationRoles = new Set(targets.requirements.filter(({ exactQuotation, key }) =>
+    exactQuotation ?? (targets.goalKind === "research" && key !== "dependency_proof")).map(({ key }) => key));
   let counter = options.anchorOffset ?? 0;
   const nextSequence = () => (options.observationOffset ?? 0) + observations.length + 1;
 
@@ -141,7 +145,7 @@ export async function collectEvidence(
           ...(excerpt !== issue.body ? { redacted: true, redactionNotes: ["Issue content was structurally redacted before storage."] } : {}),
         };
         for (const req of targets.requirements) {
-          const hits = findSignalHits(lines, req.signals, 1);
+          const hits = findSignalHits(lines, req.signals, 1, quotationRoles.has(req.key));
           for (const hit of hits) {
             counter += 1;
             const anchor: EvidenceAnchor = {
@@ -260,7 +264,7 @@ export async function collectEvidence(
       if (req.key === "behavior_proof" && isManifest) continue;
 
       const signals = isDocs && !isResearchProof ? [...req.signals, ...targets.requiredConcepts] : req.signals;
-      const hits = findSignalHits(lines, signals, file.startLine ?? 1).filter(
+      const hits = findSignalHits(lines, signals, file.startLine ?? 1, quotationRoles.has(req.key)).filter(
         (hit) => req.key !== "existence_proof" || candidateRepresentsSignal(candidate, hit.signal),
       );
       if (hits.length === 0) continue;
@@ -296,12 +300,20 @@ export async function collectEvidence(
     // its own observation (original line numbers, own hash); the densest leads.
     const firstLine = file.startLine ?? 1;
     const documentationContextOnly = isDocs && targets.hasAdvertisedQuotations === false;
-    const windows = observationWindows(sourceObservation, anchors, lines, firstLine, isManifest, documentationContextOnly, targets.requirements);
+    const references = sourceObservation.anchor && classifySourcePath(path) !== undefined
+      ? referenceLineSpans(lines, path) : undefined;
+    const windows = observationWindows(sourceObservation, anchors, lines, firstLine, isManifest, documentationContextOnly, targets.requirements, references);
     Object.assign(sourceObservation, windows[0]);
-    for (const window of windows.slice(1)) observations.push({ ...window, id: `obs_${candidate.owner}_${candidate.name}_${nextSequence()}` });
+    if (references) rememberReferenceLines(sourceObservation, references, firstLine);
+    for (const window of windows.slice(1)) {
+      const extra = { ...window, id: `obs_${candidate.owner}_${candidate.name}_${nextSequence()}` };
+      if (references) rememberReferenceLines(extra, references, firstLine);
+      observations.push(extra);
+    }
   }
 
-  return { anchors: dedupeAnchors(anchors), observations, warnings, readPlan: pathsToRead, untouched };
+  if (quotationRoles.size > 0) quotationRoles.add("proposed");
+  return { anchors: dedupeAnchors(anchors, quotationRoles), observations, warnings, readPlan: pathsToRead, untouched };
 }
 
 /** Find bounded, relative configuration/workflow references; never execute them. */
@@ -368,6 +380,7 @@ function observationWindows(
   isManifest: boolean,
   documentationContextOnly: boolean,
   requirements: readonly ProofRequirement[],
+  references: ReturnType<typeof referenceLineSpans> | undefined,
 ): SourceObservation[] {
   const text = source.excerpt;
   if (text === undefined) return [source];
@@ -384,20 +397,15 @@ function observationWindows(
   }
   const lastLine = firstLine + lines.length - 1;
   const window = QUOTATION_SIGNAL_WINDOW_LINES;
-  const classifyImports = classifySourcePath(source.path ?? "") !== undefined;
   // Preserve the coalesced excerpts for documentation leads. Any source that
   // can substantiate a quotation must retain citations within assessor range.
-  const citationSpacing = documentationContextOnly && !classifyImports ? 2 * window : window;
+  const citationSpacing = documentationContextOnly && !references ? 2 * window : window;
   const multiSignalFacts = citationSpacing === window ? requirements.filter(({ signals }) => signals.length > 1) : [];
   const sourceLine = (line: number) => lines[line - firstLine] ?? "";
-  let importSpans: ReturnType<typeof importStatementSpans> | undefined;
   const makeWindow = (start: number, end: number, anchor?: EvidenceAnchor) => {
     // Preserve whole import statements at the crop boundaries for classification.
-    if (classifyImports && (start > firstLine || end < lastLine)) {
-      importSpans ??= importStatementSpans(lines);
-      start = firstLine + (importSpans[start - firstLine]?.start ?? start - firstLine);
-      end = firstLine + (importSpans[end - firstLine]?.end ?? end - firstLine);
-    }
+    start = firstLine + (references?.[start - firstLine]?.start ?? start - firstLine);
+    end = firstLine + (references?.[end - firstLine]?.end ?? end - firstLine);
     return excerptWindow(source, lines, firstLine, start, end, anchor);
   };
   if (keepWhole) {
@@ -540,16 +548,17 @@ interface SignalHit {
 /** Hits per signal kept for excerpt windowing; anchors are deduped to one per signal later. */
 const MAX_HITS_PER_SIGNAL = 25;
 
-function findSignalHits(lines: string[], signals: string[], firstLine = 1): SignalHit[] {
+function findSignalHits(lines: string[], signals: string[], firstLine: number, exactQuotation = false): SignalHit[] {
   const hits: SignalHit[] = [];
   const seen = new Set<string>();
+  const matches = exactQuotation ? matchesQuotationSignal : lineHasSignal;
   for (const signal of signals) {
-    const normalized = signal.trim().toLowerCase();
-    if (!normalized || seen.has(normalized)) continue;
-    seen.add(normalized);
+    const key = exactQuotation ? signal : signal.trim().toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
     let found = 0;
     for (let index = 0; index < lines.length && found < MAX_HITS_PER_SIGNAL; index += 1) {
-      if (!lineHasSignal(lines[index]!, signal)) continue;
+      if (!matches(lines[index]!, signal)) continue;
       hits.push({ line: firstLine + index, text: lines[index]!.trim(), signal });
       found += 1;
     }
@@ -636,10 +645,11 @@ function canQuoteSourceReference(
   return isCandidatePublic(candidate);
 }
 
-function dedupeAnchors(anchors: EvidenceAnchor[]): EvidenceAnchor[] {
+function dedupeAnchors(anchors: EvidenceAnchor[], quotationRoles: ReadonlySet<string>): EvidenceAnchor[] {
   const seen = new Set<string>();
   return anchors.filter((a) => {
-    const signalKey = a.matchedSignal?.toLowerCase() ?? "";
+    const signal = a.matchedSignal ?? "";
+    const signalKey = quotationRoles.has(a.role) ? signal : signal.toLowerCase();
     const key = `${a.repo}:${a.path}:${a.role}:${signalKey}`;
     if (seen.has(key)) return false;
     seen.add(key);

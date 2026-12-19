@@ -36,6 +36,8 @@ export interface ExecuteBriefDeps {
   compileProbes?: typeof compileProbes;
   resumeLedger?: BudgetLedger;
   resumeRun?: ResearchRunV2;
+  /** Keep the legacy goal adapter's broad discovery anchors. */
+  collectGoalLeads?: boolean;
   parentRunId?: string;
   repoVisibility?: ReadonlyMap<string, RepoVisibilityState>;
 }
@@ -288,7 +290,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
   const observations = [] as Awaited<ReturnType<typeof collectEvidence>>["observations"];
   const anchors = [] as Awaited<ReturnType<typeof collectEvidence>>["anchors"];
   const readProvider = budgetedReadProvider(deps.provider, ledger, now);
-  const targets = proofTargetsFromBrief(brief);
+  const targets = proofTargetsFromBrief(brief, { exactQuotations: !deps.collectGoalLeads });
   const readsLeft = () => ledger.limits.fileReads - ledger.consumed.fileReads;
   const unfiledDependencyQuestionIds = new Set(
     brief.questions

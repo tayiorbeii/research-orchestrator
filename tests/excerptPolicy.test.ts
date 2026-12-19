@@ -118,22 +118,70 @@ describe("source evidence windows", () => {
   const path = "src/lifecycle.ts";
   const lifecycle: CandidateRepo = { repo: "org/lifecycle", owner: "org", name: "lifecycle", defaultBranch: "main", discoveredBy: [], matchedPaths: [path], candidateSignals: [] };
 
-  async function collect(lines: string[], signals: string[]) {
+  async function collect(lines: string[], signals: string[], sourcePath = path) {
     const mock = new MockEvidenceProvider();
     mock.getFile = async (input) => ({ provider: "mock", repo: input.repo, path: input.path, content: lines.join("\n") });
     const lifecycleTargets: ProofTargets = {
-      goal: "Research lifecycle behavior", goalKind: "research", likelyFiles: [path], ecosystem: [], requiredConcepts: [],
+      goal: "Research lifecycle behavior", goalKind: "research", likelyFiles: [sourcePath], ecosystem: [], requiredConcepts: [],
       requirements: signals.map((signal, index) => ({ key: `fact-${index}`, description: signal, required: true, signals: [signal] })),
     };
-    return collectEvidence(mock, lifecycleTargets, lifecycle);
+    return collectEvidence(mock, lifecycleTargets, { ...lifecycle, matchedPaths: [sourcePath] });
+  }
+
+  function assess(signals: string[], observations: Awaited<ReturnType<typeof collect>>["observations"], sourcePath = path) {
+    return claimAssessorRegistry.exact_source_quotation!({
+      claimId: "lifecycle", questionId: "lifecycle", subject: { repo: lifecycle.repo }, assertion: signals.join(" and "),
+      target: { kind: "quotation", path: sourcePath, signals, claimScope: "implemented" },
+    }, observations);
   }
 
   function supports(signals: string[], observations: Awaited<ReturnType<typeof collect>>["observations"]) {
-    return claimAssessorRegistry.exact_source_quotation!({
-      claimId: "lifecycle", questionId: "lifecycle", subject: { repo: lifecycle.repo }, assertion: signals.join(" and "),
-      target: { kind: "quotation", path, signals, claimScope: "implemented" },
-    }, observations).status;
+    return assess(signals, observations).status;
   }
+
+  const importCases = [
+    { name: "import after a regex literal", text: "const regex = /[/*'\"]/;\nimport { startWidget } from 'pkg';", main: "partial" },
+    { name: "import after JSX text", text: "const view = <span>/*</span>;\nimport { startWidget } from 'pkg';", path: "src/widget.tsx", main: "partial" },
+    { name: "Unicode import binding", text: 'import {\n  启动部件,\n} from "pkg";', signal: "启动部件", main: "partial" },
+    { name: "absolute Rust use block", text: "use ::pkg::{\n  startWidget,\n};", path: "src/lib.rs", main: "partial" },
+    { name: "commented import", text: "import type {\n  /* comment */\n  startWidget,\n} from 'pkg';", main: "partial" },
+    { name: "commented re-export", text: "export {\n  /* comment */\n  startWidget,\n} from 'pkg';", main: "partial" },
+    { name: "namespace re-export", text: "export * as startWidget from 'pkg';", main: "supported", expected: "partial" },
+    { name: "named re-export", text: "export { startWidget } from 'pkg';", main: "partial" },
+    { name: "Python from import", text: "from pkg.widgets import startWidget", path: "src/widget.py", main: "partial" },
+    { name: "CommonJS require", text: "const { startWidget } = require('pkg');", main: "partial" },
+    { name: "C include", text: '#include "startWidget.h"', path: "src/widget.c", main: "not_assessed" },
+    { name: "ordinary call", text: "startWidget();", main: "supported" },
+    { name: "destructuring export", text: "export const { startWidget } = widgets;", main: "supported" },
+    { name: "import followed by a call", text: "import { startWidget } from 'pkg';\nstartWidget();", main: "supported" },
+    { name: "split import opener", text: "import\n{\n  startWidget,\n}\nfrom 'pkg';", main: "supported", expected: "partial" },
+    { name: "import inside a template literal", text: "const code = `\nimport {\n  startWidget,\n} from 'pkg';\n`;", main: "partial", expected: "supported" },
+  ];
+
+  // The main column was measured with the assessor at 571cc2c. The explicit
+  // overrides preserve support for template text and recognize split/reference syntax.
+  it.each(importCases)("preserves import classification for $name", async ({ text, signal = "startWidget", path: sourcePath = path, main, expected }) => {
+    const { observations } = await collect(text.split("\n"), [signal], sourcePath);
+    expect(assess([signal], observations, sourcePath).status).toBe(expected ?? main);
+  });
+
+  it("keeps import context for a cropped Unicode binding", async () => {
+    const lines = ["import {", ...Array<string>(30).fill("  // padding"), "  启动部件,", '} from "pkg";',
+      ...Array<string>(400).fill(`// ${"x".repeat(35)}`)];
+    const { observations } = await collect(lines, ["启动部件"]);
+    expect(supports(["启动部件"], observations)).toBe("partial");
+  });
+
+  it("cites line 46 when 25 wrong-case hits precede the exact calls", async () => {
+    const lines = [...Array<string>(25).fill("STARTWIDGET(); WRITEWIDGET();"), ...Array<string>(20).fill("// padding"), "startWidget(); writeWidget();"];
+    const signals = ["startWidget", "writeWidget"];
+    const brief = draftBriefFromGoal("Find how widgets are started and written");
+    brief.questions[0]!.obligations[0]!.facts = [{ kind: "quotation", path, signals, claimScope: "implemented" }];
+    const { observations } = await collectEvidence(provider(lines.join("\n")), proofTargetsFromBrief(brief), lifecycle);
+    const result = assess(signals, observations);
+    expect(result.status).toBe("supported");
+    expect(observations.find(({ id }) => id === result.requiredObservationIds[0])?.anchor?.startLine).toBe(46);
+  });
 
   it("cites both the Windows and POSIX calls in distinct windows of one small file", async () => {
     const lines = Array<string>(82).fill("// source");
