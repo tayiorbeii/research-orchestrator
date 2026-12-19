@@ -25,6 +25,7 @@ import {
 
 export interface ExecuteBriefDeps {
   provider: EvidenceProvider;
+  signal?: AbortSignal;
   slug?: string;
   now?: () => Date;
   deterministic?: boolean;
@@ -59,6 +60,8 @@ const REINVESTMENT_ROUND_READS = 8;
 
 /** Executes only validated, ready briefs. Seeds skip search while retaining reads and assessment. */
 export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps): Promise<ResearchRunV2> {
+  const { signal } = deps;
+  signal?.throwIfAborted();
   const validate = deps.validateBrief ?? validateBrief;
   const brief = validate(input).brief;
   const resumeProvider = deps.resumeRun
@@ -131,6 +134,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
   warnings.push(...seedPathWarnings(brief));
 
   const attemptProbe = async (probe: SearchProbeV2): Promise<void> => {
+    signal?.throwIfAborted();
     const started = Date.now();
     if ((ledger.reserved?.queryUnits ?? 0) > 0) ledger.reserved = { queryUnits: ledger.reserved!.queryUnits - 1 };
     const remaining = ledger.limits.queryUnits - ledger.consumed.queryUnits;
@@ -162,6 +166,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
       const truncated = found.some((result) => result.truncated);
       outcomes.push({ probeId: probe.id, status: "succeeded", resultClass: truncated ? "pagination_limit" : found.length === 0 ? "empty" : "relevant_leads", basis: truncated ? `Provider marked results incomplete (${found.length} lead(s) returned).` : found.length === 0 ? "Provider returned zero results for this query." : `Provider returned ${found.length} result(s).`, ...(truncated ? { truncated: true } : {}), resultIds, queryUnits: 1, requestCount, durationMs: elapsedSince(started), predecessorProbeIds: probe.predecessorProbeIds });
     } catch (error) {
+      signal?.throwIfAborted();
       ledger.consumed.queryUnits += 1;
       ledger.consumed.rpcCount += 1;
       const failureKind = probeFailureKind(error);
@@ -199,6 +204,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
     if (refinements.length && ledger.consumed.queryUnits < ledger.limits.queryUnits && now().getTime() < Date.parse(ledger.deadlineAt ?? createdAt)) {
       ledger.consumed.refinementRounds += 1;
       for (const probe of refinements) {
+        signal?.throwIfAborted();
         if (ledger.consumed.queryUnits >= ledger.limits.queryUnits || now().getTime() >= Date.parse(ledger.deadlineAt ?? createdAt)) break;
         const started = now().getTime();
         try {
@@ -211,6 +217,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
           outcomes.push({ probeId: probe.id, status: "succeeded", resultClass: found.some((result) => result.truncated) ? "pagination_limit" : found.length ? "relevant_leads" : "empty", basis: found.length ? `Refined provider query returned ${found.length} lead(s).` : "Refined provider query returned zero results.", ...(found.some((result) => result.truncated) ? { truncated: true } : {}), resultIds: found.map((result) => `${result.repo}:${result.path}`), queryUnits: 1, requestCount: 1, durationMs: elapsedSince(started), predecessorProbeIds: probe.predecessorProbeIds });
           scheduled.push(probe);
         } catch (error) {
+          signal?.throwIfAborted();
           ledger.consumed.queryUnits += 1;
           ledger.consumed.rpcCount += 1;
           ledger.consumed.refinementProbes += 1;
@@ -271,6 +278,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
   const candidates: CandidateRepo[] = [];
   const repoLanguages = new Map<string, string>();
   for (const repo of repoNames) {
+    signal?.throwIfAborted();
     if (now().getTime() >= Date.parse(ledger.deadlineAt ?? createdAt)) {
       ledger.cancelled = true;
       break;
@@ -360,6 +368,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
     return [];
   };
   for (const [index, candidate] of candidates.entries()) {
+    signal?.throwIfAborted();
     if (index >= (deps.maxReposToProve ?? candidates.length)) continue;
     if (readsLeft() > 0 && !ledger.cancelled && now().getTime() < Date.parse(ledger.deadlineAt ?? createdAt)) {
       const discovered = await discoverDependencyManifests(candidate, candidate.matchedPaths);
@@ -422,6 +431,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
     let crossEcoReads = 0;
     const seenNow = observed();
     for (const [index, candidate] of pool.entries()) {
+      signal?.throwIfAborted();
       if (maxIndex !== undefined && index >= maxIndex) continue;
       if (manifestDiscoveryAttempted.has(candidate.repo)) continue;
       if (readsLeft() <= 0 || ledger.cancelled || now().getTime() >= Date.parse(ledger.deadlineAt ?? createdAt)) break;
@@ -469,6 +479,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
   const promotionCap = deps.maxReposToProve === undefined ? (deps.maxCandidates ?? 25) : 0;
   let promoted = 0;
   for (let round = 1; round <= REINVESTMENT_ROUNDS; round += 1) {
+    signal?.throwIfAborted();
     const pending = unresolvedRequired();
     if (pending.length === 0 || readsLeft() <= 0 || ledger.cancelled || now().getTime() >= Date.parse(ledger.deadlineAt ?? createdAt)) break;
     const seen = observed();

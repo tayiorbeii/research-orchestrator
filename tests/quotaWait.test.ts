@@ -48,6 +48,38 @@ it("makes one immediate reserve attempt when no deadline is set", async () => {
   expect(f.sleep).not.toHaveBeenCalled();
 });
 
+it("rejects an overslept quota wait before retrying the reservation", async () => {
+  const f = fixture(1_201);
+  const sleep = (ms: number) => f.sleep(ms + 2);
+  await expect(reserveWithWait(f.quota, "code_search", 1, { ...f.options, sleep }))
+    .rejects.toMatchObject({ code: "rate_limited" });
+  expect(f.tryReserveWithWait).toHaveBeenCalledTimes(1);
+});
+
+it.each(["REST", "gh"] as const)("aborts a waiting %s search without starting a request", async (transport) => {
+  const f = fixture(1_201);
+  const controller = new AbortController();
+  const entered = Promise.withResolvers<void>();
+  const quotaWait = {
+    ...f.options, signal: controller.signal,
+    sleep: (ms: number) => { entered.resolve(); return f.sleep(ms).then(() => new Promise<void>(() => {})); },
+  };
+  const run = vi.fn(async () => ({ stdout: Buffer.from("HTTP/2 200\r\nContent-Type: application/json\r\n\r\n{}"), exitCode: 0 }));
+  const fetchImpl = vi.fn(async () => Response.json({ items: [] }));
+  const pending = transport === "REST"
+    ? new GitHubEvidenceProvider({ quota: f.quota, quotaWait, fetchImpl }).searchCode([
+        { id: "probe", query: "example", kind: "high_precision", rationale: "", expectedSignals: [] },
+      ])
+    : new GhApi({ quota: f.quota, quotaWait, runner: { run } }).request("search/code", [], "code_search");
+  await entered.promise;
+  controller.abort();
+  await expect(Promise.race([pending, new Promise((resolve) => setTimeout(resolve, 100))]))
+    .rejects.toMatchObject({ name: "AbortError" });
+  expect(f.tryReserveWithWait).toHaveBeenCalledTimes(1);
+  expect(fetchImpl).not.toHaveBeenCalled();
+  expect(run).not.toHaveBeenCalled();
+});
+
 it("falls back to reserve when the coordinator provides no wait estimate", async () => {
   const f = fixture(1_201);
   const quota = { ...f.quota, tryReserveWithWait: undefined };

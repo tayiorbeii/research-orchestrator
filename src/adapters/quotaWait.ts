@@ -11,6 +11,7 @@ export interface QuotaWaitOptions {
   deadline?: RunDeadline;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
+  signal?: AbortSignal;
 }
 
 const runDeadlines = new WeakMap<object, RunDeadline>();
@@ -30,6 +31,8 @@ export async function reserveWithWait(
   opts: QuotaWaitOptions = {},
   refusalError?: (snapshot: QuotaSnapshot) => ResearchError,
 ): Promise<QuotaReservation> {
+  const { signal } = opts;
+  signal?.throwIfAborted();
   const deadlineAt = opts.deadline?.deadlineAt;
   if (deadlineAt === undefined || !quota.tryReserveWithWait) {
     const reservation = await Effect.runPromise(quota.reserve(resource, units));
@@ -39,7 +42,6 @@ export async function reserveWithWait(
   }
 
   const now = opts.now ?? Date.now;
-  const sleep = opts.sleep ?? setTimeout;
   for (;;) {
     const attempt = await Effect.runPromise(quota.tryReserveWithWait(resource, units));
     if (attempt.allowed) return attempt.reservation;
@@ -49,6 +51,28 @@ export async function reserveWithWait(
         `GitHub quota for ${resource} requires a ${attempt.waitMs} ms wait, which reaches or exceeds the run deadline (${new Date(deadlineAt).toUTCString()}).`,
       );
     }
-    await sleep(attempt.waitMs);
+    if (opts.sleep) {
+      await sleepWithSignal(opts.sleep, attempt.waitMs, signal);
+    } else {
+      await setTimeout(attempt.waitMs, undefined, { signal });
+    }
+    signal?.throwIfAborted();
+    if (now() >= deadlineAt) {
+      throw new ResearchError("rate_limited", `GitHub quota wait for ${resource} reached the run deadline.`);
+    }
   }
+}
+
+function sleepWithSignal(sleep: (ms: number) => Promise<void>, ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return sleep(ms);
+  signal.throwIfAborted();
+  return new Promise<void>((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    Promise.resolve().then(() => {
+      signal.throwIfAborted();
+      return sleep(ms);
+    }).then(resolve, reject)
+      .finally(() => signal.removeEventListener("abort", abort));
+  });
 }

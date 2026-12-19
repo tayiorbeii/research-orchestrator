@@ -150,10 +150,10 @@ export function createGhRunner(config: { maxStdoutBytes?: number; timeoutMs?: nu
   };
 }
 
-export async function hasGhAuth(runner: GhCommandRunner): Promise<boolean> {
+export async function hasGhAuth(runner: GhCommandRunner, signal?: AbortSignal): Promise<boolean> {
   try {
     const result = await runner.run(["auth", "status", "--hostname", "github.com"], {
-      discardOutput: true, timeoutMs: 5_000,
+      discardOutput: true, timeoutMs: 5_000, ...(signal ? { signal } : {}),
     });
     return result.exitCode === 0;
   } catch {

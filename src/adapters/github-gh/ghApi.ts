@@ -97,19 +97,27 @@ export class GhApi {
   }
 
   async request(endpoint: string, args: string[] = [], resource: QuotaResource = "core"): Promise<HttpFrame> {
+    const signal = this.quotaWait?.signal;
+    signal?.throwIfAborted();
     const reservation = this.quota
       ? await reserveWithWait(this.quota, resource, 1, this.quotaWait, (snapshot) => new GhRateLimitError({
         ...snapshot,
         ...(snapshot.cooldownUntil !== undefined ? { retryAfterMs: Math.max(0, snapshot.cooldownUntil - this.nowMs()) } : {}),
       }))
       : undefined;
+    if (signal?.aborted) {
+      if (reservation) await Effect.runPromise(reservation.release());
+      signal.throwIfAborted();
+    }
     let result;
     try {
-      result = await this.runner.run(["api", "--include", "--hostname", this.hostname, endpoint, ...args]);
+      const command = ["api", "--include", "--hostname", this.hostname, endpoint, ...args];
+      result = signal ? await this.runner.run(command, { signal }) : await this.runner.run(command);
     } catch (error) {
       if (reservation && error instanceof GhRunnerError && error.beforeSpawn) {
         await Effect.runPromise(reservation.release());
       }
+      signal?.throwIfAborted();
       if (error instanceof GhRunnerError && error.reason === "launch") {
         throw providerNotConfigured("GitHub CLI", AUTH_HINT);
       }

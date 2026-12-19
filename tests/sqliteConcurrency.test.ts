@@ -3,7 +3,9 @@ import { once } from "node:events";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
+import type { CachedEvidenceProvider } from "../src/adapters/sqlite-store/CachedEvidenceProvider.js";
+import { resolveManagedEvidenceProvider } from "../src/surfaces/layers.js";
 
 const childScript = `
   import { once } from "node:events";
@@ -86,6 +88,25 @@ it("coordinates 24 reservations across two OS processes without exceeding 10 cod
     rmSync(root, { recursive: true, force: true });
   }
 }, 15_000);
+
+it("shares the REST quota scope when the same selected credential has a different fallback", async () => {
+  const fetchImpl = async () => Response.json({});
+  async function scope(fallback?: string) {
+    vi.stubEnv("GITHUB_TOKEN", "fixture-primary");
+    vi.stubEnv("GH_TOKEN", fallback);
+    const managed = await resolveManagedEvidenceProvider({ mode: "github", fetchImpl });
+    try {
+      return (managed.provider as CachedEvidenceProvider).quotaCoordinator.authScopeHash;
+    } finally {
+      await managed.close();
+    }
+  }
+  try {
+    expect(await scope("fixture-fallback")).toBe(await scope());
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
 
 it("uses one quota window when processes open the default cache from different directories", () => {
   const root = process.env.RESEARCH_ORCHESTRATOR_CACHE_DIR!;

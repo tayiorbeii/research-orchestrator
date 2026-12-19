@@ -61,6 +61,7 @@ export interface FindDependencies extends FindQuotaHooks {
   provider: EvidenceProvider;
   runs: RunStore;
   noCache?: boolean;
+  signal?: AbortSignal;
   resumeRun?: ResearchRunV2;
   executeBrief?: typeof executeBrief;
   draftBriefFromGoal?: typeof draftBriefFromGoal;
@@ -85,7 +86,8 @@ export async function loadFindParent(runs: RunStore, runId: string, providerName
 }
 
 export async function findImplementations(parsed: FindImplementationsInput, deps: FindDependencies) {
-  const { provider: rawProvider, runs } = deps;
+  const { provider: rawProvider, runs, signal } = deps;
+  signal?.throwIfAborted();
   const { provider, visibility } = trackRepoVisibility(rawProvider);
   const resumeRun = parsed.resumeRunId
     ? deps.resumeRun ?? await loadFindParent(runs, parsed.resumeRunId, provider.name, parsed.brief?.id)
@@ -108,6 +110,7 @@ export async function findImplementations(parsed: FindImplementationsInput, deps
   reportCodeSearchQuota(deps.quotaSnapshot, now, deadlineAt);
   const run = await (deps.executeBrief ?? executeBrief)({ ...brief, budgets }, {
     provider,
+    signal,
     slug: parsed.slug,
     maxCandidates: parsed.maxCandidates ?? (live ? LIVE_DEFAULT_MAX_CANDIDATES : undefined),
     maxReposToProve: parsed.maxReposToProve,
@@ -117,6 +120,7 @@ export async function findImplementations(parsed: FindImplementationsInput, deps
     parentRunId: resumeRun?.id,
     repoVisibility: live ? visibility : undefined,
   });
+  signal?.throwIfAborted();
   const evidence = runAnchors(run);
   if (live) {
     const publicBefore = new Set<string>();
@@ -125,6 +129,7 @@ export async function findImplementations(parsed: FindImplementationsInput, deps
     }
     const reposToVerify = collectPublicReposForReverification(run, evidence, visibility);
     await mapWithConcurrency(reposToVerify, 4, (repo) => verifyLiveRepoVisibility(provider, repo));
+    signal?.throwIfAborted();
     const downgradedRepos = new Set<string>();
     for (const key of publicBefore) {
       if (visibility.get(key) !== "public") downgradedRepos.add(key);

@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { SqliteCacheStore, SqliteQuotaCoordinator } from "../adapters/sqlite-store/index.js";
 import { GhGitHubEvidenceProvider } from "../adapters/github-gh/index.js";
 import { createGhRunner, hasGhAuth } from "../adapters/github-gh/ghRunner.js";
-import { GitHubEvidenceProvider } from "../adapters/GitHubEvidenceProvider.js";
+import { GitHubEvidenceProvider, githubRestTokenFromEnv } from "../adapters/GitHubEvidenceProvider.js";
 import type { GitHubEvidenceProviderConfig } from "../adapters/GitHubEvidenceProvider.js";
 import { MockEvidenceProvider } from "../adapters/MockEvidenceProvider.js";
 import { attachRunDeadline, runDeadlineOf, type RunDeadline } from "../adapters/quotaWait.js";
@@ -28,24 +28,24 @@ export interface LiveLayerOptions {
 }
 
 const SqliteServices = Context.Service<{ cache: SqliteCacheStore; quota: SqliteQuotaCoordinator }>("research-orchestrator/SqliteServices");
-const getRestProvider = (options: LiveLayerOptions, quota?: QuotaCoordinator, deadline?: RunDeadline) => new GitHubEvidenceProvider({
+const getRestProvider = (options: LiveLayerOptions & EvidenceOptions, token?: string, quota?: QuotaCoordinator, deadline?: RunDeadline) => new GitHubEvidenceProvider({
+  token,
   fetchImpl: options.fetchImpl,
   quota,
-  quotaWait: { deadline },
+  quotaWait: { deadline, signal: options.signal },
 });
 const asEffect = <A>(run: () => Promise<A>) => Effect.tryPromise({ try: run, catch: (error) => error });
 
-export function sqliteLayer(options: Pick<LiveLayerOptions, "cacheDir"> = {}) {
+export function sqliteLayer(options: Pick<LiveLayerOptions, "cacheDir"> = {}, authScope = "gh:github.com") {
   const cacheDir = resolveCacheDir(options.cacheDir);
   const adapters = Layer.effect(SqliteServices, Effect.gen(function* () {
     const [{ scopedResearchDb }, { SqliteCacheStore, SqliteQuotaCoordinator }] = yield* asEffect(() => Promise.all([
       import("../adapters/sqlite-store/db.js"), import("../adapters/sqlite-store/index.js"),
     ]));
     const handle = yield* scopedResearchDb({ dbPath: join(cacheDir, "store.sqlite") });
-    const authScopeHash = process.env.GH_TOKEN?.trim() || process.env.GITHUB_TOKEN?.trim() || "gh:github.com";
     return {
-      cache: new SqliteCacheStore(handle, { authScopeHash }),
-      quota: new SqliteQuotaCoordinator(handle, { authScopeHash }),
+      cache: new SqliteCacheStore(handle, { authScopeHash: authScope }),
+      quota: new SqliteQuotaCoordinator(handle, { authScopeHash: authScope }),
     };
   }));
   return Layer.mergeAll(
@@ -56,6 +56,8 @@ export function sqliteLayer(options: Pick<LiveLayerOptions, "cacheDir"> = {}) {
 
 export function evidenceProviderEffect(input: EvidenceOptions & LiveLayerOptions = {}): Effect.Effect<EvidenceProvider, unknown, Scope.Scope> {
   return Effect.gen(function* () {
+    const { signal } = input;
+    signal?.throwIfAborted();
     const mode = input.mode ?? "github";
     if (mode === "mock") return new MockEvidenceProvider();
     if (mode !== "github" && mode !== "gh") {
@@ -67,24 +69,28 @@ export function evidenceProviderEffect(input: EvidenceOptions & LiveLayerOptions
     }
 
     const runner = createGhRunner();
-    const hasGh = (mode === "gh" || !input.fetchImpl) && (yield* Effect.promise(() => hasGhAuth(runner)));
+    const hasGh = (mode === "gh" || !input.fetchImpl) && (yield* Effect.promise((effectSignal) =>
+      hasGhAuth(runner, signal ? AbortSignal.any([signal, effectSignal]) : effectSignal)));
+    signal?.throwIfAborted();
     if (mode === "gh" && !hasGh) {
       return yield* Effect.fail(providerNotConfigured("GitHub CLI", "Install gh and authenticate it for github.com, then retry."));
     }
-    const hasTokenEnv = Boolean(process.env.GITHUB_TOKEN?.trim() || process.env.GH_TOKEN?.trim());
-    if (!hasGh && !hasTokenEnv && !input.fetchImpl) {
+    const restToken = hasGh ? undefined : githubRestTokenFromEnv();
+    if (!hasGh && !restToken && !input.fetchImpl) {
       return yield* Effect.fail(providerNotConfigured("GitHub", "Run `gh auth login` or set GITHUB_TOKEN/GH_TOKEN, then retry."));
     }
-    if (input.noCache) return hasGh ? new GhGitHubEvidenceProvider({ runner, metadataTtlMs: 0 }) : getRestProvider(input);
+    if (input.noCache) return hasGh
+      ? new GhGitHubEvidenceProvider({ runner, quotaWait: { signal }, metadataTtlMs: 0 })
+      : getRestProvider(input, restToken);
 
     const { cache, quota } = yield* Effect.mapError(
-      Layer.build(sqliteLayer(input)).pipe(Effect.map((context) => Context.get(context, SqliteServices))),
+      Layer.build(sqliteLayer(input, restToken)).pipe(Effect.map((context) => Context.get(context, SqliteServices))),
       () => new ResearchError("incomplete_results", "The SQLite evidence cache could not be opened.", { recoverable: false }),
     );
     const deadline: RunDeadline = {};
     const provider = hasGh
-      ? new GhGitHubEvidenceProvider({ runner, cache, quota, quotaWait: { deadline }, metadataTtlMs: 0 })
-      : getRestProvider(input, quota, deadline);
+      ? new GhGitHubEvidenceProvider({ runner, cache, quota, quotaWait: { deadline, signal }, metadataTtlMs: 0 })
+      : getRestProvider(input, restToken, quota, deadline);
     const { CachedEvidenceProvider } = yield* asEffect(() => import("../adapters/sqlite-store/index.js"));
     const cached = new CachedEvidenceProvider(provider, cache, quota, { metadataTtlMs: 0 });
     attachRunDeadline(cached, deadline);

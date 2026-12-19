@@ -1,9 +1,17 @@
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { ErrorCode } from "@modelcontextprotocol/sdk/types.js";
+import { setTimeout as delay } from "node:timers/promises";
+import { Effect } from "effect";
 import { expect, it, vi } from "vitest";
+import { GitHubEvidenceProvider } from "../src/adapters/GitHubEvidenceProvider.js";
 import { MockEvidenceProvider } from "../src/adapters/MockEvidenceProvider.js";
+import { SqliteQuotaCoordinator } from "../src/adapters/sqlite-store/index.js";
 import { FileResearchCache } from "../src/cache/FileResearchCache.js";
 import { executeBrief } from "../src/core/brief/executeBrief.js";
 import { findImplementations } from "../src/core/contracts/findImplementations.js";
 import type { QuotaSnapshot } from "../src/core/ports/QuotaCoordinator.js";
+import { createServer } from "../src/mcp/server.js";
 
 const now = 100_000;
 const input = { goal: "Find examples of a package declaration.", mode: "mock", noCache: true } as const;
@@ -46,3 +54,58 @@ it("prints only known code-search quota and tolerates a failed snapshot", async 
     stderr.mockRestore();
   }
 });
+
+it.each([
+  ["research.find", "cancel"],
+  ["research.findImplementations", "cancel"],
+  ["research.find", "timeout"],
+] as const)("stops %s quota retries on MCP %s", async (name, stop) => {
+  const entered = Promise.withResolvers<void>();
+  const settled = Promise.withResolvers<unknown>();
+  const reserve = vi.spyOn(SqliteQuotaCoordinator.prototype, "tryReserveWithWait").mockImplementation(() => {
+    entered.resolve();
+    return Effect.succeed({ allowed: false, waitMs: 2_000, reason: "sliding_window" });
+  });
+  const original = GitHubEvidenceProvider.prototype.searchCode;
+  const search = vi.spyOn(GitHubEvidenceProvider.prototype, "searchCode").mockImplementation(async function (
+    this: GitHubEvidenceProvider, probes,
+  ) {
+    try {
+      const result = await original.call(this, probes);
+      settled.resolve(undefined);
+      return result;
+    } catch (error) {
+      settled.resolve(error);
+      throw error;
+    }
+  });
+  const fetchImpl = vi.fn(async () => Response.json({ items: [] }));
+  const server = createServer({ fetchImpl, timeoutMsFor: () => 500 });
+  const client = new Client({ name: "test-client", version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const controller = new AbortController();
+  try {
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const reply = client.callTool({ name, arguments: {
+      goal: "Build a Next.js + Convex app with email magic links via Resend.",
+    } }, undefined, { signal: controller.signal });
+    const outcome = reply.then((result) => ({ result }), (error: unknown) => ({ error }));
+    expect(await Promise.race([entered.promise.then(() => "waiting"), outcome])).toBe("waiting");
+    if (stop === "cancel") controller.abort();
+    else await vi.advanceTimersByTimeAsync(500);
+    expect(await outcome).toMatchObject({ error: stop === "cancel"
+      ? { code: ErrorCode.RequestTimeout } : { code: ErrorCode.InternalError, message: expect.stringContaining("timed out") } });
+    expect(await Promise.race([settled.promise, delay(500)]))
+      .toMatchObject({ name: "AbortError" });
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(reserve).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+    controller.abort();
+    await client.close();
+    search.mockRestore();
+    reserve.mockRestore();
+  }
+}, 10_000);

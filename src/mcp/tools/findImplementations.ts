@@ -25,7 +25,7 @@ export async function resolveProvider(mode?: string) {
 export async function findImplementations(
   input: unknown,
   deps: Partial<Pick<FindDependencies, "executeBrief" | "draftBriefFromGoal" | "validateBrief">> = {},
-  options: LiveLayerOptions = {},
+  options: LiveLayerOptions & Pick<EvidenceOptions, "signal"> = {},
 ) {
   const parsed = decodeStrictSync(findImplementationsInputSchema, input);
   const cacheDir = resolveCacheDir(options.cacheDir);
@@ -33,7 +33,7 @@ export async function findImplementations(
   const managed = await resolveManagedEvidenceProvider({ ...options, ...providerOptions, cacheDir });
   try {
     return await find(parsed, {
-      ...deps, provider: managed.provider, runs: new FileResearchCache(cacheDir), noCache: options.noCache,
+      ...deps, provider: managed.provider, runs: new FileResearchCache(cacheDir), noCache: options.noCache, signal: options.signal,
       ...findQuotaHooks(managed.provider),
     });
   } finally {
