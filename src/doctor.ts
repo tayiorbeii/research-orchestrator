@@ -67,9 +67,11 @@ function parseQuota(body: string) {
   }
   const resources = asRecord(asRecord(payload)?.resources);
   if (!resources) return;
-  const codeSearch = readBucket(Object.hasOwn(resources, "code_search") ? resources.code_search : resources.search);
   const core = readBucket(resources.core);
-  if (!codeSearch || !core || !isNonnegativeInteger(codeSearch.reset)) return;
+  if (!core) return;
+  if (!Object.hasOwn(resources, "code_search")) return { core };
+  const codeSearch = readBucket(resources.code_search);
+  if (!codeSearch || !isNonnegativeInteger(codeSearch.reset)) return;
   const reset = new Date(codeSearch.reset * 1_000);
   if (!Number.isFinite(reset.getTime())) return;
   return { codeSearch, core, resetTime: reset.toTimeString().slice(0, 8) };
@@ -95,6 +97,10 @@ async function reportQuota(
     return;
   }
   const { codeSearch, core, resetTime } = quota;
+  if (!codeSearch) {
+    log(`quota: code_search unavailable, core ${core.remaining}/${core.limit}`);
+    return;
+  }
   log(`quota: code_search ${codeSearch.remaining}/${codeSearch.limit} (resets ${resetTime}), core ${core.remaining}/${core.limit}`);
   if (codeSearch.remaining < 3) {
     log("warning: code-search quota is low; run at most 2 live finds at once per GitHub identity or stagger starts ~60s apart.");
