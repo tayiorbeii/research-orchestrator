@@ -156,7 +156,7 @@ it.each([
   ["network failure", undefined, {}, true, 2],
   ["server error", 503, {}, true, 2],
   ["missing repository", 404, {}, false, 2],
-  ["inaccessible repository", 403, {}, false, 2],
+  ["ambiguous REST 403", 403, {}, true, 2],
 ] as const)("withholds public run evidence and applies shared cache policy after %s", async (scenario, status, headers, keepBlob, requestCount) => {
   let clock = now;
   const deadline: { deadlineAt?: number } = {};
@@ -164,7 +164,8 @@ it.each([
     full_name: repo, owner: { login: "example" }, name: "source", private: false,
   })).mockImplementation(async () => {
     if (status === undefined) throw new TypeError("network unavailable");
-    const message = scenario === "rate limit in response body" ? "API rate limit exceeded" : "Request failed";
+    const message = scenario === "rate limit in response body" ? "API rate limit exceeded"
+      : scenario === "ambiguous REST 403" ? "Resource not accessible by personal access token" : "Request failed";
     return Response.json({ message }, { status, headers });
   });
   const provider = new CachedEvidenceProvider(new GitHubEvidenceProvider({

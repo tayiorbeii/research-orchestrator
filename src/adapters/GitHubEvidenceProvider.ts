@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { Effect } from "effect";
-import { GITHUB_PRIMARY_LIMIT_MESSAGE, isRepoDenialStatus, repoVisibility } from "./githubVisibility.js";
+import { GITHUB_RATE_LIMIT_MESSAGE, GITHUB_SECONDARY_LIMIT_MESSAGE, githubErrorMessage, isRepoDenialStatus, repoVisibility } from "./githubVisibility.js";
 import { repositoryPath } from "./github-gh/ghApi.js";
 import { sliceFile } from "./github-gh/fileSlicer.js";
 import { reserveWithWait, type QuotaWaitOptions } from "./quotaWait.js";
@@ -61,7 +61,6 @@ const PR_FILES_PAGE_SIZE = 100;
 const OBJECT_CONTENT_ACCEPT = "application/vnd.github.object+json";
 const RAW_CONTENT_ACCEPT = "application/vnd.github.raw+json";
 const HTTP_STATUS = Symbol("httpStatus");
-const SECONDARY_RATE_LIMIT_RE = /secondary rate limit|abuse detection|temporarily throttled|too many requests/i;
 
 const NOT_CONFIGURED_HINT =
   "Run `gh auth login` or set GITHUB_TOKEN/GH_TOKEN, then retry; alternatively pass { token } or use --mock.";
@@ -162,11 +161,10 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
     if (!response.ok) {
       const bodyBuffer = await readResponseBuffer(response);
       const errorText = bodyBuffer.toString("utf8");
-      const message = extractGitHubMessage(errorText);
-      const hasSecondaryBody = SECONDARY_RATE_LIMIT_RE.test(message);
+      const message = response.status === 403 ? githubErrorMessage(errorText) : "";
       const isSecondary = response.status === 429
         || (response.status >= 400 && response.headers.get("retry-after") !== null)
-        || (response.status === 403 && hasSecondaryBody);
+        || GITHUB_SECONDARY_LIMIT_MESSAGE.test(message);
       const update: RateLimitHeaderUpdate = isSecondary
         ? {
             ...baseUpdate,
@@ -177,7 +175,7 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
           }
         : baseUpdate;
       await this.recordRateLimit(update);
-      if (isSecondary || (response.status === 403 && (update.remaining === 0 || GITHUB_PRIMARY_LIMIT_MESSAGE.test(message)))) {
+      if (isSecondary || (response.status === 403 && (update.remaining === 0 || GITHUB_RATE_LIMIT_MESSAGE.test(message)))) {
         throw withHttpStatus(
           new ResearchError("rate_limited", `GitHub rate limited (${response.status}) for ${safePath}.`, {
             recoverable: true,
@@ -949,14 +947,4 @@ function parseNonNegative(value: string | null): number | undefined {
   if (value === null || !/^\d+$/.test(value.trim())) return undefined;
   const parsed = Number(value.trim());
   return Number.isSafeInteger(parsed) ? parsed : undefined;
-}
-
-function extractGitHubMessage(body: string): string {
-  if (!body) return "";
-  try {
-    const parsed = JSON.parse(body) as { message?: unknown };
-    return typeof parsed?.message === "string" ? parsed.message : body;
-  } catch {
-    return body;
-  }
 }

@@ -4,7 +4,7 @@ import { providerNotConfigured, ResearchError } from "../../core/errors.js";
 import type { CacheStore } from "../../core/ports/CacheStore.js";
 import type { QuotaCoordinator, QuotaResource, RateLimitHeaderUpdate } from "../../core/ports/QuotaCoordinator.js";
 import { markCachedVisibilityResult } from "../../core/ports/ResearchRuntime.js";
-import { GITHUB_PRIMARY_LIMIT_MESSAGE } from "../githubVisibility.js";
+import { GITHUB_RATE_LIMIT_MESSAGE, GITHUB_SECONDARY_LIMIT_MESSAGE, githubErrorMessage } from "../githubVisibility.js";
 import { reserveWithWait, type QuotaWaitOptions } from "../quotaWait.js";
 import { createGhRunner, GhRunnerError, type GhCommandRunner } from "./ghRunner.js";
 import { decodeHttpBody, parseHttpFrame, type HttpFrame } from "./httpFrameParser.js";
@@ -133,10 +133,10 @@ export class GhApi {
       throw new ResearchError("incomplete_results", `gh did not return a valid GitHub response.${diagnostic}`);
     }
     const baseUpdate = this.rateLimitUpdate(frame, resource);
-    const errorMessage = frame.status === 403 ? githubErrorMessage(frame) : "";
+    const errorMessage = frame.status === 403 ? githubErrorMessage(frame.body.toString("utf8")) : "";
     const isSecondary = frame.status === 429
       || (frame.status >= 400 && frame.headers["retry-after"] !== undefined)
-      || /secondary rate limit|abuse detection|temporarily throttled|too many requests/i.test(errorMessage);
+      || GITHUB_SECONDARY_LIMIT_MESSAGE.test(errorMessage);
     const update: RateLimitHeaderUpdate = isSecondary
       ? {
           ...baseUpdate,
@@ -152,7 +152,7 @@ export class GhApi {
     )) {
       await Effect.runPromise(this.quota.updateFromHeaders(update));
     }
-    if (isSecondary || (frame.status === 403 && (update.remaining === 0 || GITHUB_PRIMARY_LIMIT_MESSAGE.test(errorMessage)))) {
+    if (isSecondary || (frame.status === 403 && (update.remaining === 0 || GITHUB_RATE_LIMIT_MESSAGE.test(errorMessage)))) {
       throw new GhRateLimitError(update);
     }
     if (frame.status >= 200 && frame.status < 300 && result.exitCode !== 0) {
@@ -277,14 +277,4 @@ function nonNegative(value?: string): number | undefined {
   if (value === undefined || !/^\d+$/.test(value)) return undefined;
   const number = Number(value);
   return Number.isSafeInteger(number) ? number : undefined;
-}
-
-function githubErrorMessage(frame: HttpFrame): string {
-  if (!frame.body.length) return "";
-  try {
-    const data = decodeHttpBody(frame) as { message?: unknown } | undefined;
-    return typeof data?.message === "string" ? data.message : "";
-  } catch {
-    return "";
-  }
 }

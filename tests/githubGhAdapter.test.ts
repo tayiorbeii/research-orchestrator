@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect } from "effect";
 import { describe, expect, it, vi } from "vitest";
+import { GitHubEvidenceProvider } from "../src/adapters/GitHubEvidenceProvider.js";
 import {
   createGhRunner,
   decodeHttpBody,
@@ -335,6 +336,14 @@ describe("provider auth, search, cache, and quota", () => {
       .rejects.toMatchObject({ code: "rate_limited", retryAfterMs: 45_000 });
     expect(updateFromHeaders).toHaveBeenNthCalledWith(1, expect.objectContaining({ secondary: true, retryAfterMs: 45_000, remaining: 9 }));
     expect(updateFromHeaders).toHaveBeenNthCalledWith(2, expect.objectContaining({ secondary: true, retryAfterMs: 45_000 }));
+  });
+
+  it.each(["gh", "REST"] as const)("classifies a plain-text secondary-rate-limit 403 in %s", async (adapter) => {
+    const body = "You have exceeded a secondary rate limit.";
+    const provider = adapter === "gh"
+      ? new GhGitHubEvidenceProvider({ runner: fixture(frame(body, { "Content-Type": "text/plain" }, "403 Forbidden", 1)).runner })
+      : new GitHubEvidenceProvider({ fetchImpl: vi.fn().mockResolvedValue(new Response(body, { status: 403 })) });
+    await expect(provider.getRepoMetadata({ repo: REPO })).rejects.toMatchObject({ code: "rate_limited" });
   });
 
   it("enforces SQLite sliding window, public-only privacy, query redaction, and stale ETag revalidation end to end", async () => {
@@ -1028,6 +1037,7 @@ describe("commit-pinned trees and files", () => {
   it.each([
     ["a throttled response", json({ message: "API rate limit exceeded" }, {}, "403 Forbidden", 1), true],
     ["a confirmed repository denial", json({ message: "Not Found" }, {}, "404 Not Found", 1), false],
+    ["an ambiguous gh 403", json({ message: "Resource not accessible by personal access token" }, {}, "403 Forbidden", 1), true],
   ] as const)("applies the shared blob policy after gh reports %s", async (_label, response, keepBlob) => {
     const dir = mkdtempSync(join(tmpdir(), "gh-visibility-policy-"));
     const db = openResearchDb({ rootDir: dir });
