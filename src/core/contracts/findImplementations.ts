@@ -20,6 +20,7 @@ import { writeArtifacts } from "../writeArtifacts.js";
 import { runAnchors } from "../pipeline.js";
 import type { ResearchRunV2 } from "../../schemas/researchRun.js";
 import { LIVE_DEFAULT_MAX_CANDIDATES, resolveRunBudgets } from "../brief/runBudgets.js";
+import { deriveBriefCoverage } from "../assessment/briefCoverage.js";
 
 export const findSlugSchema = Schema.String.check(Schema.makeFilter((slug) => !!sanitizeRunKey(slug) || RUN_SLUG_ERROR));
 
@@ -108,7 +109,7 @@ export async function findImplementations(parsed: FindImplementationsInput, deps
   const deadlineAt = now + budgets.deadlineMs;
   deps.onDeadline?.(deadlineAt);
   reportCodeSearchQuota(deps.quotaSnapshot, now, deadlineAt);
-  const run = await (deps.executeBrief ?? executeBrief)({ ...brief, budgets }, {
+  let run = await (deps.executeBrief ?? executeBrief)({ ...brief, budgets }, {
     provider,
     signal,
     slug: parsed.slug,
@@ -153,6 +154,7 @@ export async function findImplementations(parsed: FindImplementationsInput, deps
     }
   }
 
+  if (live) run = publicFindRun(run, visibility);
   return {
     runId: run.id,
     mode: effectiveMode,
@@ -176,9 +178,40 @@ export async function findImplementations(parsed: FindImplementationsInput, deps
     candidateStates: run.candidateStates,
     explanationResults: run.explanationResults,
     // Keep anchors in JSON for downstream agents (docs/08_mcp_tool_spec.md).
-    evidence,
+    evidence: live ? runAnchors(run) : evidence,
     warnings: run.warnings,
     ...(parsed.outDir ? { artifacts: run.artifacts } : {}),
+  };
+}
+
+function publicFindRun(run: ResearchRunV2, visibility: ReadonlyMap<string, RepoVisibilityState>): ResearchRunV2 {
+  const isPublic = (repo: string) => visibility.get(repo.toLowerCase()) === "public";
+  const candidates = run.candidates.filter(({ repo }) => isPublic(repo)).map((candidate) => ({
+    ...candidate,
+    candidateSignals: candidate.candidateSignals.map((signal) => signal.evidence
+      ? { ...signal, evidence: signal.evidence.filter(({ repo }) => isPublic(repo ?? candidate.repo)) }
+      : signal),
+  }));
+  const observations = run.observations.filter(({ repo }) => repo === undefined || isPublic(repo));
+  // Each brief assessment is bound to one subject and uses only that subject's observations.
+  const assessments = run.assessments.filter(({ subject }) => isPublic(subject.repo));
+  const probeOutcomes = run.probeOutcomes?.map((probe) => ({
+    ...probe,
+    resultIds: probe.resultIds.filter((id) => isPublic(id.split(":", 1)[0]!)),
+  }));
+  const derived = run.brief && run.outcome.status !== "needs_input" && (
+    candidates.length !== run.candidates.length || observations.length !== run.observations.length ||
+    assessments.length !== run.assessments.length
+  ) ? deriveBriefCoverage({
+      brief: run.brief, candidateRepos: candidates.map(({ repo }) => repo), observations, assessments,
+      probes: run.probesV2 ?? run.compiledProbes ?? [], probeOutcomes: probeOutcomes ?? [], providerName: run.providerName,
+    }) : undefined;
+  return {
+    ...run, ...derived, candidates, observations, assessments, probeOutcomes,
+    scoredCandidates: run.scoredCandidates.filter(({ repo }) => isPublic(repo)),
+    selectedRepos: run.selectedRepos.filter(isPublic),
+    candidateStates: run.candidateStates.filter(({ repo }) => isPublic(repo)),
+    explanationResults: run.explanationResults.filter(({ repo }) => isPublic(repo)),
   };
 }
 

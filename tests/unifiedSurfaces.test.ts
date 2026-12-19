@@ -420,7 +420,8 @@ describe("unified surfaces", () => {
     };
     await writeFile(join(work.cwd, "private-brief.json"), JSON.stringify(privateBrief));
     const privRun = await invoke(work, ["find", "--brief", "private-brief.json", "--mode", "github", "--out", "private-out", "--budget", "queryUnits=0,refinementRounds=0"]);
-    expect(privRun.code, privRun.stderr + privRun.stdout).toBe(0);
+    expect(privRun.code, privRun.stderr + privRun.stdout).toBe(2);
+    expect(privRun.stdout).toContain("status: inconclusive");
     expect(privRun.stdout).toContain("Run was not cached locally because repository visibility could not be confirmed as public.");
     await expect(access(join(work.env.RESEARCH_ORCHESTRATOR_CACHE_DIR, "store.sqlite"))).resolves.toBeUndefined();
     await expect(access(join(work.env.RESEARCH_ORCHESTRATOR_CACHE_DIR, "runs"))).rejects.toMatchObject({ code: "ENOENT" });
@@ -445,7 +446,7 @@ describe("unified surfaces", () => {
 
     // Mode-omitted default `find` also protects private repository content from all written artifacts.
     const defaultPrivRun = await invoke(work, ["find", "--brief", "private-brief.json", "--out", "private-default-out", "--budget", "queryUnits=0,refinementRounds=0"]);
-    expect(defaultPrivRun.code, defaultPrivRun.stderr + defaultPrivRun.stdout).toBe(0);
+    expect(defaultPrivRun.code, defaultPrivRun.stderr + defaultPrivRun.stdout).toBe(2);
     for (const artifact of ["evidence.json", "research.md", "plan.md", "implementation-checklist.md"]) {
       const text = await readFile(join(work.cwd, "private-default-out", artifact), "utf8");
       expect(text, artifact).not.toContain("1.2.3");

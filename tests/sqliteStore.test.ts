@@ -109,6 +109,47 @@ it("preserves shared blobs and drains only the in-flight visibility checks when 
 });
 
 it.each([
+  ["private metadata", false],
+  ["repository 404", false],
+  ["request timeout", true],
+] as const)("removes final %s evidence from the find response and recomputes coverage", async (scenario, keepBlob) => {
+  const path = "src/index.ts";
+  const excerpt = "export function startWidget() {}";
+  const brief = draftBriefFromGoal("Find startWidget.");
+  brief.questions[0]!.obligations[0]!.facts = [{ kind: "quotation", path, signals: ["startWidget"], claimScope: "implemented" }];
+  brief.seeds = [{ repo, origin: "user_supplied", paths: [path] }];
+  brief.budgets.queryUnits = 0;
+  const baseline = await executeBrief(brief, {
+    provider: new MockEvidenceProvider({ fixture: { candidates: [], fileContents: { [repo]: { [path]: excerpt } } } }),
+    deterministic: true,
+  });
+  expect(baseline.outcome, JSON.stringify(baseline.warnings)).toMatchObject({ status: "complete" });
+  expect(baseline.assessments).toEqual([expect.objectContaining({ status: "supported" })]);
+
+  const metadata = { full_name: repo, owner: { login: "example" }, name: "source" };
+  const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ ...metadata, private: false }));
+  if (scenario === "private metadata") fetchImpl.mockResolvedValueOnce(Response.json({ ...metadata, visibility: "private" }));
+  if (scenario === "repository 404") fetchImpl.mockResolvedValueOnce(new Response(null, { status: 404 }));
+  if (scenario === "request timeout") fetchImpl.mockRejectedValueOnce(new DOMException("Timed out", "TimeoutError"));
+  const provider = new CachedEvidenceProvider(new GitHubEvidenceProvider({ fetchImpl }), cache, quota);
+  run(cache.putPublicBlob({ repo, sha, bytes: Buffer.from(excerpt) }));
+  const result = await findImplementations({ brief, mode: "github" }, {
+    provider, runs: new FileResearchCache(root),
+    executeBrief: async (_brief, deps) => {
+      expect((await deps.provider.getRepoMetadata({ repo })).visibility).toBe("public");
+      return { ...baseline, providerName: "github", evidenceOrigin: "repository_observation" };
+    },
+  });
+
+  expect(result.warnings).toContain("Run was not cached locally because repository visibility could not be confirmed as public.");
+  expect(Boolean(run(cache.getPublicBlob(repo, sha)))).toBe(keepBlob);
+  expect(result).toMatchObject({ candidates: [], selectedRepos: [], observations: [], assessments: [], evidence: [] });
+  expect(result.coverage?.[0]).toMatchObject({ status: "not_attempted", supportedClaimIds: [] });
+  expect(result.outcome?.status).toBe("inconclusive");
+  expect(JSON.stringify(result)).not.toContain(excerpt);
+});
+
+it.each([
   ["expired deadline", undefined, {}, true, 1],
   ["rate limited", 403, { "x-ratelimit-remaining": "0" }, true, 2],
   ["rate limit in response body", 403, {}, true, 2],
