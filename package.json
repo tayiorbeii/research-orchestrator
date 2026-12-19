@@ -36,6 +36,8 @@
     "dist",
     "examples",
     "schemas",
+    "scripts/install-skill.sh",
+    "skill",
     "templates"
   ],
   "scripts": {

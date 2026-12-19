@@ -83,11 +83,28 @@ Prefer pinned versions and package-manager installs. Avoid unpinned remote-code 
 
 ## Cache policy
 
-Default cache location:
+The SQLite database and JSON run cache share the first applicable cache root
+listed below. The CLI and MCP resolve it to an absolute path.
 
-```text
-.research-cache/
-```
+1. CLI `--cache-dir <dir>`.
+2. `RESEARCH_ORCHESTRATOR_CACHE_DIR`.
+3. `$XDG_CACHE_HOME/research-orchestrator`.
+4. `~/Library/Caches/research-orchestrator` on macOS.
+5. `%LOCALAPPDATA%\research-orchestrator` on Windows when set.
+6. `~/.cache/research-orchestrator` otherwise.
+
+By default, `find` writes only the four artifacts to the working project or
+`--out`. Keep explicit cache overrides outside the project for the same
+isolation. Use `--slug` (or MCP `slug`) to set the run ID slug and
+`--out <project>/docs/research/<slug>/` for the artifacts. To capture a local
+log, create the output directory and append `> "$out/find.log" 2>&1` to the
+shell command, with `out` set to that directory.
+
+Before live research, run `doctor` and read its `quota:` line. Run at most two
+live `find` commands concurrently per GitHub identity or stagger starts about
+60 seconds apart. `find` waits for quota only within its deadline. GitHub is the
+sole live search provider, accessed through authenticated `gh` or a REST token.
+If neither route is ready, verify manually against authorized primary sources.
 
 Default behavior:
 
