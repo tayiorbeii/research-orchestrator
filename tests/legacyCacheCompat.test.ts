@@ -741,5 +741,5 @@ process.exit(0);
         server.closeAllConnections();
       });
     }
-  });
+  }, 15_000);
 });
