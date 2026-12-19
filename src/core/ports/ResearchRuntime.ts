@@ -31,6 +31,8 @@ export interface ObservedRepoVisibility {
   readonly repo: string;
   readonly canonicalRepo?: string;
   readonly visibility: RepoVisibilityState;
+  /** A live repository endpoint returned a definitive denial. */
+  readonly inaccessible?: true;
 }
 export interface LiveVisibilityVerifiableProvider {
   [VERIFY_REPO_VISIBILITY_LIVE]?(repo: string, signal?: AbortSignal): Promise<ObservedRepoVisibility>;
@@ -52,12 +54,15 @@ export function readObservedRepoVisibility(value: unknown): ObservedRepoVisibili
   if (!value || typeof value !== "object") return undefined;
   const info = (value as { [OBSERVED_REPO_VISIBILITY]?: unknown })[OBSERVED_REPO_VISIBILITY];
   if (!info || typeof info !== "object") return undefined;
-  const { repo, canonicalRepo, visibility } = info as Partial<ObservedRepoVisibility>;
+  const { repo, canonicalRepo, visibility, inaccessible } = info as Partial<ObservedRepoVisibility>;
   if (typeof repo !== "string") return undefined;
   if (visibility !== "public" && visibility !== "private" && visibility !== "internal" && visibility !== "unknown") {
     return undefined;
   }
-  return { repo, canonicalRepo: typeof canonicalRepo === "string" ? canonicalRepo : undefined, visibility };
+  return {
+    repo, canonicalRepo: typeof canonicalRepo === "string" ? canonicalRepo : undefined, visibility,
+    ...(visibility === "unknown" && inaccessible === true ? { inaccessible } : {}),
+  };
 }
 
 export function markCachedVisibilityResult<T>(value: T): T {
@@ -134,7 +139,7 @@ export async function verifyLiveRepoVisibility(
     return await readLiveRepoVisibility(provider, repo, signal);
   } catch (error) {
     rethrowVisibilityAbort(error, signal);
-    return { repo, visibility: "unknown" };
+    return readObservedRepoVisibility(error) ?? { repo, visibility: "unknown" };
   }
 }
 

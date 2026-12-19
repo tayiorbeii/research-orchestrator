@@ -127,34 +127,21 @@ export class CachedEvidenceProvider implements EvidenceProvider {
       observed = await this.call("core", () => readLiveRepoVisibility(this.provider, repo, signal), 1, signal);
     } catch (error) {
       rethrowVisibilityAbort(error, signal);
-      observed = { repo, visibility: "unknown" };
+      observed = readObservedRepoVisibility(error) ?? { repo, visibility: "unknown" };
     }
     signal?.throwIfAborted();
-    this.linkAlias(repo, observed.canonicalRepo);
-    if (observed.visibility === "private" || observed.visibility === "internal") {
-      this.setRepoVisibility(repo, "private");
-      await this.clearRepoCacheAliases(repo);
-      return observed;
-    }
-    if (observed.visibility === "unknown") {
-      this.downgradeToUnknown(repo);
-      await this.clearRepoCacheAliases(repo);
-      return observed;
-    }
     const alreadyPrivate =
       this.repoVisibilities.get(repo.toLowerCase()) === "private" ||
       (observed.canonicalRepo !== undefined && this.repoVisibilities.get(observed.canonicalRepo.toLowerCase()) === "private");
-    if (alreadyPrivate) {
+    if (observed.visibility === "public" && alreadyPrivate) {
+      this.linkAlias(repo, observed.canonicalRepo);
       return {
         repo,
         ...(observed.canonicalRepo ? { canonicalRepo: observed.canonicalRepo } : {}),
         visibility: "private",
       };
     }
-    this.setRepoVisibility(repo, "public");
-    if (observed.canonicalRepo) {
-      this.setRepoVisibility(observed.canonicalRepo, "public");
-    }
+    await this.applyObservedVisibility(repo, observed);
     return observed;
   }
 
@@ -189,34 +176,14 @@ export class CachedEvidenceProvider implements EvidenceProvider {
       rethrowVisibilityAbort(error, this.options.signal);
       const observed = readObservedRepoVisibility(error);
       if (observed) {
-        this.linkAlias(input.repo, observed.canonicalRepo);
-        if (observed.visibility === "private" || observed.visibility === "internal") {
-          this.setRepoVisibility(input.repo, "private");
-          await this.clearRepoCacheAliases(input.repo);
-        } else if (observed.visibility === "unknown") {
-          this.downgradeToUnknown(input.repo);
-          await this.clearRepoCacheAliases(input.repo);
-        }
+        await this.applyObservedVisibility(input.repo, observed);
       } else if (error instanceof ResearchError && error.code === "access_denied") {
         this.downgradeToUnknown(input.repo);
-        await this.clearRepoCacheAliases(input.repo);
       }
       throw error;
     }
     const observedResult = readObservedRepoVisibility(result);
-    if (observedResult) {
-      this.linkAlias(input.repo, observedResult.canonicalRepo);
-      if (observedResult.visibility === "private" || observedResult.visibility === "internal") {
-        this.setRepoVisibility(input.repo, "private");
-        await this.clearRepoCacheAliases(input.repo);
-      } else if (observedResult.visibility === "unknown") {
-        this.downgradeToUnknown(input.repo);
-        await this.clearRepoCacheAliases(input.repo);
-      } else if (observedResult.visibility === "public") {
-        this.setRepoVisibility(input.repo, "public");
-        if (observedResult.canonicalRepo) this.setRepoVisibility(observedResult.canonicalRepo, "public");
-      }
-    }
+    if (observedResult) await this.applyObservedVisibility(input.repo, observedResult);
     if (result.errorKind === "not_found" && "content" in result) {
       const { content: _discarded, ...sanitized } = result;
       result = observedResult ? markObservedRepoVisibility(sanitized, observedResult) : sanitized;
@@ -298,8 +265,14 @@ export class CachedEvidenceProvider implements EvidenceProvider {
     this.setRepoVisibility(repo, "unknown");
   }
 
-  private async clearRepoCacheAliases(repo: string): Promise<void> {
-    if (this.cache.privacyPolicy === "disabled") return;
+  private async applyObservedVisibility(repo: string, observed: ObservedRepoVisibility): Promise<void> {
+    const { canonicalRepo, visibility, inaccessible } = observed;
+    this.linkAlias(repo, canonicalRepo);
+    const nonPublic = visibility === "private" || visibility === "internal";
+    this.setRepoVisibility(repo, nonPublic ? "private" : visibility);
+    if (visibility === "public" && canonicalRepo) this.setRepoVisibility(canonicalRepo, "public");
+    // Unknown visibility restricts this run. Shared evidence requires a definitive live denial to clear.
+    if ((!nonPublic && !inaccessible) || this.cache.privacyPolicy === "disabled") return;
     for (const alias of collectRepoAliases(this.repoAliases, repo.toLowerCase())) {
       await Effect.runPromise(Effect.option(this.cache.clear({ repo: alias, includeValidators: true })));
     }
@@ -413,9 +386,11 @@ export class CachedEvidenceProvider implements EvidenceProvider {
       this.options.signal?.throwIfAborted();
     } catch (error) {
       rethrowVisibilityAbort(error, this.options.signal);
-      if (operation === "getRepoMetadata") {
+      const observed = readObservedRepoVisibility(error);
+      if (observed) {
+        await this.applyObservedVisibility(input.repo, observed);
+      } else if (operation === "getRepoMetadata") {
         this.downgradeToUnknown(input.repo);
-        await this.clearRepoCacheAliases(input.repo);
       }
       throw error;
     }
@@ -430,8 +405,8 @@ export class CachedEvidenceProvider implements EvidenceProvider {
     if (canonicalRepo && canonicalRepo.toLowerCase() !== input.repo.toLowerCase()) {
       this.classifyVisibility(canonicalRepo, currentValue, { authoritative: liveResult, recordPublic: liveResult });
     }
-    if (authoritative && liveResult && vis !== "public") {
-      await this.clearRepoCacheAliases(input.repo);
+    if (authoritative && liveResult && hasPrivateFlag(currentValue)) {
+      await this.applyObservedVisibility(input.repo, { repo: input.repo, canonicalRepo, visibility: "private" });
     }
     const allowWrite = (!authoritative || this.metadataTtlMs > 0) && liveResult;
     if (allowWrite && this.cache.privacyPolicy !== "disabled" && cacheable(currentValue)) {

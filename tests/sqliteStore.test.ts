@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect, Layer } from "effect";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { GitHubEvidenceProvider } from "../src/adapters/GitHubEvidenceProvider.js";
 import { MockEvidenceProvider } from "../src/adapters/MockEvidenceProvider.js";
 import { FileResearchCache } from "../src/cache/FileResearchCache.js";
 import {
@@ -105,6 +106,48 @@ it("preserves shared blobs and drains only the in-flight visibility checks when 
   expect(await outcome).toBe(controller.signal.reason);
   expect(run(cache.getPublicBlob(repo, sha))).toBeDefined();
   expect(verify.mock.calls.map(([name]) => name)).toEqual(repos.slice(0, 4));
+});
+
+it.each([
+  ["expired deadline", undefined, {}, true, 1],
+  ["rate limited", 403, { "x-ratelimit-remaining": "0" }, true, 2],
+  ["rate limit in response body", 403, {}, true, 2],
+  ["network failure", undefined, {}, true, 2],
+  ["server error", 503, {}, true, 2],
+  ["missing repository", 404, {}, false, 2],
+  ["inaccessible repository", 403, {}, false, 2],
+] as const)("withholds public run evidence and applies shared cache policy after %s", async (scenario, status, headers, keepBlob, requestCount) => {
+  let clock = now;
+  const deadline: { deadlineAt?: number } = {};
+  const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({
+    full_name: repo, owner: { login: "example" }, name: "source", private: false,
+  })).mockImplementation(async () => {
+    if (status === undefined) throw new TypeError("network unavailable");
+    const message = scenario === "rate limit in response body" ? "API rate limit exceeded" : "Request failed";
+    return Response.json({ message }, { status, headers });
+  });
+  const provider = new CachedEvidenceProvider(new GitHubEvidenceProvider({
+    fetchImpl, quota, now: () => new Date(clock), quotaWait: { deadline, now: () => clock },
+  }), cache, quota);
+  const runs = new FileResearchCache(root);
+  const goal = "Find examples of a package declaration.";
+  const baseline = await executeBrief(draftBriefFromGoal(goal), { provider: mockProvider(), deterministic: true });
+  const publicBlob = Buffer.from("previously confirmed public evidence");
+  run(cache.putPublicBlob({ repo, sha, bytes: publicBlob }));
+
+  const result = await findImplementations({ goal, mode: "github" }, {
+    provider, runs, onDeadline: () => { deadline.deadlineAt = clock + 1_000; },
+    executeBrief: async (_brief, deps) => {
+      expect((await deps.provider.getRepoMetadata({ repo })).visibility).toBe("public");
+      if (scenario === "expired deadline") clock = deadline.deadlineAt!;
+      return { ...baseline, evidenceOrigin: "repository_observation", selectedRepos: [repo] };
+    },
+  });
+
+  expect(result.warnings).toContain("Run was not cached locally because repository visibility could not be confirmed as public.");
+  expect(fetchImpl).toHaveBeenCalledTimes(requestCount);
+  const cached = run(cache.getPublicBlob(repo, sha));
+  expect(cached && Buffer.from(cached.bytes)).toEqual(keepBlob ? publicBlob : undefined);
 });
 
 describe("SQLite store", () => {

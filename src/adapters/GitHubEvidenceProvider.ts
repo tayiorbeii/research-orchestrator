@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { Effect } from "effect";
-import { repoVisibility } from "./githubVisibility.js";
+import { GITHUB_PRIMARY_LIMIT_MESSAGE, isRepoDenialStatus, repoVisibility } from "./githubVisibility.js";
 import { repositoryPath } from "./github-gh/ghApi.js";
 import { sliceFile } from "./github-gh/fileSlicer.js";
 import { reserveWithWait, type QuotaWaitOptions } from "./quotaWait.js";
@@ -29,6 +29,7 @@ import { providerNotConfigured, ResearchError } from "../core/errors.js";
 import {
   inferRepoVisibility,
   markObservedRepoVisibility,
+  readObservedRepoVisibility,
   VERIFY_REPO_VISIBILITY_LIVE,
   rethrowVisibilityAbort,
   type ObservedRepoVisibility,
@@ -161,7 +162,8 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
     if (!response.ok) {
       const bodyBuffer = await readResponseBuffer(response);
       const errorText = bodyBuffer.toString("utf8");
-      const hasSecondaryBody = SECONDARY_RATE_LIMIT_RE.test(extractGitHubMessage(errorText));
+      const message = extractGitHubMessage(errorText);
+      const hasSecondaryBody = SECONDARY_RATE_LIMIT_RE.test(message);
       const isSecondary = response.status === 429
         || (response.status >= 400 && response.headers.get("retry-after") !== null)
         || (response.status === 403 && hasSecondaryBody);
@@ -175,22 +177,22 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
           }
         : baseUpdate;
       await this.recordRateLimit(update);
-      if (response.status === 401 || response.status === 404) {
-        throw withHttpStatus(
-          new ResearchError("access_denied", `GitHub denied access (${response.status}) for ${safePath}.`, {
-            recoverable: false,
-            suggestedAction: "Check the requested repository and the caller's existing access; the provider will not retry or change credentials.",
-          }),
-          response.status,
-        );
-      }
-      if (isSecondary || (response.status === 403 && update.remaining === 0)) {
+      if (isSecondary || (response.status === 403 && (update.remaining === 0 || GITHUB_PRIMARY_LIMIT_MESSAGE.test(message)))) {
         throw withHttpStatus(
           new ResearchError("rate_limited", `GitHub rate limited (${response.status}) for ${safePath}.`, {
             recoverable: true,
             suggestedAction: update.retryAfterMs !== undefined
               ? `Wait ${update.retryAfterMs} ms for the rate-limit cooldown.`
               : "Wait for the rate-limit window or use a token with more quota.",
+          }),
+          response.status,
+        );
+      }
+      if (response.status === 401 || response.status === 404) {
+        throw withHttpStatus(
+          new ResearchError("access_denied", `GitHub denied access (${response.status}) for ${safePath}.`, {
+            recoverable: false,
+            suggestedAction: "Check the requested repository and the caller's existing access; the provider will not retry or change credentials.",
           }),
           response.status,
         );
@@ -339,8 +341,8 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
   }
 
   async getRepoMetadata(repo: RepoRef): Promise<RepoMetadata> {
-    const endpoint = repositoryPath(repo.repo);
-    const data = await this.request<{
+    const raw = await this.requestRepo(repo.repo);
+    const data = JSON.parse(raw.body.toString("utf8")) as {
       full_name: string;
       owner: { login: string };
       name: string;
@@ -352,7 +354,7 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
       pushed_at?: string;
       private?: boolean;
       visibility?: string;
-    }>(endpoint, { resource: "core" });
+    };
     const language = typeof data.language === "string" && data.language.trim() ? data.language.trim() : undefined;
     const visibility = repoVisibility(data);
     return {
@@ -369,12 +371,22 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
     };
   }
 
+  private async requestRepo(repo: string): Promise<RawResponse> {
+    try {
+      return await this.sendRaw(repositoryPath(repo), { resource: "core" });
+    } catch (error) {
+      rethrowVisibilityAbort(error, this.quotaWait?.signal);
+      if (error instanceof ResearchError && error.code === "access_denied" && isRepoDenialStatus(httpStatusOf(error))) {
+        markObservedRepoVisibility(error, { repo, visibility: "unknown", inaccessible: true });
+      }
+      throw error;
+    }
+  }
+
   async [VERIFY_REPO_VISIBILITY_LIVE](repo: string): Promise<ObservedRepoVisibility> {
     let canonicalRepo: string | undefined;
     try {
-      this.assertConfigured();
-      const endpoint = repositoryPath(repo);
-      const raw = await this.sendRaw(endpoint, { resource: "core" });
+      const raw = await this.requestRepo(repo);
       this.quotaWait?.signal?.throwIfAborted();
       if (raw.status !== 200) {
         return { repo, visibility: "unknown" };
@@ -397,7 +409,7 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
       };
     } catch (error) {
       rethrowVisibilityAbort(error, this.quotaWait?.signal);
-      return {
+      return readObservedRepoVisibility(error) ?? {
         repo,
         ...(canonicalRepo ? { canonicalRepo } : {}),
         visibility: "unknown",
@@ -538,11 +550,8 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
             );
           }
           if (error instanceof ResearchError) {
-            throw markObservedRepoVisibility(error, {
-              repo: input.repo,
-              canonicalRepo: check.canonicalRepo,
-              visibility: check.visibility,
-            });
+            const { confirmed: _confirmed, ...observed } = check;
+            throw markObservedRepoVisibility(error, observed);
           }
         }
         throw error;
@@ -632,39 +641,39 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
     requestedRepo: string,
     sha: string,
     inputRef: string | undefined,
-  ): Promise<{ confirmed: true; canonicalRepo: string } | { confirmed: false; canonicalRepo?: string; visibility: RepoVisibilityState }> {
+  ): Promise<{ confirmed: true; canonicalRepo: string } | ({ confirmed: false } & ObservedRepoVisibility)> {
     let canonicalRepo: string | undefined;
     let defaultBranch: string | undefined;
     let visibility: RepoVisibilityState = "unknown";
     try {
-      const raw = await this.sendRaw(rootEndpoint, { resource: "core" });
-      if (raw.status !== 200) return { confirmed: false, visibility: "unknown" };
+      const raw = await this.requestRepo(requestedRepo);
+      if (raw.status !== 200) return { confirmed: false, repo: requestedRepo, visibility: "unknown" };
       const parsed = JSON.parse(raw.body.toString("utf8")) as unknown;
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        return { confirmed: false, visibility: "unknown" };
+        return { confirmed: false, repo: requestedRepo, visibility: "unknown" };
       }
       const meta = parsed as { full_name?: unknown; private?: boolean; visibility?: string; default_branch?: unknown };
       canonicalRepo = typeof meta.full_name === "string" ? meta.full_name : undefined;
       defaultBranch = typeof meta.default_branch === "string" ? meta.default_branch : undefined;
       visibility = repoVisibility(meta) ?? inferRepoVisibility(meta);
       if (visibility !== "public") {
-        return { confirmed: false, canonicalRepo, visibility };
+        return { confirmed: false, repo: requestedRepo, canonicalRepo, visibility };
       }
       if (!canonicalRepo || canonicalRepo.toLowerCase() !== requestedRepo.toLowerCase()) {
-        return { confirmed: false, canonicalRepo, visibility: "unknown" };
+        return { confirmed: false, repo: requestedRepo, canonicalRepo, visibility: "unknown" };
       }
     } catch (error) {
       if (error instanceof ResearchError && (error.code === "rate_limited" || error.code === "provider_not_configured")) {
         throw markObservedRepoVisibility(error, { repo: requestedRepo, canonicalRepo, visibility: "unknown" });
       }
-      return { confirmed: false, canonicalRepo, visibility: "unknown" };
+      return { confirmed: false, repo: requestedRepo, canonicalRepo, visibility: "unknown", ...readObservedRepoVisibility(error) };
     }
 
     const refToVerify = inputRef && inputRef !== "HEAD"
       ? (/^[a-f0-9]{40}$/i.test(inputRef) ? sha : inputRef)
       : defaultBranch;
     if (!refToVerify || refToVerify === "." || refToVerify === "..") {
-      return { confirmed: false, canonicalRepo, visibility: "unknown" };
+      return { confirmed: false, repo: requestedRepo, canonicalRepo, visibility: "unknown" };
     }
 
     try {
@@ -673,18 +682,18 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
         resource: "core",
       });
       if (commitFrame.status !== 200) {
-        return { confirmed: false, canonicalRepo, visibility: "unknown" };
+        return { confirmed: false, repo: requestedRepo, canonicalRepo, visibility: "unknown" };
       }
       const resolvedSha = commitFrame.body.toString("utf8").trim().toLowerCase();
       if (!/^[a-f0-9]{40}$/.test(resolvedSha) || resolvedSha !== sha.toLowerCase()) {
-        return { confirmed: false, canonicalRepo, visibility: "unknown" };
+        return { confirmed: false, repo: requestedRepo, canonicalRepo, visibility: "unknown" };
       }
       return { confirmed: true, canonicalRepo };
     } catch (error) {
       if (error instanceof ResearchError && (error.code === "rate_limited" || error.code === "provider_not_configured")) {
         throw markObservedRepoVisibility(error, { repo: requestedRepo, canonicalRepo, visibility: "unknown" });
       }
-      return { confirmed: false, canonicalRepo, visibility: "unknown" };
+      return { confirmed: false, repo: requestedRepo, canonicalRepo, visibility: "unknown" };
     }
   }
 

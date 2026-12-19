@@ -24,7 +24,7 @@ import {
 import type { CacheStore, SearchCacheEntry } from "../src/core/ports/CacheStore.js";
 import { EvidenceProviderPort } from "../src/core/ports/EvidenceProvider.js";
 import type { QuotaCoordinator, QuotaResource, RateLimitHeaderUpdate } from "../src/core/ports/QuotaCoordinator.js";
-import { isCachedVisibilityResult, readObservedRepoVisibility, trackRepoVisibility } from "../src/core/ports/ResearchRuntime.js";
+import { isCachedVisibilityResult, readObservedRepoVisibility, trackRepoVisibility, verifyLiveRepoVisibility } from "../src/core/ports/ResearchRuntime.js";
 import type { SearchProbe } from "../src/schemas/index.js";
 
 const REPO = "sample/project";
@@ -989,6 +989,9 @@ describe("commit-pinned trees and files", () => {
         const raw = new GhGitHubEvidenceProvider({ runner, metadataTtlMs: 60_000, mutableRefTtlMs: 60_000 });
         const wrapped = new CachedEvidenceProvider(raw, cache, quota, { metadataTtlMs: 60_000 });
         const tracked = trackRepoVisibility(wrapped);
+        const publishedBytes = Buffer.from("previously confirmed public source");
+        const publishedBlob = blobSha(publishedBytes);
+        await Effect.runPromise(cache.putPublicBlob({ repo: REPO, sha: publishedBlob, bytes: publishedBytes }));
 
         expect((await tracked.provider.getRepoMetadata({ repo: REPO })).visibility).toBe("public");
         expect(await raw.resolveRevision({ repo: REPO, ref: "feature" })).toMatchObject({ sha: COMMIT });
@@ -997,6 +1000,7 @@ describe("commit-pinned trees and files", () => {
           code: "rate_limited",
         });
         expect(tracked.visibility.get(REPO)).toBe("unknown");
+        expect(await Effect.runPromise(cache.getPublicBlob(REPO, publishedBlob))).toBeDefined();
 
         const read = await tracked.provider.getFile({ repo: REPO, path: "src/secret.ts", ref: COMMIT });
         expect(read.content).toBe(secretText);
@@ -1019,6 +1023,30 @@ describe("commit-pinned trees and files", () => {
     await expect(new GhGitHubEvidenceProvider({ runner: unexpectedFixture.runner }).getFile({
       repo: REPO, path: "missing.ts", ref: COMMIT,
     })).rejects.toMatchObject({ code: "access_denied", recoverable: false });
+  });
+
+  it.each([
+    ["a throttled response", json({ message: "API rate limit exceeded" }, {}, "403 Forbidden", 1), true],
+    ["a confirmed repository denial", json({ message: "Not Found" }, {}, "404 Not Found", 1), false],
+  ] as const)("applies the shared blob policy after gh reports %s", async (_label, response, keepBlob) => {
+    const dir = mkdtempSync(join(tmpdir(), "gh-visibility-policy-"));
+    const db = openResearchDb({ rootDir: dir });
+    try {
+      const cache = new SqliteCacheStore(db);
+      const quota = new SqliteQuotaCoordinator(db);
+      const { runner } = fixture(response);
+      const tracked = trackRepoVisibility(new CachedEvidenceProvider(new GhGitHubEvidenceProvider({ runner }), cache, quota));
+      const bytes = Buffer.from("public source");
+      const sha = blobSha(bytes);
+      await Effect.runPromise(cache.putPublicBlob({ repo: REPO, sha, bytes }));
+
+      expect(await verifyLiveRepoVisibility(tracked.provider, REPO)).toMatchObject({ visibility: "unknown" });
+      expect(tracked.visibility.get(REPO)).toBe("unknown");
+      expect(Boolean(await Effect.runPromise(cache.getPublicBlob(REPO, sha)))).toBe(keepBlob);
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
