@@ -76,7 +76,9 @@ From a built checkout, run `bash scripts/install-skill.sh` to install the
 [research-orchestrator skill](skill/research-orchestrator/SKILL.md) in
 `${CLAUDE_SKILLS_DIR:-$HOME/.claude/skills}`. The installer records the kit path
 for the skill's CLI wrapper. Set `RESEARCH_ORCHESTRATOR_HOME` to use a different
-built checkout.
+built checkout. Reinstalling backs up the previous skill directory to
+`${CLAUDE_SKILL_BACKUP_DIR:-$HOME/.claude/skill-backups}/research-orchestrator.<timestamp>-<pid>`.
+Keep the backup directory outside the skills discovery directory.
 
 ## Quickstart
 
@@ -164,7 +166,9 @@ each claim names its fact (`questionId`, obligation and fact index, kind).
 From the project root, use one `--out <project>/docs/research/<slug>/` directory
 per run. Use `--slug` to identify the topic in the run ID. The CLI flag (or
 the MCP `slug` input) takes precedence over a caller-supplied brief ID, then
-the goal-derived key. Slugs are lowercased and limited to 80 characters using
+the goal-derived key. Brief IDs starting with `goal-` are treated as auto-generated
+and leave the goal-derived key in effect. Use `--slug` or a brief ID with a different
+prefix to override that key. Slugs are lowercased and limited to 80 characters using
 letters, digits, hyphens, and underscores. The output directory is set independently.
 
 ```bash
@@ -190,6 +194,8 @@ and quota state use the first applicable absolute cache root below.
 4. `~/Library/Caches/research-orchestrator` on macOS.
 5. `%LOCALAPPDATA%\research-orchestrator` on Windows when set.
 6. `~/.cache/research-orchestrator` otherwise.
+
+The OS cache variables `XDG_CACHE_HOME` and `LOCALAPPDATA` must be absolute paths, with a drive letter or UNC share on Windows.
 
 ## Capability CLI & MCP surfaces
 

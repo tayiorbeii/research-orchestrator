@@ -365,6 +365,12 @@ Authenticate with `gh auth login` (recommended) or copy `.env.example` to `.env`
 and set `GITHUB_TOKEN` / `GH_TOKEN`. The CLI loads the kit `.env` automatically;
 explicit environment variables always win.
 
+Run `bash scripts/install-skill.sh` from the built checkout to refresh the
+versioned Claude skill. The installer backs up the previous skill directory to
+`${CLAUDE_SKILL_BACKUP_DIR:-$HOME/.claude/skill-backups}/research-orchestrator.<timestamp>-<pid>`.
+Keep the backup directory outside `${CLAUDE_SKILLS_DIR:-$HOME/.claude/skills}`
+so Claude discovers only the current installation.
+
 ### 7.2 Running live `find`
 
 From the project root, run doctor first and read its quota line. Run at most
@@ -570,8 +576,10 @@ Notes:
 | `implementation-checklist.md` | Actionable build checklist. |
 
 **Run IDs.** The explicit CLI `--slug` or MCP `slug` wins, followed by a
-caller-supplied brief ID and then the goal-derived key. The slug identifies
-the run independently of `--out`. Pass the full prior run ID to `--resume`.
+caller-supplied brief ID and then the goal-derived key. Brief IDs starting with
+`goal-` are treated as auto-generated and leave the goal-derived key in effect.
+The slug identifies the run independently of `--out`. Pass the full prior run ID
+to `--resume`.
 
 **Cache.** The SQLite database and JSON run data share the first applicable
 cache root listed below. The CLI and MCP resolve it to an absolute path.

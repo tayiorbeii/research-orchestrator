@@ -37,8 +37,10 @@ GitHub CLI. Provider selection is never silently changed. For DeepWiki
 orientation, call `repo.explain` or `research.explainRepoPattern` instead.
 
 `slug` overrides the run ID slug, ahead of a caller-supplied brief ID and the
-goal-derived key. It is lowercased, sanitized to letters, digits, hyphens, and
-underscores, and capped at 80 characters.
+goal-derived key. Brief IDs starting with `goal-` are treated as auto-generated
+and leave the goal-derived key in effect. Use `slug` or a brief ID with a different
+prefix to override that key. The slug is lowercased, sanitized to letters,
+digits, hyphens, and underscores, and capped at 80 characters.
 
 ### Output
 

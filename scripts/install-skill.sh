@@ -16,6 +16,7 @@ fi
 kit_home="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 skills_dir="${CLAUDE_SKILLS_DIR:-$HOME/.claude/skills}"
 mkdir -p -- "$skills_dir"
+skills_dir="$(CDPATH='' cd -- "$skills_dir" && pwd -P)"
 target="$skills_dir/research-orchestrator"
 staging="$target.installing"
 
@@ -44,7 +45,14 @@ previous=""
 if [[ -L "$target" ]]; then
   previous="$staging/old-link"
 elif [[ -d "$target" ]]; then
-  backup="$target.bak-$(date -u +%Y%m%dT%H%M%SZ)"
+  backup_dir="${CLAUDE_SKILL_BACKUP_DIR:-$HOME/.claude/skill-backups}"
+  (umask 077 && mkdir -p -- "$backup_dir")
+  backup_dir="$(CDPATH='' cd -- "$backup_dir" && pwd -P)"
+  if [[ "$backup_dir/" == "${skills_dir%/}/"* ]]; then
+    printf 'error: the skill backup directory must be outside %s.\n' "$skills_dir" >&2
+    exit 1
+  fi
+  backup="$backup_dir/research-orchestrator.$(date -u +%Y%m%dT%H%M%SZ)-$$"
   previous="$backup"
   suffix=1
   while [[ -e "$previous" || -L "$previous" ]]; do

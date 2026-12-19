@@ -29,7 +29,7 @@ describe("versioned skill installation", () => {
     const result = spawnSync("bash", args, {
       cwd: work,
       encoding: "utf8",
-      env: { ...process.env, HOME: home, CLAUDE_SKILLS_DIR: skillsDir, RESEARCH_ORCHESTRATOR_HOME: "", ...overrides },
+      env: { ...process.env, HOME: home, CLAUDE_SKILLS_DIR: skillsDir, CLAUDE_SKILL_BACKUP_DIR: "", RESEARCH_ORCHESTRATOR_HOME: "", ...overrides },
     });
     if (result.error) throw result.error;
     return result;
@@ -53,21 +53,32 @@ describe("versioned skill installation", () => {
     expect(readFileSync(join(home, ".claude", "skills", "research-orchestrator", "kit-home"), "utf8")).toBe(`${kitHome}\n`);
   });
 
-  it("reinstalls cleanly and backs up each previous directory", () => {
-    expect(runBash([installer]).status).toBe(0);
+  it.each(["default", "custom"])("keeps both backups out of discovery with a %s backup directory", (location) => {
+    const backupDir = location === "default" ? join(home, ".claude", "skill-backups") : join(work, "custom backups");
+    const env = location === "default" ? {} : { CLAUDE_SKILL_BACKUP_DIR: backupDir };
+    expect(runBash([installer], env).status).toBe(0);
     const localNotes = "local-notes.txt";
     writeFileSync(join(installed, localNotes), "previous install");
     for (let i = 0; i < 2; i++) {
-      const install = runBash([installer]);
+      const install = runBash([installer], env);
       expect(install.status, install.stderr).toBe(0);
     }
-    const backups = readdirSync(skillsDir).filter((name) => name.startsWith("research-orchestrator.bak-"));
+    expect(readdirSync(skillsDir)).toEqual(["research-orchestrator"]);
+    const backups = readdirSync(backupDir);
     expect(backups).toHaveLength(2);
-    expect(backups.every((name) => /^research-orchestrator\.bak-\d{8}T\d{6}Z(?:-\d+)?$/.test(name))).toBe(true);
-    const containingNotes = backups.filter((name) => readdirSync(join(skillsDir, name)).includes(localNotes));
+    expect(backups.every((name) => /^research-orchestrator\.\d{8}T\d{6}Z(?:-\d+)?$/.test(name))).toBe(true);
+    const containingNotes = backups.filter((name) => readdirSync(join(backupDir, name)).includes(localNotes));
     expect(containingNotes).toHaveLength(1);
-    expect(readFileSync(join(skillsDir, containingNotes[0]!, localNotes), "utf8")).toBe("previous install");
+    expect(readFileSync(join(backupDir, containingNotes[0]!, localNotes), "utf8")).toBe("previous install");
     expect(readdirSync(installed).sort()).toEqual(["REFERENCE.md", "SKILL.md", "kit-home", "scripts"]);
+  });
+
+  it("refuses a backup directory inside skill discovery before moving the installed skill", () => {
+    expect(runBash([installer]).status).toBe(0);
+    writeFileSync(join(installed, "local-notes.txt"), "previous install");
+    const reinstall = runBash([installer], { CLAUDE_SKILL_BACKUP_DIR: join(skillsDir, "backups") });
+    expect(reinstall.status, reinstall.stderr).toBe(1);
+    expect(readFileSync(join(installed, "local-notes.txt"), "utf8")).toBe("previous install");
   });
 
   it("refuses a symlink unless forced and preserves its destination", () => {
