@@ -229,6 +229,11 @@ describe("legacy cache compatibility & default github mode", () => {
     const staleWrite = "entry.json.123.12345678-1234-4abc-8def-123456789abc.tmp";
     const staleLegacyWrite = ".12345678-1234-4abc-9def-123456789abc.tmp";
     const activeWrite = "entry.json.456.12345678-1234-4abc-adef-123456789abc.tmp";
+    const unrelated = [
+      "manual-notes.tmp",
+      "scratch.txt.123.12345678-1234-4abc-8def-123456789abc.tmp",
+      "acme notes.json.123.12345678-1234-4abc-8def-123456789abc.tmp",
+    ];
     for (const directory of directories) {
       const dir = join(root, directory);
       await mkdir(dir);
@@ -237,8 +242,10 @@ describe("legacy cache compatibility & default github mode", () => {
         await utimes(join(dir, name), stale, stale);
       }
       await writeFile(join(dir, activeWrite), "active write");
-      await writeFile(join(dir, "manual-notes.tmp"), "unrelated notes");
-      await utimes(join(dir, "manual-notes.tmp"), stale, stale);
+      for (const name of unrelated) {
+        await writeFile(join(dir, name), "unrelated notes");
+        await utimes(join(dir, name), stale, stale);
+      }
       await writeFile(join(dir, "unrelated.json"), "{}");
       await utimes(join(dir, "unrelated.json"), stale, stale);
     }
@@ -252,7 +259,9 @@ describe("legacy cache compatibility & default github mode", () => {
         await expect(access(join(dir, name))).rejects.toMatchObject({ code: "ENOENT" });
       }
       expect(await readFile(join(dir, activeWrite), "utf8")).toBe("active write");
-      expect(await readFile(join(dir, "manual-notes.tmp"), "utf8")).toBe("unrelated notes");
+      for (const name of unrelated) {
+        expect(await readFile(join(dir, name), "utf8")).toBe("unrelated notes");
+      }
       expect(await readFile(join(dir, "unrelated.json"), "utf8")).toBe("{}");
     }
   });

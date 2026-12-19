@@ -324,8 +324,9 @@ function temporaryPath(file: string): string {
   return `${file}.${process.pid}.${randomUUID()}.tmp`;
 }
 
-// Older writers used just a dot-prefixed UUID and the same suffix.
-const WRITER_TEMP_FILE = /^(?:.+\.[1-9]\d*)?\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/;
+// The optional prefix follows sanitize() and the JSON writer's PID suffix.
+// Older writers used just a dot-prefixed UUID with the same .tmp suffix.
+const WRITER_TEMP_FILE = /^(?:[a-zA-Z0-9._-]*\.json\.[1-9]\d*)?\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/;
 
 async function prepareWriteDirectory(dir: string): Promise<void> {
   await mkdir(dir, { recursive: true, mode: 0o700 });
