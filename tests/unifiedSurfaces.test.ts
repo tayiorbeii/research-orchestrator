@@ -34,6 +34,7 @@ afterEach(async () => {
 
 async function fixture() {
   const cwd = await mkdtemp(join(tmpdir(), "research-unified-"));
+  const cacheDir = await mkdtemp(join(process.env.RESEARCH_ORCHESTRATOR_CACHE_DIR!, "unified-"));
   dirs.push(cwd);
   const bin = join(cwd, "bin");
   const log = join(cwd, "gh-requests.log");
@@ -101,6 +102,7 @@ process.stdout.write("HTTP/2 " + status + "\\r\\nContent-Type: " + type + "\\r\\
 `, { mode: 0o755 });
   const env = {
     ...process.env,
+    RESEARCH_ORCHESTRATOR_CACHE_DIR: cacheDir,
     PATH: `${dirname(process.execPath)}:${bin}:${process.env.PATH ?? ""}`,
     GITHUB_TOKEN: "",
     GH_TOKEN: "",
@@ -229,7 +231,7 @@ describe("unified surfaces", () => {
     expect(first.code, first.stderr + first.stdout + await readFile(work.log, "utf8")).toBe(0);
     const id = first.stdout.match(/Research run (\S+)/)?.[1];
     expect(id).toBeTruthy();
-    const db = join(work.cwd, ".research-cache", "store.sqlite");
+    const db = join(work.env.RESEARCH_ORCHESTRATOR_CACHE_DIR, "store.sqlite");
     await access(db);
     const reads = async () => (await readFile(work.log, "utf8")).split("\n").filter((line) => line.includes("/contents/package.json?ref=" + sha));
     expect(await reads()).toHaveLength(1);
@@ -239,12 +241,13 @@ describe("unified surfaces", () => {
     expect(resumed.stdout).toContain("status: complete");
     expect(await reads()).toHaveLength(1);
     const childId = resumed.stdout.match(/Research run (\S+)/)?.[1];
-    const saved = JSON.parse(await readFile(join(work.cwd, ".research-cache", "runs", childId + ".json"), "utf8"));
+    const saved = JSON.parse(await readFile(join(work.env.RESEARCH_ORCHESTRATOR_CACHE_DIR, "runs", childId + ".json"), "utf8"));
     expect(saved).toMatchObject({ parentRunId: id, providerName: "github", outcome: { status: "complete" } });
     expect(saved.observations).toEqual(expect.arrayContaining([expect.objectContaining({ resolvedRevision: sha, path: "package.json" })]));
 
     const alias = await invoke(work, [...args, "--mode", "gh", "--resume", id!, "--out", "gh-resume"]);
     expect(alias.code, alias.stderr + alias.stdout).toBe(0);
+    await expect(access(join(work.cwd, ".research-cache"))).rejects.toMatchObject({ code: "ENOENT" });
     expect(await reads()).toHaveLength(1);
 
     const bypassed = await invoke(work, [...args, "--mode", "github", "--no-cache", "--resume", id!, "--out", "uncached"]);
@@ -405,8 +408,10 @@ describe("unified surfaces", () => {
     const privRun = await invoke(work, ["find", "--brief", "private-brief.json", "--mode", "github", "--out", "private-out", "--budget", "queryUnits=0,refinementRounds=0"]);
     expect(privRun.code, privRun.stderr + privRun.stdout).toBe(0);
     expect(privRun.stdout).toContain("Run was not cached locally because repository visibility could not be confirmed as public.");
-    await expect(access(join(work.cwd, ".research-cache", "runs"))).rejects.toMatchObject({ code: "ENOENT" });
-    await expect(access(join(work.cwd, ".research-cache", "features"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(access(join(work.env.RESEARCH_ORCHESTRATOR_CACHE_DIR, "store.sqlite"))).resolves.toBeUndefined();
+    await expect(access(join(work.env.RESEARCH_ORCHESTRATOR_CACHE_DIR, "runs"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(access(join(work.env.RESEARCH_ORCHESTRATOR_CACHE_DIR, "features"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(access(join(work.cwd, ".research-cache"))).rejects.toMatchObject({ code: "ENOENT" });
     const privEvidenceRaw = await readFile(join(work.cwd, "private-out", "evidence.json"), "utf8");
     const privEvidence = JSON.parse(privEvidenceRaw) as {
       observations: Array<{ excerpt?: string; redacted?: boolean }>;
@@ -432,7 +437,7 @@ describe("unified surfaces", () => {
       expect(text, artifact).not.toContain("1.2.3");
     }
 
-    // --no-cache also skips .research-cache on public find --input
+    // --no-cache also skips the configured cache on public find --input.
     const uncached = await invoke(work, ["find", "--no-cache", "--cache-dir", "no-cache-dir", "--input", "-"], {
       brief: { ...privateBrief, id: "public-uncached", seeds: [{ repo, origin: "user_supplied", paths: ["package.json"] }] },
       mode: "github",

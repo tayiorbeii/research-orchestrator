@@ -7,6 +7,7 @@ import { GitHubEvidenceProvider } from "../adapters/GitHubEvidenceProvider.js";
 import type { GitHubEvidenceProviderConfig } from "../adapters/GitHubEvidenceProvider.js";
 import { MockEvidenceProvider } from "../adapters/MockEvidenceProvider.js";
 import { FileResearchCache } from "../cache/FileResearchCache.js";
+import { resolveCacheDir } from "../cache/cacheDir.js";
 import { providerNotConfigured, ResearchError } from "../core/errors.js";
 import { CacheStorePort, type CacheStore } from "../core/ports/CacheStore.js";
 import { CodeIndexPort, RepoMaterializerPort, type CodeIndex, type RepoMaterializer } from "../core/ports/CodeIndex.js";
@@ -33,11 +34,12 @@ const getRestProvider = (options: LiveLayerOptions, quota?: QuotaCoordinator) =>
 const asEffect = <A>(run: () => Promise<A>) => Effect.tryPromise({ try: run, catch: (error) => error });
 
 export function sqliteLayer(options: Pick<LiveLayerOptions, "cacheDir"> = {}) {
+  const cacheDir = resolveCacheDir(options.cacheDir);
   const adapters = Layer.effect(SqliteServices, Effect.gen(function* () {
     const [{ scopedResearchDb }, { SqliteCacheStore, SqliteQuotaCoordinator }] = yield* asEffect(() => Promise.all([
       import("../adapters/sqlite-store/db.js"), import("../adapters/sqlite-store/index.js"),
     ]));
-    const handle = yield* scopedResearchDb({ dbPath: join(options.cacheDir ?? ".research-cache", "store.sqlite") });
+    const handle = yield* scopedResearchDb({ dbPath: join(cacheDir, "store.sqlite") });
     const authScopeHash = process.env.GH_TOKEN?.trim() || process.env.GITHUB_TOKEN?.trim() || "gh:github.com";
     return {
       cache: new SqliteCacheStore(handle, { authScopeHash }),
@@ -98,10 +100,11 @@ export async function resolveManagedEvidenceProvider(input: EvidenceOptions & Li
 }
 
 export function makeLiveLayer(options: LiveLayerOptions = {}) {
+  const cacheDir = resolveCacheDir(options.cacheDir);
   const runtime: ResearchRuntime = {
-    evidence: (input) => evidenceProviderEffect({ ...options, ...input, noCache: input.noCache ?? options.noCache }),
-    runs: new FileResearchCache(options.cacheDir),
-    cache: () => Layer.build(sqliteLayer(options)).pipe(Effect.map((context) => Context.get(context, SqliteServices).cache)),
+    evidence: (input) => evidenceProviderEffect({ ...options, ...input, cacheDir, noCache: input.noCache ?? options.noCache }),
+    runs: new FileResearchCache(cacheDir),
+    cache: () => Layer.build(sqliteLayer({ cacheDir })).pipe(Effect.map((context) => Context.get(context, SqliteServices).cache)),
     doctor: async () => {
       const { inspectDoctor } = await import("../doctor.js");
       const lines: string[] = [];

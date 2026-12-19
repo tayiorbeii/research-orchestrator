@@ -10,6 +10,7 @@ import { DeepWikiOrientationExplainer } from "../../adapters/deepwiki-mcp/index.
 import { ResearchError } from "../../core/errors.js";
 import { EVIDENCE_POLICY_VERSION, RESEARCH_RUN_V2_EVIDENCE_POLICY_VERSION } from "../../core/evidencePolicy.js";
 import { FileResearchCache } from "../../cache/FileResearchCache.js";
+import { resolveCacheDir } from "../../cache/cacheDir.js";
 import { trackRepoVisibility, verifyLiveRepoVisibility } from "../../core/ports/ResearchRuntime.js";
 import { resolveManagedEvidenceProvider, type LiveLayerOptions } from "../../surfaces/layers.js";
 import { deriveCoverage } from "../../core/assessment/coverage.js";
@@ -112,7 +113,8 @@ export async function explainRepoPattern(input: unknown, options: ExplainRepoPat
   const scoredCandidates: ScoredCandidate[] = [];
 
   const mode = parsed.mode ?? "mock";
-  const managed = await resolveManagedEvidenceProvider({ ...options, mode });
+  const cacheDir = resolveCacheDir(options.cacheDir);
+  const managed = await resolveManagedEvidenceProvider({ ...options, cacheDir, mode });
   try {
     const rawProvider = managed.provider;
     const { provider, visibility } = trackRepoVisibility(rawProvider);
@@ -267,7 +269,7 @@ export async function explainRepoPattern(input: unknown, options: ExplainRepoPat
           await raceWithAbort(verifyLiveRepoVisibility(provider, repo), options.signal);
         }
       }
-      const saved = await new FileResearchCache(options.cacheDir).saveRun(run, { repoVisibility: visibility });
+      const saved = await new FileResearchCache(cacheDir).saveRun(run, { repoVisibility: visibility });
       if (!saved) {
         run.warnings.push("Run was not cached locally because repository visibility could not be confirmed as public.");
       }
