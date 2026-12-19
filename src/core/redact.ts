@@ -89,8 +89,12 @@ export function redactLocalArtifactText(text: string): string {
  * JSON text, where escaped quotes in source excerpts would be corrupted.
  */
 export function redactObject<T>(value: T): T {
+  return redactStringValues(value, redactSecrets);
+}
+
+export function redactStringValues<T>(value: T, redactText: (text: string) => string): T {
   const walk = (current: unknown): unknown => {
-    if (typeof current === "string") return redactSecrets(current);
+    if (typeof current === "string") return redactText(current);
     if (Array.isArray(current)) return current.map(walk);
     if (current === null || typeof current !== "object") return current;
     return Object.fromEntries(

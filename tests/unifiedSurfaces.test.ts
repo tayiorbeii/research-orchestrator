@@ -432,16 +432,15 @@ describe("unified surfaces", () => {
       observations: Array<{ excerpt?: string; redacted?: boolean }>;
       assessments: Array<{ limitations: string[] }>;
     };
-    expect(privEvidence.observations[0]?.excerpt).toBeUndefined();
-    expect(privEvidence.observations[0]?.redacted).toBe(true);
-    expect(privEvidence.assessments[0]?.limitations.join(" ")).toContain("omitted");
+    expect(privEvidence).toMatchObject({ observations: [], assessments: [], status: "inconclusive" });
     for (const artifact of ["evidence.json", "research.md", "plan.md", "implementation-checklist.md"]) {
       const text = await readFile(join(work.cwd, "private-out", artifact), "utf8");
       expect(text, artifact).not.toContain("1.2.3");
       expect(text, artifact).not.toContain('"dependencies"');
       expect(text, artifact).not.toContain("node ./scripts/internal-helper.mjs");
     }
-    expect(privEvidenceRaw).toContain("source reference: example/restricted: details omitted for private or unconfirmed-visibility repository.");
+    expect(privEvidenceRaw).toContain("items withheld: repository not confirmed public.");
+    expect(privEvidenceRaw).not.toContain("example/restricted");
     expect(await readFile(join(work.cwd, "private-out", "research.md"), "utf8")).not.toContain("node ./scripts/internal-helper.mjs");
 
     // Mode-omitted default `find` also protects private repository content from all written artifacts.
