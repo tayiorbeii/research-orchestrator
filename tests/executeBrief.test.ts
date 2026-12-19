@@ -25,6 +25,22 @@ const fakeValidation = (brief: ResearchBrief) => ({ brief, issues: [] });
 const fakeCompile = (_brief: ResearchBrief, _capabilities: ReturnType<EvidenceProvider["searchCapabilities"]>, ledger: BudgetLedger) => ({ probes: [probe], failures: [], ledger });
 
 describe("executeBrief", () => {
+  it("uses the caller's brief ID as the run key", async () => {
+    const run = await executeBrief({ ...baseBrief, id: "__Package / Check-2__" }, {
+      provider: new MockEvidenceProvider(), deterministic: true, validateBrief: fakeValidation, compileProbes: fakeCompile,
+    });
+    expect(run.id).toBe("run_mock_package_check-2");
+    expect(run.brief?.id).toBe("__Package / Check-2__");
+  });
+
+  it("sanitizes and caps an explicit slug before using it in a run ID", async () => {
+    const run = await executeBrief(baseBrief, {
+      provider: new MockEvidenceProvider(), deterministic: true, validateBrief: fakeValidation, compileProbes: fakeCompile,
+      slug: `--Topic / Sub-part_${"X".repeat(100)}--`,
+    });
+    expect(run.id).toBe(`run_mock_topic_sub-part_${"x".repeat(65)}`);
+  });
+
   it("writes v2 probe outcomes and budget receipts into the artifacts", async () => {
     const root = await mkdtemp(join(tmpdir(), "brief-artifacts-"));
     try {

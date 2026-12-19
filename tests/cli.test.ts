@@ -93,11 +93,19 @@ describe("CLI status contract", () => {
   it("exits zero when a goal term is stated in a fixture source file", async () => {
     const result = await runCli(
       "Build a Next.js + Convex app with email magic links via Resend.",
+      ["--slug", "foo-bar"],
     );
     // Goal words are alternative leads: `convex/auth.ts` stating `Resend` satisfies the drafted question.
     expect(result.code, result.stderr).toBe(0);
+    expect(result.stdout).toContain("Research run run_mock_foo-bar ");
     expect(result.stdout).toContain("status: complete");
     expect(result.stdout).toContain("selected: 1");
+  });
+
+  it("rejects a slug with no usable characters", async () => {
+    const result = await runCli("Find an example package declaration", ["--slug", " _!?- "]);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("Slug must contain at least one letter (a-z) or digit (0-9) after sanitizing.");
   });
 
   it("exits two for an inconclusive run", async () => {

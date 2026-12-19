@@ -62,7 +62,7 @@ export async function runCli(argv: string[]): Promise<number> {
         }
         case "find": {
           const flags = validateCommandFlags(commandArgs, "find", {
-            valueFlags: ["goal", "brief", "resume", "out", "mode", "max-candidates", "max-repos-to-prove", "deadline-minutes", "budget"],
+            valueFlags: ["goal", "brief", "resume", "slug", "out", "mode", "max-candidates", "max-repos-to-prove", "deadline-minutes", "budget"],
             booleanFlags: ["mock", "allow-inconclusive"],
           });
           return await commandFind(flags, options);

@@ -9,6 +9,7 @@ import type { CandidateRepo, ScoredCandidate } from "../../schemas/index.js";
 import { collectEvidence } from "../collectEvidence.js";
 import { assessBriefClaims } from "../assessment/claimLedger.js";
 import { RESEARCH_RUN_V2_EVIDENCE_POLICY_VERSION } from "../evidencePolicy.js";
+import { ResearchError } from "../errors.js";
 import { compileProbes } from "./compileProbes.js";
 import { draftBriefFromGoal } from "./draftBriefFromGoal.js";
 import { briefFeatureSpec, legacyFeatureKey, proofTargetsFromBrief } from "./proofTargets.js";
@@ -24,6 +25,7 @@ import {
 
 export interface ExecuteBriefDeps {
   provider: EvidenceProvider;
+  slug?: string;
   now?: () => Date;
   deterministic?: boolean;
   maxCandidates?: number;
@@ -65,6 +67,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
   if (deps.resumeRun && (resumeProvider !== deps.provider.name || deps.resumeRun.evidencePolicyVersion !== RESEARCH_RUN_V2_EVIDENCE_POLICY_VERSION || deps.resumeRun.brief?.id !== brief.id)) {
     throw new Error(`Resume requires the same brief identity, provider, and evidence policy as its parent (${resumeProvider ?? "unknown"} → ${deps.provider.name}).`);
   }
+  const key = runKey(brief, deps.slug);
   const now = deps.now ?? (() => new Date());
   const createdAt = deps.deterministic ? DEFAULT_TIME : now().toISOString();
   // Deadline checks always use the real clock; a deterministic run only
@@ -84,7 +87,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
     schemaVersion: 2, evidencePolicyVersion: RESEARCH_RUN_V2_EVIDENCE_POLICY_VERSION,
     providerName: deps.provider.name,
     evidenceOrigin: deps.provider.name === "mock" ? "synthetic_mock" : "repository_observation",
-    id: runId(legacyRunKey(brief), now, deps.deterministic, deps.parentRunId), createdAt, goal: brief.goal,
+    id: runId(key, now, deps.deterministic, deps.parentRunId), createdAt, goal: brief.goal,
     featureSpec: briefFeatureSpec(brief), probes: [], probesV2: [], compiledProbes: [], probeOutcomes: [], budgetLedger: ledger,
     brief, candidates: [], scoredCandidates: [], selectedRepos: [], explanations: [], artifacts: [], warnings: [],
     observations: [], assessments: [], coverage: brief.questions.map((question) => ({
@@ -559,12 +562,28 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
     schemaVersion: 2, evidencePolicyVersion: RESEARCH_RUN_V2_EVIDENCE_POLICY_VERSION,
     providerName: deps.provider.name,
     evidenceOrigin: deps.provider.name === "mock" ? "synthetic_mock" : "repository_observation",
-    id: runId(legacyRunKey(brief), now, deps.deterministic, deps.parentRunId), createdAt, goal: brief.goal, featureSpec,
+    id: runId(key, now, deps.deterministic, deps.parentRunId), createdAt, goal: brief.goal, featureSpec,
     probes: legacyProbes, probesV2: allProbes, compiledProbes: allProbes, probeOutcomes: outcomes, budgetLedger: ledger, brief,
     candidates, scoredCandidates, selectedRepos, explanations: [], artifacts: [],
     warnings: [...new Set(warnings)], observations, assessments, coverage, outcome, candidateStates, explanationResults: [],
     ...(deps.parentRunId ? { parentRunId: deps.parentRunId } : {}),
   };
+}
+
+export const RUN_SLUG_ERROR = "Slug must contain at least one letter (a-z) or digit (0-9) after sanitizing.";
+
+export function sanitizeRunKey(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9_-]+/g, "_").replace(/^[-_]+/, "").slice(0, 80).replace(/[-_]+$/, "");
+}
+
+function runKey(brief: ResearchBrief, slug?: string): string {
+  if (slug !== undefined) {
+    const key = sanitizeRunKey(slug);
+    if (!key) throw new ResearchError("invalid_request", RUN_SLUG_ERROR);
+    return key;
+  }
+  const briefKey = brief.id.startsWith("goal-") ? "" : sanitizeRunKey(brief.id);
+  return briefKey || sanitizeRunKey(legacyRunKey(brief)) || "brief";
 }
 
 function legacyRunKey(brief: ResearchBrief): string {
@@ -704,10 +723,9 @@ function degradedProbeWarning(failure: CompileFailure, outcomes: ProbeOutcome[],
   return `${label} ${fate}: ${failure.reason}`;
 }
 
-function runId(briefId: string, now: () => Date, deterministic = false, parentRunId?: string): string {
-  const safeBriefId = briefId.replace(/[^a-zA-Z0-9_-]/g, "_");
-  if (deterministic && !parentRunId) return `run_mock_${safeBriefId}`;
-  return `run_${deterministic ? "mock_" : ""}${safeBriefId}_${now().getTime()}_${randomUUID().slice(0, 8)}`;
+function runId(key: string, now: () => Date, deterministic = false, parentRunId?: string): string {
+  if (deterministic && !parentRunId) return `run_mock_${key}`;
+  return `run_${deterministic ? "mock_" : ""}${key}_${now().getTime()}_${randomUUID().slice(0, 8)}`;
 }
 
 function budgetedReadProvider(provider: EvidenceProvider, ledger: BudgetLedger, now: () => Date): EvidenceProvider {

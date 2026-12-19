@@ -1,6 +1,6 @@
 import { Schema } from "effect";
 import { Integer, mutableArray, mutableStruct, optional } from "../../schemas/schemaHelpers.js";
-import { executeBrief } from "../brief/executeBrief.js";
+import { executeBrief, RUN_SLUG_ERROR, sanitizeRunKey } from "../brief/executeBrief.js";
 import { draftBriefFromGoal } from "../brief/draftBriefFromGoal.js";
 import { validateBrief } from "../brief/validateBrief.js";
 import { ResearchBriefSchema } from "../../schemas/researchBrief.js";
@@ -21,9 +21,12 @@ import { runAnchors } from "../pipeline.js";
 import type { ResearchRunV2 } from "../../schemas/researchRun.js";
 import { LIVE_DEFAULT_MAX_CANDIDATES, resolveRunBudgets } from "../brief/runBudgets.js";
 
+export const findSlugSchema = Schema.String.check(Schema.makeFilter((slug) => !!sanitizeRunKey(slug) || RUN_SLUG_ERROR));
+
 export const findImplementationsBaseInputSchema = mutableStruct({
   goal: optional(Schema.NonEmptyString).annotate({ description: "High-level research goal; adapted to the same brief engine." }),
   brief: optional(ResearchBriefSchema),
+  slug: optional(findSlugSchema).annotate({ description: "Override the run ID slug. Lowercased and sanitized to at most 80 characters." }),
   resumeRunId: optional(Schema.NonEmptyString),
   budgetOverrides: optional(mutableStruct({
     maxQuestions: optional(Integer.check(Schema.isGreaterThanOrEqualTo(0))),
@@ -105,6 +108,7 @@ export async function findImplementations(parsed: FindImplementationsInput, deps
   reportCodeSearchQuota(deps.quotaSnapshot, now, deadlineAt);
   const run = await (deps.executeBrief ?? executeBrief)({ ...brief, budgets }, {
     provider,
+    slug: parsed.slug,
     maxCandidates: parsed.maxCandidates ?? (live ? LIVE_DEFAULT_MAX_CANDIDATES : undefined),
     maxReposToProve: parsed.maxReposToProve,
     deterministic: !live,

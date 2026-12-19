@@ -11,7 +11,9 @@ import { createServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { DeepWikiOrientationExplainer } from "../src/adapters/deepwiki-mcp/index.js";
+import { MockEvidenceProvider } from "../src/adapters/MockEvidenceProvider.js";
 import { FileResearchCache, migrateLegacyCachedRun } from "../src/cache/FileResearchCache.js";
+import { draftBriefFromGoal } from "../src/core/brief/draftBriefFromGoal.js";
 import { executeBrief } from "../src/core/brief/executeBrief.js";
 import { loadFindParent } from "../src/core/contracts/findImplementations.js";
 import { downgradeInlineRun, writePlanArtifact } from "../src/core/contracts/writePlanArtifact.js";
@@ -365,6 +367,20 @@ describe("legacy cache compatibility & default github mode", () => {
     } finally {
       await client.close();
     }
+  });
+
+  it("resumes a run saved under a legacy goal-based ID with a caller-supplied brief ID", async () => {
+    const cacheDir = await mkdtemp(join(tmpdir(), "ro-goal-key-resume-"));
+    tempDirs.push(cacheDir);
+    const brief = draftBriefFromGoal("Find a repository declaring a package dependency.", { id: "package-brief" });
+    const run = await executeBrief(brief, { provider: new MockEvidenceProvider(), deterministic: true });
+    const parentRunId = `run_mock_${run.featureSpec.featureKey.replace(/-/g, "_")}`;
+    expect(parentRunId).not.toBe(run.id);
+    await new FileResearchCache(cacheDir).saveRun({ ...run, id: parentRunId });
+
+    const resumed = await findImplementations({ brief, resumeRunId: parentRunId, mode: "mock" }, {}, { cacheDir });
+    expect(resumed.parentRunId).toBe(parentRunId);
+    expect(resumed.runId).toMatch(/^run_mock_package-brief_\d+_[a-f0-9]{8}$/);
   });
 
   it("blocks resuming migrated octocode runs in github mode with zero network requests", async () => {

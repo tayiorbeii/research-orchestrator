@@ -192,13 +192,14 @@ describe("unified surfaces", () => {
       expect(JSON.parse((await receive(8)).result?.content?.[0]?.text ?? "{}")).toMatchObject({ repo, number: 12, title: "Track example issue" });
       send("tools/call", { name: "gh.searchIssues", arguments: { query: "Track", unexpected: true } }, 9);
       expect((await receive(9)).error).toMatchObject({ code: -32602, message: expect.stringContaining("unexpected") });
-      const findArgs = { goal: "Find examples of a package declaration.", mode: "github", budgetOverrides: { queryUnits: 0 } };
+      const findArgs = { goal: "Find examples of a package declaration.", mode: "github", slug: "example-lookup", budgetOverrides: { queryUnits: 0 } };
       for (const [id, name] of [[10, "research.find"], [11, "research.findImplementations"]] as const) {
+        expect(tools.find((tool) => tool.name === name)?.inputSchema).toHaveProperty("properties.slug");
         send("tools/call", { name, arguments: findArgs }, id);
         const reply = await receive(id);
         expect(reply.error).toBeUndefined();
         expect(reply.result?.isError).not.toBe(true);
-        expect(JSON.parse(reply.result?.content?.[0]?.text ?? "{}")).toMatchObject({ mode: "github" });
+        expect(JSON.parse(reply.result?.content?.[0]?.text ?? "{}")).toMatchObject({ mode: "github", runId: expect.stringMatching(/^run_example-lookup_/) });
       }
       child.stdin.end();
       for (;;) {
@@ -247,11 +248,12 @@ describe("unified surfaces", () => {
     const reads = async () => (await readFile(work.log, "utf8")).split("\n").filter((line) => line.includes("/contents/package.json?ref=" + sha));
     expect(await reads()).toHaveLength(1);
 
-    const resumed = await invoke(work, [...args, "--mode", "github", "--resume", id!, "--out", "second"]);
+    const resumed = await invoke(work, [...args, "--mode", "github", "--resume", id!, "--slug", "follow-up", "--out", "second"]);
     expect(resumed.code, resumed.stderr + resumed.stdout).toBe(0);
     expect(resumed.stdout).toContain("status: complete");
     expect(await reads()).toHaveLength(1);
     const childId = resumed.stdout.match(/Research run (\S+)/)?.[1];
+    expect(childId).toMatch(/^run_follow-up_\d+_[a-f0-9]{8}$/);
     const saved = JSON.parse(await readFile(join(work.env.RESEARCH_ORCHESTRATOR_CACHE_DIR, "runs", childId + ".json"), "utf8"));
     expect(saved).toMatchObject({ parentRunId: id, providerName: "github", outcome: { status: "complete" } });
     expect(saved.observations).toEqual(expect.arrayContaining([expect.objectContaining({ resolvedRevision: sha, path: "package.json" })]));

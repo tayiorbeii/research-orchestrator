@@ -132,6 +132,7 @@ describe("provider stubs (milestone 2)", () => {
 describe("MCP tools (milestone 3)", () => {
   it("research.findImplementations returns a full structured result in mock mode", async () => {
     const output = await findImplementations({ goal: GOAL, mode: "mock" });
+    expect(output.brief?.id).toMatch(/^goal-/);
     expect(output.runId).toBe("run_mock_next_convex_magic_link_auth");
     expect(output.featureSpec.featureKey).toBe("next-convex-magic-link-auth");
     // Brief runs carry no legacy scores; the claim ledger says what each candidate established.
