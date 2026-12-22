@@ -32,7 +32,7 @@ afterEach(async () => {
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
-async function fixture() {
+async function fixture(searchScenario: "default" | "mixed" = "default") {
   const cwd = await mkdtemp(join(tmpdir(), "research-unified-"));
   const cacheDir = await mkdtemp(join(process.env.RESEARCH_ORCHESTRATOR_CACHE_DIR!, "unified-"));
   dirs.push(cwd);
@@ -66,7 +66,16 @@ let payload;
 let type = "application/json";
 let status = 200;
 
-if (endpoint.startsWith("search/code")) payload = { total_count: 1, items: [{ repository: metadata, path: "package.json" }] };
+if (endpoint.startsWith("search/code")) {
+  const query = args.find((arg) => arg.startsWith("q=")) ?? "";
+  if (${JSON.stringify(searchScenario)} === "mixed") {
+    if (query.includes("absent-library")) payload = { total_count: 0, incomplete_results: true, items: [] };
+    else payload = { total_count: 2, incomplete_results: false, items: [
+      { repository: metadata, path: "package.json" },
+      { repository: { full_name: "other/unconfirmed" }, path: "package.json" },
+    ] };
+  } else payload = { total_count: 1, incomplete_results: false, items: [{ repository: metadata, path: "package.json" }] };
+}
 else if (endpoint.startsWith("search/repositories")) payload = { total_count: 1, items: [metadata] };
 else if (endpoint.startsWith("search/issues")) payload = { total_count: 1, items: [{ ...issueItem, repository: { private: false } }] };
 else if (endpoint === "repos/" + repo + "/issues/12") payload = issueItem;
@@ -241,6 +250,9 @@ describe("unified surfaces", () => {
     const first = await invoke(work, [...args, "--mode", "github", "--out", "first"]);
     expect(first.code, first.stderr + first.stdout + await readFile(work.log, "utf8")).toBe(0);
     expect(first.stderr).toContain("[research-orchestrator] quota: code_search 10/10 remaining\n");
+    const evidence = JSON.parse(await readFile(join(work.cwd, "first", "evidence.json"), "utf8"));
+    expect(evidence).toMatchObject({ status: "complete", probeOutcomes: [], observations: [{ readOrigin: "direct_seed" }] });
+    expect(await readFile(join(work.cwd, "first", "research.md"), "utf8")).toContain("direct seed: 1, search lead: 0");
     const id = first.stdout.match(/Research run (\S+)/)?.[1];
     expect(id).toBeTruthy();
     const db = join(work.env.RESEARCH_ORCHESTRATOR_CACHE_DIR, "store.sqlite");
@@ -585,4 +597,46 @@ describe("unified surfaces", () => {
       });
     }
   }, 30_000);
+});
+
+it.each(["partial", "inconclusive"] as const)("renders the %s CLI receipt with bounded search metadata", async (status) => {
+  const work = await fixture("mixed");
+  const packages = status === "partial" ? ["example-library", "absent-library"] : ["absent-library"];
+  const brief: ResearchBrief = {
+    id: "discovery-receipts", revision: 1, goal: "Find package declarations",
+    questions: packages.map((packageName, index) => ({
+      id: `q${index}`, statement: `Find ${packageName}`, required: true, intentHints: ["library_usage"],
+      answerScope: "One example", obligations: [{ combine: "all", scope: "same_repository",
+        facts: [{ kind: "dependency", packageName, file: "package.json" }] }],
+    })),
+    mechanisms: [], vocabulary: packages.map((name, index) => ({
+      id: `v${index}`, text: name, questionIds: [`q${index}`], kind: "package", origin: "user_supplied", status: "proposed",
+    })),
+    seeds: [], allowedSourceKinds: ["repository_file"], readiness: { status: "ready" }, lookupOutcomes: [],
+    budgets: { maxQuestions: 2, queryUnits: packages.length, reconnaissanceReads: 0, fileReads: 6,
+      fileReadsPerRepo: 4, refinementRounds: 0, refinementProbes: 0, deadlineMs: 60_000 },
+  };
+  await writeFile(join(work.cwd, "brief.json"), JSON.stringify(brief));
+  const run = await invoke(work, ["find", "--brief", "brief.json", "--mode", "gh", "--no-cache", "--out", "receipt"]);
+  expect(run.code, run.stderr + run.stdout).toBe(2);
+  expect(run.stdout).toContain(`status: ${status}`);
+  const raw = await readFile(join(work.cwd, "receipt", "evidence.json"), "utf8");
+  const receipt = JSON.parse(raw);
+  expect(receipt.status).toBe(status);
+  expect(receipt.probeOutcomes.at(-1)).toMatchObject({
+    status: "succeeded", resultClass: "pagination_limit", resultIds: [],
+    searchReceipt: { httpStatus: 200, complete: false, rawCount: 0, requestCount: 1 },
+  });
+  if (status === "partial") {
+    expect(receipt.probeOutcomes[0]).toMatchObject({
+      resultClass: "visibility_limited", resultIds: [`${repo}:package.json`],
+      searchReceipt: { httpStatus: 200, complete: true, visibilityLimited: true, publicLeadCount: 1 },
+    });
+    expect(receipt.probeOutcomes[0].searchReceipt).not.toHaveProperty("totalCount");
+    expect(receipt.observations).toEqual([expect.objectContaining({ readOrigin: "search_lead" })]);
+  } else {
+    expect(receipt.observations).toEqual([]);
+  }
+  expect(raw).not.toContain("other/unconfirmed");
+  expect(await readFile(join(work.cwd, "receipt", "research.md"), "utf8")).toContain("pagination_limit");
 });

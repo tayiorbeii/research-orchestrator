@@ -9,6 +9,7 @@ import { writePlanArtifact } from "../src/core/contracts/writePlanArtifact.js";
 import { findImplementations } from "../src/core/contracts/findImplementations.js";
 import { trackRepoVisibility, VERIFY_REPO_VISIBILITY_LIVE, type LiveVisibilityVerifiableProvider } from "../src/core/ports/ResearchRuntime.js";
 import type { EvidenceProvider } from "../src/core/ports/EvidenceProvider.js";
+import { attachSearchReceipts } from "../src/core/ports/searchCodeReceipt.js";
 import { draftBriefFromGoal } from "../src/core/brief/draftBriefFromGoal.js";
 import { redactSecrets } from "../src/core/redact.js";
 import { MockEvidenceProvider } from "../src/adapters/MockEvidenceProvider.js";
@@ -44,7 +45,9 @@ it.each(["private", "404", "unknown"] as const)("withholds resumed evidence from
     const provider: EvidenceProvider & LiveVisibilityVerifiableProvider = {
       name: "github",
       searchCapabilities: () => new MockEvidenceProvider().searchCapabilities(),
-      searchCode: async ([probe]) => [{ repo, path, probeId: probe!.id }],
+      searchCode: async ([probe]) => attachSearchReceipts([{ repo, path, probeId: probe!.id }], new Map([[probe!.id, {
+        httpStatus: 200, requestCount: 1, complete: true, rawCount: 1, totalCount: 1, publicLeadCount: 1,
+      }]])),
       searchRepos: async () => [],
       getRepoMetadata: async () => ({ repo, owner: "example", name: "widget", visibility: "public" }),
       getFile: async (request) => ({ ...request, provider: "github", readStatus: "complete", content: snippet }),
@@ -57,6 +60,7 @@ it.each(["private", "404", "unknown"] as const)("withholds resumed evidence from
     const parent = await findImplementations({ brief, mode: "github" }, { provider, runs });
     expect(parent.outcome.status).toBe("complete");
     expect(parent.assessments.some(({ status }) => status === "supported")).toBe(true);
+    expect(parent.probeOutcomes?.[0]).toMatchObject({ resultClass: "relevant_leads", searchReceipt: { publicLeadCount: 1 } });
     expect(parent.budgetLedger?.exhaustion?.referencedFiles).toContainEqual(expect.objectContaining({ repo, path: skippedPath }));
     expect((await runs.loadRun(parent.runId)).id).toBe(parent.runId);
 
@@ -74,6 +78,14 @@ it.each(["private", "404", "unknown"] as const)("withholds resumed evidence from
       status: "inconclusive", outcome: result.outcome, coverage: result.coverage,
       observations: [], assessments: [], evidence: [], warnings: result.warnings,
     });
+    expect(result.probeOutcomes?.[0]).toMatchObject({
+      resultClass: "visibility_limited", resultIds: [],
+      searchReceipt: { httpStatus: 200, visibilityLimited: true, publicLeadCount: 0 },
+    });
+    expect(result.probeOutcomes?.[0]?.searchReceipt).not.toHaveProperty("rawCount");
+    expect(result.probeOutcomes?.[0]?.searchReceipt).not.toHaveProperty("totalCount");
+    expect(evidence.probeOutcomes).toEqual(result.probeOutcomes);
+    expect(result.coverage.flatMap((item) => item.candidateGaps ?? [])).toEqual([]);
     expect(result.budgetLedger?.exhaustion?.referencedFiles ?? []).toEqual([]);
     expect(result.warnings).toEqual(expect.arrayContaining([expect.stringMatching(/^\d+ items withheld: repository not confirmed public\.$/)]));
     const markdown = await Promise.all(["research.md", "plan.md", "implementation-checklist.md"].map((name) => readFile(join(outDir, name), "utf8")));

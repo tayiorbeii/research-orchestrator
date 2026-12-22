@@ -236,7 +236,7 @@ it("waits before launching gh when quota is temporarily exhausted", async () => 
 
 it("waits before fetching REST code search when quota is temporarily exhausted", async () => {
   const f = fixture();
-  const fetchImpl = vi.fn(async () => Response.json({ items: [] }));
+  const fetchImpl = vi.fn(async () => Response.json({ items: [], total_count: 0, incomplete_results: false }));
   const provider = new GitHubEvidenceProvider({ quota: f.quota, quotaWait: f.options, fetchImpl });
   f.options.deadline.deadlineAt = 1_201;
   await expect(provider.searchCode([{ id: "probe", query: "example", kind: "high_precision", rationale: "", expectedSignals: [] }]))

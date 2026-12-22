@@ -11,6 +11,8 @@ Next.js + Convex app with email magic links via Resend
 - **complete** (synthetic_evidence)
 - Questions satisfied: 1/1; supported findings: 2
 - Candidates discovered: 2; read: 2
+- Unique repository files read: 5 (direct seed: 0, search lead: 5, other/unknown: 0)
+- Proposals read: 0; failed or unavailable reads: 0
 
 ## Summary
 
@@ -30,12 +32,12 @@ Run `run_mock_next_convex_magic_link_auth` found 2 source-backed finding(s) acro
 
 ## What was searched
 
-| Question | Compiled query | Endpoint | Outcome | Results |
-|---|---|---|---|---:|
-| Next.js Next Convex Resend in the context of: Next.js + Convex app with email magic links via Resend | `Next.js` | codeSearch | succeeded (relevant_leads) | 8 |
-| Next.js Next Convex Resend in the context of: Next.js + Convex app with email magic links via Resend | `Next` | codeSearch | succeeded (relevant_leads) | 8 |
-| Next.js Next Convex Resend in the context of: Next.js + Convex app with email magic links via Resend | `Convex` | codeSearch | succeeded (relevant_leads) | 8 |
-| Next.js Next Convex Resend in the context of: Next.js + Convex app with email magic links via Resend | `Resend` | codeSearch | succeeded (relevant_leads) | 8 |
+| Question | Compiled query | Endpoint | Outcome | Results | Basis |
+|---|---|---|---|---:|---|
+| Next.js Next Convex Resend in the context of: Next.js + Convex app with email magic links via Resend | `Next.js` | codeSearch | succeeded (relevant_leads) | 8 | Provider returned 8 lead(s). |
+| Next.js Next Convex Resend in the context of: Next.js + Convex app with email magic links via Resend | `Next` | codeSearch | succeeded (relevant_leads) | 8 | Provider returned 8 lead(s). |
+| Next.js Next Convex Resend in the context of: Next.js + Convex app with email magic links via Resend | `Convex` | codeSearch | succeeded (relevant_leads) | 8 | Provider returned 8 lead(s). |
+| Next.js Next Convex Resend in the context of: Next.js + Convex app with email magic links via Resend | `Resend` | codeSearch | succeeded (relevant_leads) | 8 | Provider returned 8 lead(s). |
 
 ## Candidates
 

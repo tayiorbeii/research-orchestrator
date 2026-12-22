@@ -7,6 +7,7 @@ import type { QuotaResource } from "../../core/ports/QuotaCoordinator.js";
 import {
   collectRepoAliases,
   isCachedVisibilityResult,
+  LocalQuotaRefusal,
   markCachedVisibilityResult,
   markObservedRepoVisibility,
   readLiveRepoVisibility,
@@ -15,6 +16,7 @@ import {
   VERIFY_REPO_VISIBILITY_LIVE,
   type ObservedRepoVisibility,
 } from "../../core/ports/ResearchRuntime.js";
+import { attachSearchReceipts, cachedSearchReceipt, canCacheCodeSearch, decodeCodeSearch, encodeCodeSearch, searchReceipt } from "../../core/ports/searchCodeReceipt.js";
 import type { SearchProbe } from "../../schemas/index.js";
 import { runDeadlineOf } from "../quotaWait.js";
 import { isImmutableSha, redactCacheText, searchQueryRedactor } from "./privacy.js";
@@ -109,7 +111,7 @@ export class CachedEvidenceProvider implements EvidenceProvider {
     const key = options?.limit === undefined ? probes : { probes, limit: options.limit };
     return this.cacheSearch("code_search", key, probes.map(({ query }) => query),
       () => this.provider.searchCode(probes, options), Math.max(1, probes.length),
-      (rows) => rows.map(({ raw, ...result }) => result));
+      probes.filter(({ kind }) => kind !== "repo_search").map(({ id }) => id));
   }
 
   searchRepos(query: RepoSearchQuery) {
@@ -325,20 +327,28 @@ export class CachedEvidenceProvider implements EvidenceProvider {
     return this.cache.privacyPolicy !== "disabled" && (this.cache.persistPrivateEvidence || visibility === "public");
   }
 
-  private async cacheSearch<T extends { repo: string; truncated?: boolean; path?: string; probeId?: string }>(
+  private async cacheSearch<T extends { repo: string; truncated?: boolean; path?: string; probeId?: string; raw?: unknown }>(
     resource: "code_search" | "search",
     input: unknown,
     rawQueries: string[],
     run: () => Promise<T[]>,
     units: number,
-    toCache: (rows: T[]) => T[] = (rows) => rows,
+    codeProbeIds?: string[],
   ): Promise<T[]> {
     const key = this.key(resource, input);
     const cached = await Effect.runPromise(this.cache.getSearch(key));
-    if (cached) {
-      const rows = cached.value as T[];
-      const visibilities = await Promise.all(rows.map((row) => this.resolveCachedVisibility(row.repo, row)));
-      if (visibilities.every((vis) => this.canPersistVisibility(vis))) return rows.map((row) => markCachedVisibilityResult(row));
+    const stored = codeProbeIds ? decodeCodeSearch<T>(cached?.value, codeProbeIds)
+      : Array.isArray(cached?.value) ? cached.value as T[] : undefined;
+    if (stored) {
+      const visibilities = await Promise.all(stored.map((row) => this.resolveCachedVisibility(row.repo, row)));
+      if (visibilities.every((vis) => this.canPersistVisibility(vis))) {
+        const rows = stored.map((row) => markCachedVisibilityResult(row));
+        if (!codeProbeIds) return rows;
+        return attachSearchReceipts(rows, new Map(codeProbeIds.map((id) => [
+          id, cachedSearchReceipt(searchReceipt(stored, id), stored.filter((row, index) =>
+            row.probeId === id && visibilities[index] === "public").length),
+        ])));
+      }
     }
     const rows = await this.call(resource, run, units);
     const visibilities = rows.map((row) =>
@@ -346,13 +356,16 @@ export class CachedEvidenceProvider implements EvidenceProvider {
     );
     const hasNonPublic = visibilities.some((vis) => vis !== "public");
     const redactSearch = searchQueryRedactor(rawQueries);
-    const cacheable = !rows.some(isCachedVisibilityResult) && rows.every((row) =>
+    const cacheable = (!codeProbeIds || canCacheCodeSearch(rows)) && !rows.some(isCachedVisibilityResult) && rows.every((row) =>
       row.truncated !== true &&
       (this.cache.persistPrivateEvidence || hasPublicFlag(row) || this.options.repoIsPrivate?.(row.repo) === false) &&
       row.repo === redactSearch(row.repo, "repo") && (row.path === undefined || row.path === redactSearch(row.path, "path")) &&
       (row.probeId === undefined || row.probeId === redactSearch(row.probeId, "probeId")));
     if (visibilities.every((vis) => this.canPersistVisibility(vis)) && cacheable) {
-      await Effect.runPromise(this.cache.putSearch(key, { value: toCache(rows), expiresAt: this.cache.now() + this.ttlMs },
+      const value = codeProbeIds
+        ? encodeCodeSearch(rows.map(({ raw: _raw, ...row }) => row), rows, codeProbeIds)
+        : rows;
+      await Effect.runPromise(this.cache.putSearch(key, { value, expiresAt: this.cache.now() + this.ttlMs },
         { resource, rawQueries, repoIsPrivate: hasNonPublic }));
     }
     return rows;
@@ -449,7 +462,7 @@ export class CachedEvidenceProvider implements EvidenceProvider {
     while (!attempt.allowed) {
       const readyAt = Date.now() + attempt.waitMs;
       if (readyAt > maxWaitUntil || (deadlineAt !== undefined && readyAt >= deadlineAt)) {
-        throw new ResearchError("rate_limited", `Provider quota unavailable for ${resource} (${attempt.reason}).`);
+        throw new LocalQuotaRefusal(`Provider quota unavailable for ${resource} (${attempt.reason}).`, { retryAfterMs: attempt.waitMs });
       }
       await sleep(attempt.waitMs, undefined, { signal });
       signal?.throwIfAborted();

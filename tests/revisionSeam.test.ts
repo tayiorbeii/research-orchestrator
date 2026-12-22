@@ -75,7 +75,7 @@ describe("native SHA revision pinning", () => {
       const url = String(input);
       requestedUrls.push(url);
       if (url.includes("/search/code")) {
-        return Response.json({ items: [{ repository: { full_name: "acme/lib", private: false }, path: "src/alpha.ts" }] });
+        return Response.json({ total_count: 1, incomplete_results: false, items: [{ repository: { full_name: "acme/lib", private: false }, path: "src/alpha.ts" }] });
       }
       if (url.includes("/search/repositories")) {
         return Response.json({ items: [{ full_name: "acme/lib", html_url: "https://github.com/acme/lib", private: false }] });
@@ -124,7 +124,7 @@ describe("native SHA revision pinning", () => {
         const endpoint = args[4]?.startsWith("/") ? args[4].slice(1) : (args[4] ?? "");
         requestedEndpoints.push(endpoint);
         if (endpoint.startsWith("search/code")) {
-          return { exitCode: 0, stdout: jsonFrame({ items: [{ repository: { full_name: "acme/lib", private: false }, path: "src/alpha.ts" }] }), stderrDiagnostic: false };
+          return { exitCode: 0, stdout: jsonFrame({ total_count: 1, incomplete_results: false, items: [{ repository: { full_name: "acme/lib", private: false }, path: "src/alpha.ts" }] }), stderrDiagnostic: false };
         }
         if (endpoint.startsWith("search/repositories")) {
           return { exitCode: 0, stdout: jsonFrame({ items: [{ full_name: "acme/lib", html_url: "https://github.com/acme/lib", private: false }] }), stderrDiagnostic: false };

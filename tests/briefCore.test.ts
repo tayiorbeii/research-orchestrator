@@ -62,7 +62,7 @@ describe("brief adapter and compiler", () => {
       "mypy filename:.pre-commit-config.yaml",
       "diff-cover path:.github/workflows",
     ]));
-    expect(github.probes.some((probe) => probe.rationale.includes("broader unqualified alternative"))).toBe(true);
+    expect(github.probes.some((probe) => probe.rationale.includes("broader unqualified alternative"))).toBe(false);
 
     const degraded = compileProbes(brief, new MockEvidenceProvider().searchCapabilities(), ledger(8), { allowDegraded: true });
     expect(degraded.probes).toHaveLength(3);

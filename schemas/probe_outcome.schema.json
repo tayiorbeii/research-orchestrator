@@ -5,12 +5,76 @@
   "type": "object",
   "required": ["probeId", "status", "resultIds", "queryUnits", "requestCount", "predecessorProbeIds"],
   "properties": {
+    "searchReceipt": {
+      "type": "object",
+      "required": [
+        "requestCount"
+      ],
+      "properties": {
+        "requestCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "cache": {
+          "enum": [
+            "fresh",
+            "revalidated"
+          ]
+        },
+        "httpStatus": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 599
+        },
+        "sourceHttpStatus": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 599
+        },
+        "rawCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "totalCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "publicLeadCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "resetsAt": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "retryAfterMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "complete": {
+          "type": "boolean"
+        },
+        "exactMismatch": {
+          "type": "boolean"
+        },
+        "visibilityLimited": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
     "probeId": { "type": "string", "minLength": 1 },
     "status": { "enum": ["not_attempted", "succeeded", "failed"] },
-    "resultClass": { "enum": ["empty", "relevant_leads", "noisy", "pagination_limit"] },
+    "resultClass": { "enum": ["empty", "relevant_leads", "noisy", "pagination_limit", "scoped_mismatch", "visibility_limited"] },
     "basis": { "type": "string" },
     "errorClass": { "type": "string" },
-    "failureKind": { "enum": ["transport_failure", "access_denied", "rate_limited", "pagination_limit"] },
+    "failureKind": { "enum": ["transport_failure", "access_denied", "rate_limited", "pagination_limit", "malformed_response"] },
     "truncated": { "type": "boolean" },
     "resultIds": { "type": "array", "items": { "type": "string" } },
     "queryUnits": { "type": "integer", "minimum": 0 },

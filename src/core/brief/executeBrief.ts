@@ -1,5 +1,5 @@
 import type { EvidenceProvider, FileEvidence, FileReadRequest, NormalizedSearchResult, RepoSearchResult } from "../ports/EvidenceProvider.js";
-import { LEGACY_MIGRATED_PROVIDER, type LegacyProviderTagged, type RepoVisibilityState } from "../ports/ResearchRuntime.js";
+import { LEGACY_MIGRATED_PROVIDER, LocalQuotaRefusal, type FindQuotaHooks, type LegacyProviderTagged, type RepoVisibilityState } from "../ports/ResearchRuntime.js";
 import { randomUUID } from "node:crypto";
 import { candidateShell } from "../ports/EvidenceProvider.js";
 import type { ResearchBrief, BriefFact } from "../../schemas/researchBrief.js";
@@ -10,6 +10,10 @@ import { collectEvidence } from "../collectEvidence.js";
 import { assessBriefClaims } from "../assessment/claimLedger.js";
 import { RESEARCH_RUN_V2_EVIDENCE_POLICY_VERSION } from "../evidencePolicy.js";
 import { ResearchError } from "../errors.js";
+import {
+  codeSearchFailureReceipt, codeSearchPresentation, MalformedCodeSearchResponse,
+  renderCodeSearchScope, safeSearchCount, searchReceipt,
+} from "../ports/searchCodeReceipt.js";
 import { compileProbes } from "./compileProbes.js";
 import { draftBriefFromGoal } from "./draftBriefFromGoal.js";
 import { briefFeatureSpec, legacyFeatureKey, proofTargetsFromBrief } from "./proofTargets.js";
@@ -29,6 +33,8 @@ export interface ExecuteBriefDeps {
   slug?: string;
   now?: () => Date;
   deterministic?: boolean;
+  deadlineAt?: number;
+  registerBlockedCodeSearch?: FindQuotaHooks["registerBlockedCodeSearch"];
   maxCandidates?: number;
   maxReposToProve?: number;
   validateBrief?: typeof validateBrief;
@@ -43,10 +49,18 @@ export interface ExecuteBriefDeps {
 }
 
 function probeFailureKind(error: unknown): ProbeOutcome["failureKind"] {
+  if (error instanceof MalformedCodeSearchResponse) return "malformed_response";
   if (error && typeof error === "object" && "code" in error) {
     if (error.code === "access_denied" || error.code === "rate_limited") return error.code;
   }
   return "transport_failure";
+}
+
+function refusedConnection(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const cause = error.cause;
+  return /\bconnection refused\b/i.test(error.message) ||
+    (typeof cause === "object" && cause !== null && "code" in cause && cause.code === "ECONNREFUSED");
 }
 
 const BUDGET_GUARD_REASONS = new Set([
@@ -77,15 +91,17 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
   const createdAt = deps.deterministic ? DEFAULT_TIME : now().toISOString();
   // Deadline checks always use the real clock; a deterministic run only
   // reports fixed timestamps and zero durations so its artifacts are stable.
-  const elapsedSince = (started: number) => deps.deterministic ? 0 : Math.max(0, Date.now() - started);
+  const elapsedSince = (started: number) => deps.deterministic ? 0 : Math.max(0, now().getTime() - started);
+  const startedAt = now().getTime();
+  const deadlineAt = deps.deadlineAt ?? startedAt + brief.budgets.deadlineMs;
   const ledger: BudgetLedger = {
     limits: { ...brief.budgets },
     consumed: deps.resumeLedger ? {
       ...deps.resumeLedger.consumed,
       fileReadsByRepo: { ...deps.resumeLedger.consumed.fileReadsByRepo },
     } : { queryUnits: 0, rpcCount: 0, unbudgetedMetadataCalls: 0, metadataCallBreakdown: {}, reconnaissanceReads: 0, fileReads: 0, fileReadsByRepo: {}, refinementRounds: 0, refinementProbes: 0 },
-    startedAt: now().toISOString(),
-    deadlineAt: new Date(now().getTime() + brief.budgets.deadlineMs).toISOString(),
+    startedAt: new Date(startedAt).toISOString(),
+    deadlineAt: new Date(deadlineAt).toISOString(),
     cancelled: false,
   };
   const emptyRun = (status: "needs_input" | "inconclusive", reasons: string[]): ResearchRunV2 => ({
@@ -111,11 +127,19 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
   Object.assign(ledger, compiled.ledger);
   const previous = deps.resumeRun;
   const previousCompleted = new Set((previous?.probeOutcomes ?? []).filter((outcome) => outcome.status !== "not_attempted").map((outcome) => outcome.probeId));
-  const previousProbes = new Map((previous?.compiledProbes ?? []).map((probe) => [probe.id, probe]));
-  const sameProbe = (left: SearchProbeV2, right: SearchProbeV2 | undefined) => Boolean(right && left.providerQuery === right.providerQuery && JSON.stringify(left.providerArgs) === JSON.stringify(right.providerArgs) && JSON.stringify(left.questionIds) === JSON.stringify(right.questionIds));
-  const compiledFresh = compiled.probes.filter((probe) => !previousCompleted.has(probe.id) || !sameProbe(probe, previousProbes.get(probe.id)));
-  const reusedProbeCount = compiled.probes.length - compiledFresh.length;
-  if (reusedProbeCount) ledger.reserved = { queryUnits: Math.max(0, (ledger.reserved?.queryUnits ?? 0) - reusedProbeCount) };
+  const historyProbes = previous?.compiledProbes ?? [];
+  const completedIdentities = new Set(historyProbes.filter(({ id }) => previousCompleted.has(id)).map(probeIdentity));
+  const reusedProbeIds = new Set(compiled.probes.filter((probe) => completedIdentities.has(probeIdentity(probe))).map(({ id }) => id));
+  const historyIds = new Set(historyProbes.map(({ id }) => id));
+  const compiledFresh = compiled.probes.filter(({ id }) => !reusedProbeIds.has(id)).map((probe) => {
+    if (!historyIds.has(probe.id)) return probe;
+    let ordinal = 1;
+    while (historyIds.has(`${probe.id}-resume-${ordinal}`)) ordinal += 1;
+    const id = `${probe.id}-resume-${ordinal}`;
+    for (const failure of compiled.failures) if (failure.probeId === probe.id) failure.probeId = id;
+    return { ...probe, id };
+  });
+  if (reusedProbeIds.size) ledger.reserved = { queryUnits: Math.max(0, (ledger.reserved?.queryUnits ?? 0) - reusedProbeIds.size) };
   const firstByQuestion = new Set<string>();
   const firstPass: SearchProbeV2[] = [];
   const additionalPass: SearchProbeV2[] = [];
@@ -127,7 +151,6 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
     } else additionalPass.push(probe);
   }
   const scheduled: SearchProbeV2[] = [...firstPass];
-  const historyProbes = previous?.compiledProbes ?? [];
   const outcomes: ProbeOutcome[] = [...(previous?.probeOutcomes ?? [])];
   const results: NormalizedSearchResult[] = [];
   // A degraded compile still yields a usable probe; its diagnostic is written
@@ -135,158 +158,60 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
   const warnings = compiled.failures.map((failure) => failure.degraded ? "" : `Probe ${failure.questionId} could not compile: ${failure.reason}`);
   warnings.push(...seedPathWarnings(brief));
 
-  const attemptProbe = async (probe: SearchProbeV2): Promise<void> => {
-    signal?.throwIfAborted();
-    const started = Date.now();
-    if ((ledger.reserved?.queryUnits ?? 0) > 0) ledger.reserved = { queryUnits: ledger.reserved!.queryUnits - 1 };
-    const remaining = ledger.limits.queryUnits - ledger.consumed.queryUnits;
-    if (remaining <= 0 || now().getTime() >= Date.parse(ledger.deadlineAt ?? createdAt)) {
-      const reason = remaining <= 0 ? "query budget exhausted" : "deadline exceeded";
-      if (reason === "deadline exceeded") ledger.cancelled = true;
-      outcomes.push({ probeId: probe.id, status: "not_attempted", resultIds: [], queryUnits: 0, requestCount: 0, reason, predecessorProbeIds: probe.predecessorProbeIds });
-      return;
-    }
-    try {
-      let found: NormalizedSearchResult[];
-      let requestCount = 1;
-      if (probe.providerArgs.endpoint === "repoSearch") {
-        const repos: RepoSearchResult[] = await deps.provider.searchRepos({ query: probe.providerQuery });
-        found = repos.map((repo) => ({ repo: repo.repo, path: typeof probe.providerArgs.path === "string" ? probe.providerArgs.path : "README.md", probeId: probe.id, snippet: repo.description, raw: repo }));
-      } else if (probe.providerArgs.endpoint === "issueSearch") {
-        if (!deps.provider.searchIssues) throw new Error("source_access_unavailable: provider does not implement issue search; no absence claim was made.");
-        const issues = await deps.provider.searchIssues({ query: probe.providerQuery, maxResults: 10 });
-        found = issues.map((issue) => ({ repo: issue.repo, path: `issues/${issue.number}`, probeId: probe.id, snippet: `${issue.title} ${issue.body}`.slice(0, 200) }));
-      } else {
-        const legacyProbe = { id: probe.id, kind: probe.purpose === "source_location" ? "path_targeted" as const : "high_precision" as const, query: probe.providerQuery, rationale: probe.rationale, expectedSignals: brief.vocabulary.filter((term) => probe.termIds.includes(term.id)).map((term) => term.text) };
-        found = await deps.provider.searchCode([legacyProbe]);
-        found = found.map((result) => ({ ...result, probeId: probe.id }));
-      }
-      ledger.consumed.queryUnits += 1;
-      ledger.consumed.rpcCount += requestCount;
-      results.push(...found);
-      const resultIds = found.map((result) => `${result.repo}:${result.path}`);
-      const truncated = found.some((result) => result.truncated);
-      outcomes.push({ probeId: probe.id, status: "succeeded", resultClass: truncated ? "pagination_limit" : found.length === 0 ? "empty" : "relevant_leads", basis: truncated ? `Provider marked results incomplete (${found.length} lead(s) returned).` : found.length === 0 ? "Provider returned zero results for this query." : `Provider returned ${found.length} result(s).`, ...(truncated ? { truncated: true } : {}), resultIds, queryUnits: 1, requestCount, durationMs: elapsedSince(started), predecessorProbeIds: probe.predecessorProbeIds });
-    } catch (error) {
-      signal?.throwIfAborted();
-      ledger.consumed.queryUnits += 1;
-      ledger.consumed.rpcCount += 1;
-      const failureKind = probeFailureKind(error);
-      outcomes.push({ probeId: probe.id, status: "failed", errorClass: error instanceof Error ? error.name : "ProviderError", failureKind, reason: error instanceof Error ? error.message : String(error), resultIds: [], queryUnits: 1, requestCount: 1, durationMs: elapsedSince(started), predecessorProbeIds: probe.predecessorProbeIds });
-      warnings.push(`Probe ${probe.id} failed: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  };
-  for (const probe of firstPass) await attemptProbe(probe);
-  const leadCoverage = new Map<string, number>();
-  for (const outcome of outcomes) {
-    const linked = [...historyProbes, ...scheduled].find((probe) => probe.id === outcome.probeId);
-    for (const questionId of linked?.questionIds ?? []) leadCoverage.set(questionId, (leadCoverage.get(questionId) ?? 0) + outcome.resultIds.length);
-  }
-  additionalPass.sort((left, right) => {
-    const score = (probe: SearchProbeV2) => probe.questionIds.reduce((sum, questionId) => sum + (leadCoverage.get(questionId) ?? 0), 0);
-    return score(left) - score(right);
-  });
-  for (const probe of additionalPass) {
-    scheduled.push(probe);
-    await attemptProbe(probe);
-  }
-
-  // One bounded query broadening pass can recover an empty scoped result. It
-  // only removes a qualifier from a query that actually returned empty; a
-  // provider failure never triggers a semantic rewrite.
-  if (ledger.limits.refinementRounds > ledger.consumed.refinementRounds && ledger.limits.refinementProbes > ledger.consumed.refinementProbes) {
-    const emptyOutcomes = outcomes.filter((outcome) => outcome.status === "succeeded" && outcome.resultClass === "empty");
-    const refinements = emptyOutcomes.flatMap((outcome) => {
-      const original = [...historyProbes, ...scheduled].find((probe) => probe.id === outcome.probeId);
-      if (!original || !/\b(?:language|path|filename|extension|repo|org):[^\s]+/i.test(original.providerQuery)) return [];
-      const providerQuery = original.providerQuery.replace(/\b(?:language|path|filename|extension|repo|org):[^\s]+/ig, "").replace(/\s+/g, " ").trim();
-      if (!providerQuery || providerQuery === original.providerQuery || [...historyProbes, ...scheduled].some((probe) => probe.providerQuery === providerQuery)) return [];
-      return [{ ...original, id: `${original.id}-refine-1`, providerQuery, providerArgs: { ...original.providerArgs, query: providerQuery }, rationale: `One bounded broadening after an empty scoped result for question ${original.questionIds.join(", ")}.`, predecessorProbeIds: [original.id], refinementReason: "empty_scoped_result" as const }];
-    }).slice(0, Math.min(4, ledger.limits.refinementProbes - ledger.consumed.refinementProbes));
-    if (refinements.length && ledger.consumed.queryUnits < ledger.limits.queryUnits && now().getTime() < Date.parse(ledger.deadlineAt ?? createdAt)) {
-      ledger.consumed.refinementRounds += 1;
-      for (const probe of refinements) {
-        signal?.throwIfAborted();
-        if (ledger.consumed.queryUnits >= ledger.limits.queryUnits || now().getTime() >= Date.parse(ledger.deadlineAt ?? createdAt)) break;
-        const started = now().getTime();
-        try {
-          const legacyProbe = { id: probe.id, kind: "high_precision" as const, query: probe.providerQuery, rationale: probe.rationale, expectedSignals: brief.vocabulary.filter((term) => probe.termIds.includes(term.id)).map((term) => term.text) };
-          const found = (await deps.provider.searchCode([legacyProbe])).map((result) => ({ ...result, probeId: probe.id }));
-          ledger.consumed.queryUnits += 1;
-          ledger.consumed.rpcCount += 1;
-          ledger.consumed.refinementProbes += 1;
-          results.push(...found);
-          outcomes.push({ probeId: probe.id, status: "succeeded", resultClass: found.some((result) => result.truncated) ? "pagination_limit" : found.length ? "relevant_leads" : "empty", basis: found.length ? `Refined provider query returned ${found.length} lead(s).` : "Refined provider query returned zero results.", ...(found.some((result) => result.truncated) ? { truncated: true } : {}), resultIds: found.map((result) => `${result.repo}:${result.path}`), queryUnits: 1, requestCount: 1, durationMs: elapsedSince(started), predecessorProbeIds: probe.predecessorProbeIds });
-          scheduled.push(probe);
-        } catch (error) {
-          signal?.throwIfAborted();
-          ledger.consumed.queryUnits += 1;
-          ledger.consumed.rpcCount += 1;
-          ledger.consumed.refinementProbes += 1;
-          const failureKind = probeFailureKind(error);
-          outcomes.push({ probeId: probe.id, status: "failed", failureKind, errorClass: error instanceof Error ? error.name : "ProviderError", reason: error instanceof Error ? error.message : String(error), resultIds: [], queryUnits: 1, requestCount: 1, durationMs: elapsedSince(started), predecessorProbeIds: probe.predecessorProbeIds });
-        }
-      }
-    }
-  }
-  if (now().getTime() >= Date.parse(ledger.deadlineAt ?? createdAt)) ledger.cancelled = true;
-  const reusedProbeIds = new Set(compiled.probes.filter((probe) => !compiledFresh.includes(probe)).map((probe) => probe.id));
-  compiled.failures.forEach((failure, index) => {
-    if (failure.degraded) warnings[index] = degradedProbeWarning(failure, outcomes, reusedProbeIds);
-  });
-
-  // Completed probe leads are reusable; every resumed source is re-read below
-  // before it can support a current claim.
-
   const associations = new Map<string, Set<string>>();
   const paths = new Map<string, Set<string>>();
-  for (const candidate of previous?.candidates ?? []) {
-    associations.set(candidate.repo, new Set(candidate.discoveredBy));
-    paths.set(candidate.repo, new Set(candidate.matchedPaths));
-  }
-  for (const result of results) {
-    (associations.get(result.repo) ?? (associations.set(result.repo, new Set()), associations.get(result.repo)!)).add(result.probeId);
-    (paths.get(result.repo) ?? (paths.set(result.repo, new Set()), paths.get(result.repo)!)).add(result.path);
-  }
+  const seedPaths = new Map<string, Set<string>>();
+  const leadPaths = new Map<string, Set<string>>();
+  const leadProbes = new Map<string, Set<string>>();
+  const probeQuestions = new Map(historyProbes.map((probe) => [probe.id, probe.questionIds]));
+  const repoNamesByKey = new Map<string, string>();
+  const repoKey = (repo: string): string => {
+    const key = repo.toLowerCase();
+    const known = repoNamesByKey.get(key);
+    if (known) return known;
+    repoNamesByKey.set(key, repo);
+    return repo;
+  };
+  const add = (map: Map<string, Set<string>>, repo: string, value: string) => {
+    let entries = map.get(repo);
+    if (!entries) map.set(repo, entries = new Set());
+    entries.add(value);
+  };
   for (const seed of brief.seeds) {
-    if (!associations.has(seed.repo)) associations.set(seed.repo, new Set());
-    // A seed is read where the facts (or the seed itself) say, whether or not
-    // a search hit also found it: a hit shows a mention, not the declaring file.
-    const repoPaths = paths.get(seed.repo) ?? (paths.set(seed.repo, new Set()), paths.get(seed.repo)!);
-    for (const path of seed.paths ?? expectedPaths(brief)) repoPaths.add(path);
-  }
-  const probeQuestions = new Map([...historyProbes, ...scheduled].map((probe) => [probe.id, probe.questionIds]));
-  // A code-search hit shows where a term is mentioned, not where a fact is
-  // declared: a search for a package name lands on docs and scripts, never on
-  // the manifest that proves the dependency. Add each matched question's
-  // declaration files (dependency manifests, explicitly named config/workflow
-  // files) to the repository's read set.
-  const declarationFiles = new Map(brief.questions.map((question) => [question.id, declarationPaths(question)]));
-  for (const [repo, probeIds] of associations) {
-    const repoPaths = paths.get(repo) ?? (paths.set(repo, new Set()), paths.get(repo)!);
-    for (const questionId of new Set([...probeIds].flatMap((probeId) => probeQuestions.get(probeId) ?? []))) {
-      for (const path of declarationFiles.get(questionId) ?? []) repoPaths.add(path);
+    const repo = repoKey(seed.repo);
+    if (!associations.has(repo)) associations.set(repo, new Set());
+    if (!seedPaths.has(repo)) seedPaths.set(repo, new Set());
+    for (const path of seed.paths ?? expectedPaths(brief)) {
+      add(paths, repo, path);
+      add(seedPaths, repo, path);
     }
   }
-  const repoNames = selectCandidateRepos({
-    associations,
-    probeQuestions,
-    // Weakest-covered question first, so its scarce leads are read first.
-    questionOrder: brief.questions.map((question, index) => ({ id: question.id, index, leads: leadCoverage.get(question.id) ?? 0 }))
-      .sort((left, right) => left.leads - right.leads || left.index - right.index).map((entry) => entry.id),
-    seeds: brief.seeds.map((seed) => seed.repo),
-    limit: deps.maxCandidates ?? 25,
-  });
   const candidates: CandidateRepo[] = [];
   const repoLanguages = new Map<string, string>();
-  for (const repo of repoNames) {
-    signal?.throwIfAborted();
-    if (now().getTime() >= Date.parse(ledger.deadlineAt ?? createdAt)) {
-      ledger.cancelled = true;
-      break;
+  const getCandidate = async (inputRepo: string): Promise<CandidateRepo> => {
+    const repo = repoKey(inputRepo);
+    let candidate = candidates.find((item) => item.repo === repo);
+    if (!candidate) {
+      const described = await describeCandidate(repo, associations, [...(paths.get(repo) ?? [])], deps.provider, ledger, warnings, brief, repoLanguages);
+      const canonical = repoNamesByKey.get(described.repo.toLowerCase());
+      candidate = candidates.find((item) => item.repo === canonical);
+      if (!candidate) {
+        candidate = { ...described, repo };
+        repoNamesByKey.set(described.repo.toLowerCase(), repo);
+        candidates.push(candidate);
+      } else {
+        repoNamesByKey.set(repo.toLowerCase(), candidate.repo);
+      }
     }
-    candidates.push(await describeCandidate(repo, associations, [...(paths.get(repo) ?? [])], deps.provider, ledger, warnings, brief, repoLanguages));
-  }
+    // The ordinary pass can add search leads to a candidate read during a wait.
+    candidate.discoveredBy = [...new Set([...candidate.discoveredBy, ...(associations.get(repo) ?? [])])];
+    candidate.matchedPaths = [...new Set([...candidate.matchedPaths, ...(paths.get(repo) ?? [])])];
+    if (repo !== candidate.repo) {
+      for (const path of seedPaths.get(repo) ?? []) add(seedPaths, candidate.repo, path);
+      for (const path of leadPaths.get(repo) ?? []) add(leadPaths, candidate.repo, path);
+    }
+    return candidate;
+  };
   const observations = [] as Awaited<ReturnType<typeof collectEvidence>>["observations"];
   const anchors = [] as Awaited<ReturnType<typeof collectEvidence>>["anchors"];
   const readProvider = budgetedReadProvider(deps.provider, ledger, now);
@@ -299,7 +224,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
       .map((question) => question.id),
   );
   const unscopedSeedRepos = new Set(
-    brief.seeds.filter((seed) => !seed.paths).map((seed) => seed.repo),
+    brief.seeds.filter((seed) => !seed.paths).map((seed) => repoKey(seed.repo)),
   );
   const briefEcosystems = inferEcosystemsFromHints([
     ...(brief.ecosystems ?? []),
@@ -369,6 +294,246 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
     }
     return [];
   };
+  const recordUntouched = (repo: string, untouched: Awaited<ReturnType<typeof collectEvidence>>["untouched"]) => {
+    for (const item of untouched) {
+      const receipt = ledger.exhaustion ?? { questions: [], repositories: [], referencedFiles: [] };
+      if (!receipt.referencedFiles.some((file) => file.repo === repo && file.path === item.path)) receipt.referencedFiles.push({ repo, path: item.path, reason: item.reason });
+      ledger.exhaustion = receipt;
+    }
+  };
+  const observed = () => new Set(observations.map((observation) => `${observation.repo}:${observation.path}`));
+
+
+  const recordManifestOrigin = (repo: string, discovered: readonly string[]) => {
+    for (const path of discovered) {
+      if (unscopedSeedRepos.has(repo)) add(seedPaths, repo, path);
+      else if (leadPaths.has(repo)) add(leadPaths, repo, path);
+    }
+  };
+
+  const materialize = async (candidate: CandidateRepo, selected?: string[]): Promise<number> => {
+    signal?.throwIfAborted();
+    const prior = observations.filter(({ repo }) => repo === candidate.repo);
+    const alreadyRead = new Set(prior.map(({ path }) => path));
+    const readPaths = (selected ?? candidate.matchedPaths).filter((path) => !alreadyRead.has(path));
+    if (readPaths.length === 0) return 0;
+    const collected = await collectEvidence(readProvider, targets, candidate, deps.deterministic ? () => new Date(DEFAULT_TIME) : now, {
+      allowedSourceKinds: brief.allowedSourceKinds, repoVisibility: deps.repoVisibility,
+      ...((selected || prior.length) ? { paths: readPaths } : {}),
+      observationOffset: lastSequence(prior),
+      anchorOffset: lastSequence([
+        ...anchors.filter(({ repo }) => repo === candidate.repo),
+        ...prior.flatMap(({ anchor }) => anchor ? [anchor] : []),
+      ]),
+      getReadOrigin: (path) => seedPaths.get(candidate.repo)?.has(path) ? "direct_seed"
+        : leadPaths.get(candidate.repo)?.has(path) ? "search_lead" : undefined,
+    });
+    signal?.throwIfAborted();
+    const fresh = collected.observations.filter(({ path }) => !alreadyRead.has(path));
+    for (const observation of fresh) {
+      if (BUDGET_GUARD_REASONS.has(observation.truncationNotice ?? "")) delete observation.readOrigin;
+    }
+    observations.push(...fresh);
+    anchors.push(...collected.anchors.filter(({ path }) => !alreadyRead.has(path)));
+    warnings.push(...collected.warnings);
+    recordUntouched(candidate.repo, collected.untouched);
+    return fresh.length;
+  };
+  const materializeSeeds = async () => {
+    const cap = Math.min(deps.maxCandidates ?? 25, deps.maxReposToProve ?? Infinity);
+    for (const repo of [...seedPaths.keys()].slice(0, cap)) {
+      signal?.throwIfAborted();
+      if (readsLeft() <= 0 || now().getTime() >= deadlineAt) break;
+      const candidate = await getCandidate(repo);
+      const discovered = await discoverDependencyManifests(candidate, candidate.matchedPaths);
+      for (const path of discovered) add(seedPaths, candidate.repo, path);
+      candidate.matchedPaths = [...new Set([...discovered, ...candidate.matchedPaths])];
+      if (now().getTime() >= deadlineAt) break;
+      await materialize(candidate);
+    }
+  };
+
+  const attemptProbe = async (probe: SearchProbeV2, refinement = false): Promise<boolean> => {
+    signal?.throwIfAborted();
+    const started = now().getTime();
+    if (!refinement && (ledger.reserved?.queryUnits ?? 0) > 0) ledger.reserved = { queryUnits: ledger.reserved!.queryUnits - 1 };
+    const remaining = ledger.limits.queryUnits - ledger.consumed.queryUnits;
+    if (remaining <= 0 || started >= deadlineAt) {
+      const reason = remaining <= 0 ? "query budget exhausted" : "deadline exceeded";
+      if (reason === "deadline exceeded") ledger.cancelled = true;
+      outcomes.push({ probeId: probe.id, status: "not_attempted", resultIds: [], queryUnits: 0, requestCount: 0, reason, predecessorProbeIds: probe.predecessorProbeIds });
+      return false;
+    }
+    const charge = (queryUnits: number, requestCount: number) => {
+      ledger.consumed.queryUnits += queryUnits;
+      ledger.consumed.rpcCount += requestCount;
+      if (refinement) ledger.consumed.refinementProbes += queryUnits;
+    };
+    const isCode = probe.providerArgs.endpoint !== "repoSearch" && probe.providerArgs.endpoint !== "issueSearch";
+    try {
+      let found: NormalizedSearchResult[];
+      let receipt;
+      if (probe.providerArgs.endpoint === "repoSearch") {
+        const repos: RepoSearchResult[] = await deps.provider.searchRepos({ query: probe.providerQuery });
+        found = repos.map((repo) => ({ repo: repo.repo, path: typeof probe.providerArgs.path === "string" ? probe.providerArgs.path : "README.md", probeId: probe.id, snippet: repo.description, raw: repo }));
+      } else if (probe.providerArgs.endpoint === "issueSearch") {
+        if (!deps.provider.searchIssues) throw new Error("source_access_unavailable: provider does not implement issue search; no absence claim was made.");
+        const issues = await deps.provider.searchIssues({ query: probe.providerQuery, maxResults: 10 });
+        found = issues.map((issue) => ({ repo: issue.repo, path: `issues/${issue.number}`, probeId: probe.id, snippet: `${issue.title} ${issue.body}`.slice(0, 200) }));
+      } else {
+        const raw = await deps.provider.searchCode([{
+          ...toLegacyProbe(probe),
+          expectedSignals: brief.vocabulary.filter((term) => probe.termIds.includes(term.id)).map(({ text }) => text),
+        }]);
+        receipt = searchReceipt(raw, probe.id);
+        found = raw.map((result) => ({ ...result, probeId: probe.id }));
+      }
+      signal?.throwIfAborted();
+      const requestCount = receipt?.requestCount ?? 1;
+      charge(1, requestCount);
+      results.push(...found);
+      const resultIds = found.map((result) => `${result.repo}:${result.path}`);
+      outcomes.push({
+        probeId: probe.id, status: "succeeded", ...codeSearchPresentation(receipt, found.length, found.some(({ truncated }) => truncated)),
+        ...(receipt ? { searchReceipt: receipt } : {}), resultIds, queryUnits: 1, requestCount, durationMs: elapsedSince(started),
+        predecessorProbeIds: probe.predecessorProbeIds,
+      });
+      return true;
+    } catch (error) {
+      signal?.throwIfAborted();
+      const local = error instanceof LocalQuotaRefusal;
+      const units = local ? 0 : 1;
+      const failureKind = probeFailureKind(error);
+      const receipt = local ? {
+        requestCount: 0,
+        ...(safeSearchCount(error.resetsAt) ? { resetsAt: error.resetsAt } : {}),
+        ...(safeSearchCount(error.retryAfterMs) ? { retryAfterMs: error.retryAfterMs } : {}),
+      } : codeSearchFailureReceipt(error);
+      charge(units, units);
+      const reason = local ? "Search quota was unavailable before transport."
+        : failureKind === "rate_limited" ? "GitHub rate limited the request."
+        : failureKind === "malformed_response" ? "GitHub returned a malformed code-search response."
+        : failureKind === "access_denied" ? "The provider denied the request."
+        : refusedConnection(error) ? "Provider connection refused."
+        : "The provider request could not be completed.";
+      outcomes.push({
+        probeId: probe.id, status: local ? "not_attempted" : "failed", failureKind, reason, resultIds: [],
+        errorClass: local ? "LocalQuotaRefusal" : error instanceof MalformedCodeSearchResponse ? "MalformedCodeSearchResponse"
+          : error instanceof ResearchError ? "ResearchError" : "Error",
+        queryUnits: units, requestCount: units, durationMs: elapsedSince(started),
+        ...(isCode && receipt ? { searchReceipt: receipt } : {}), predecessorProbeIds: probe.predecessorProbeIds,
+      });
+      warnings.push(`Probe ${probe.id} ${local ? "skipped" : "failed"}: ${reason}`);
+      return !local;
+    }
+  };
+  const leadCoverage = new Map<string, number>();
+  const unregister = seedPaths.size > 0 ? deps.registerBlockedCodeSearch?.(materializeSeeds) : undefined;
+  try {
+    for (const probe of firstPass) await attemptProbe(probe);
+    for (const outcome of outcomes) {
+      const linked = [...historyProbes, ...scheduled].find((probe) => probe.id === outcome.probeId);
+      for (const questionId of linked?.questionIds ?? []) leadCoverage.set(questionId, (leadCoverage.get(questionId) ?? 0) + outcome.resultIds.length);
+    }
+    additionalPass.sort((left, right) => {
+      const score = (probe: SearchProbeV2) => probe.questionIds.reduce((sum, questionId) => sum + (leadCoverage.get(questionId) ?? 0), 0);
+      return score(left) - score(right);
+    });
+    for (const probe of additionalPass) {
+      scheduled.push(probe);
+      await attemptProbe(probe);
+    }
+
+    if (ledger.limits.refinementRounds > ledger.consumed.refinementRounds && ledger.limits.refinementProbes > ledger.consumed.refinementProbes) {
+      const knownQueries = new Set([...historyProbes, ...scheduled].map(searchIdentity));
+      let chargedRound = false;
+      for (const outcome of [...outcomes]) {
+        if (ledger.consumed.queryUnits >= ledger.limits.queryUnits || now().getTime() >= deadlineAt ||
+          ledger.consumed.refinementProbes >= ledger.limits.refinementProbes) break;
+        if (outcome.status !== "succeeded" || outcome.resultClass !== "empty" || outcome.searchReceipt?.complete !== true ||
+          outcome.searchReceipt.rawCount !== 0 || outcome.searchReceipt.visibilityLimited) continue;
+        const original = [...historyProbes, ...scheduled].find(({ id }) => id === outcome.probeId);
+        if (!original?.codeScope || original.codeScope.exactPath || original.refinementReason) continue;
+        const { codeScope: originalScope } = original;
+        const removable = originalScope.qualifiers.some(({ name }) => name === "language") ? "language"
+          : !originalScope.qualifiers.some(({ name }) => name === "filename") ? "path" : undefined;
+        if (!removable || !originalScope.qualifiers.some(({ name }) => name === removable)) continue;
+        const codeScope = { ...originalScope, qualifiers: originalScope.qualifiers.filter(({ name }) => name !== removable) };
+        const providerQuery = renderCodeSearchScope(codeScope);
+        const providerArgs = { ...original.providerArgs, query: providerQuery };
+        delete (providerArgs as Record<string, unknown>)[removable];
+        const probe: SearchProbeV2 = {
+          ...original, id: `${original.id}-refine-1`, providerQuery, providerArgs, codeScope,
+          rationale: `One bounded broadening after a complete empty result for question ${original.questionIds.join(", ")}.`,
+          predecessorProbeIds: [original.id], refinementReason: "empty_scoped_result",
+        };
+        if (knownQueries.has(searchIdentity(probe))) continue;
+        knownQueries.add(searchIdentity(probe));
+        scheduled.push(probe);
+        if (await attemptProbe(probe, true) && !chargedRound) {
+          chargedRound = true;
+          ledger.consumed.refinementRounds += 1;
+        }
+      }
+    }
+  } finally {
+    unregister?.();
+  }
+  if (now().getTime() >= Date.parse(ledger.deadlineAt ?? createdAt)) ledger.cancelled = true;
+  compiled.failures.forEach((failure, index) => {
+    if (failure.degraded) warnings[index] = degradedProbeWarning(failure, outcomes, reusedProbeIds);
+  });
+
+  // Completed leads can authorize a fresh read on resume.
+  for (const candidate of previous?.candidates ?? []) {
+    const repo = repoKey(candidate.repo);
+    for (const probeId of candidate.discoveredBy) add(associations, repo, probeId);
+    for (const path of candidate.matchedPaths) add(paths, repo, path);
+    if (!associations.has(repo)) associations.set(repo, new Set());
+  }
+  for (const result of results) {
+    const repo = repoKey(result.repo);
+    add(associations, repo, result.probeId);
+    add(paths, repo, result.path);
+    add(leadPaths, repo, result.path);
+    add(leadProbes, repo, result.probeId);
+    result.repo = repo;
+  }
+  for (const probe of [...historyProbes, ...scheduled]) probeQuestions.set(probe.id, probe.questionIds);
+  // A code-search hit shows where a term is mentioned, not where a fact is
+  // declared: a search for a package name lands on docs and scripts, never on
+  // the manifest that proves the dependency. Add each matched question's
+  // declaration files (dependency manifests, explicitly named config/workflow
+  // files) to the repository's read set.
+  const declarationFiles = new Map(brief.questions.map((question) => [question.id, declarationPaths(question)]));
+  for (const [repo, probeIds] of associations) {
+    const repoPaths = paths.get(repo) ?? (paths.set(repo, new Set()), paths.get(repo)!);
+    for (const probeId of probeIds) {
+      for (const questionId of probeQuestions.get(probeId) ?? []) {
+        for (const path of declarationFiles.get(questionId) ?? []) {
+          repoPaths.add(path);
+          if (leadProbes.get(repo)?.has(probeId)) add(leadPaths, repo, path);
+        }
+      }
+    }
+  }
+  const repoNames = selectCandidateRepos({
+    associations,
+    probeQuestions,
+    // Weakest-covered question first, so its scarce leads are read first.
+    questionOrder: brief.questions.map((question, index) => ({ id: question.id, index, leads: leadCoverage.get(question.id) ?? 0 }))
+      .sort((left, right) => left.leads - right.leads || left.index - right.index).map((entry) => entry.id),
+    seeds: [...seedPaths.keys()],
+    limit: deps.maxCandidates ?? 25,
+  });
+  for (const repo of repoNames) {
+    signal?.throwIfAborted();
+    if (now().getTime() >= deadlineAt) {
+      ledger.cancelled = true;
+      break;
+    }
+    await getCandidate(repo);
+  }
   for (const [index, candidate] of candidates.entries()) {
     signal?.throwIfAborted();
     if (index >= (deps.maxReposToProve ?? candidates.length)) continue;
@@ -376,18 +541,9 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
       const discovered = await discoverDependencyManifests(candidate, candidate.matchedPaths);
       const fresh = discovered.filter((path) => !candidate.matchedPaths.includes(path));
       if (fresh.length > 0) candidate.matchedPaths.unshift(...fresh);
+      recordManifestOrigin(candidate.repo, fresh);
     }
-    const collected = await collectEvidence(readProvider, targets, candidate, deps.deterministic ? () => new Date(DEFAULT_TIME) : now, { allowedSourceKinds: brief.allowedSourceKinds, repoVisibility: deps.repoVisibility });
-    observations.push(...collected.observations);
-    anchors.push(...collected.anchors);
-    warnings.push(...collected.warnings);
-    for (const untouched of collected.untouched) {
-      const receipt = ledger.exhaustion ?? { questions: [], repositories: [], referencedFiles: [] };
-      if (!receipt.referencedFiles.some((file) => file.repo === candidate.repo && file.path === untouched.path)) {
-        receipt.referencedFiles.push({ repo: candidate.repo, path: untouched.path, reason: untouched.reason });
-      }
-      ledger.exhaustion = receipt;
-    }
+    await materialize(candidate);
   }
 
   const assess = () => {
@@ -400,15 +556,6 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
     return { assessments, ...derived };
   };
   let { assessments, coverage, outcome } = assess();
-
-  const recordUntouched = (repo: string, untouched: Awaited<ReturnType<typeof collectEvidence>>["untouched"]) => {
-    for (const item of untouched) {
-      const receipt = ledger.exhaustion ?? { questions: [], repositories: [], referencedFiles: [] };
-      if (!receipt.referencedFiles.some((file) => file.repo === repo && file.path === item.path)) receipt.referencedFiles.push({ repo, path: item.path, reason: item.reason });
-      ledger.exhaustion = receipt;
-    }
-  };
-  const observed = () => new Set(observations.map((observation) => `${observation.repo}:${observation.path}`));
 
   // If a pathless dependency question stays unsatisfied after reading a manifest
   // from search hits (e.g. a matched package.json in a Python/polyglot repo),
@@ -455,15 +602,8 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
         seenNow.add(`${candidate.repo}:${path}`);
         if (!candidate.matchedPaths.includes(path)) candidate.matchedPaths.push(path);
       }
-      const existingCount = observations.filter((obs) => obs.repo === candidate.repo).length;
-      const collected = await collectEvidence(readProvider, targets, candidate, deps.deterministic ? () => new Date(DEFAULT_TIME) : now, {
-        allowedSourceKinds: brief.allowedSourceKinds, paths: discovered, observationOffset: existingCount, anchorOffset: anchors.filter((anchor) => anchor.repo === candidate.repo).length, repoVisibility: deps.repoVisibility,
-      });
-      observations.push(...collected.observations);
-      anchors.push(...collected.anchors);
-      warnings.push(...collected.warnings);
-      recordUntouched(candidate.repo, collected.untouched);
-      crossEcoReads += collected.observations.length;
+      recordManifestOrigin(candidate.repo, discovered);
+      crossEcoReads += await materialize(candidate, discovered);
     }
     if (crossEcoReads > 0) {
       ({ assessments, coverage, outcome } = assess());
@@ -515,8 +655,7 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
       if (!candidate) {
         if (promoted >= promotionCap) continue;
         promoted += 1;
-        candidate = await describeCandidate(repo, associations, [...paths], deps.provider, ledger, warnings, brief, repoLanguages);
-        candidates.push(candidate);
+        candidate = await getCandidate(repo);
       }
       touchedThisRound.push(candidate);
       const discovered = (await discoverDependencyManifests(candidate, [...new Set([...candidate.matchedPaths, ...paths])]))
@@ -524,16 +663,9 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
       for (const path of discovered) {
         if (!candidate.matchedPaths.includes(path)) candidate.matchedPaths.push(path);
       }
+      recordManifestOrigin(candidate.repo, discovered);
       const readPaths = [...new Set([...discovered, ...paths])];
-      const existing = observations.filter((observation) => observation.repo === repo).length;
-      const collected = await collectEvidence(readProvider, targets, candidate, deps.deterministic ? () => new Date(DEFAULT_TIME) : now, {
-        allowedSourceKinds: brief.allowedSourceKinds, paths: readPaths, observationOffset: existing, anchorOffset: anchors.filter((anchor) => anchor.repo === repo).length, repoVisibility: deps.repoVisibility,
-      });
-      observations.push(...collected.observations);
-      anchors.push(...collected.anchors);
-      warnings.push(...collected.warnings);
-      recordUntouched(repo, collected.untouched);
-      readsThisRound += collected.observations.length;
+      readsThisRound += await materialize(candidate, readPaths);
     }
     if (readsThisRound === 0) break;
     warnings.push(`reinvested budget: round ${round} read ${readsThisRound} unread search hit(s) for unresolved question(s) ${pending.join(", ")}.`);
@@ -715,8 +847,21 @@ function expectedPaths(brief: ResearchBrief): string[] {
 }
 
 
+/** Collection can drop duplicate anchors or windows, leaving gaps in their counters. */
+function lastSequence(entries: readonly { id: string }[]): number {
+  return entries.reduce((last, { id }) => Math.max(last, Number(id.slice(id.lastIndexOf("_") + 1))), 0);
+}
+
+function searchIdentity(probe: SearchProbeV2): string {
+  return JSON.stringify([probe.providerArgs.endpoint ?? "codeSearch", probe.providerQuery, probe.codeScope?.exactPath]);
+}
+
+function probeIdentity(probe: SearchProbeV2): string {
+  return JSON.stringify([searchIdentity(probe), probe.codeScope, probe.questionIds]);
+}
+
 function toLegacyProbe(probe: SearchProbeV2) {
-  return { id: probe.id, kind: probe.purpose === "source_location" ? "path_targeted" as const : "high_precision" as const, query: probe.providerQuery, rationale: probe.rationale, expectedSignals: [] };
+  return { id: probe.id, kind: probe.purpose === "source_location" ? "path_targeted" as const : "high_precision" as const, query: probe.providerQuery, rationale: probe.rationale, expectedSignals: [], ...(probe.codeScope ? { codeScope: probe.codeScope } : {}) };
 }
 
 /**
@@ -742,9 +887,10 @@ function runId(key: string, now: () => Date, deterministic = false, parentRunId?
 }
 
 function budgetedReadProvider(provider: EvidenceProvider, ledger: BudgetLedger, now: () => Date): EvidenceProvider {
-  const base = Date.parse(ledger.startedAt ?? now().toISOString());
+  const deadlineAt = Date.parse(ledger.deadlineAt ?? now().toISOString());
   // One resolution per repository and ref for the whole run: follow-up read
   // passes reuse the pinned SHA instead of paying another metadata call.
+  const acceptedReads = new Map<string, FileEvidence>();
   const resolutions = new Map<string, Promise<Awaited<ReturnType<NonNullable<EvidenceProvider["resolveRevision"]>>>>>();
   return {
     name: provider.name,
@@ -753,7 +899,7 @@ function budgetedReadProvider(provider: EvidenceProvider, ledger: BudgetLedger, 
     searchRepos: (query) => provider.searchRepos(query),
     getRepoMetadata: (repo) => provider.getRepoMetadata(repo),
     ...(provider.resolveRevision ? { resolveRevision: (input: Parameters<NonNullable<EvidenceProvider["resolveRevision"]>>[0]) => {
-      const key = `${input.repo}@${input.ref ?? ""}`;
+      const key = JSON.stringify([input.repo.toLowerCase(), input.ref]);
       let pending = resolutions.get(key);
       if (!pending) {
         if (provider.name !== "mock") {
@@ -766,9 +912,12 @@ function budgetedReadProvider(provider: EvidenceProvider, ledger: BudgetLedger, 
       return pending;
     } } : {}),
     getFile: async (input: FileReadRequest): Promise<FileEvidence> => {
-      const repoReads = ledger.consumed.fileReadsByRepo[input.repo] ?? 0;
-      const elapsed = Math.max(0, now().getTime() - base);
-      const deadline = elapsed >= ledger.limits.deadlineMs;
+      const key = JSON.stringify([input.repo.toLowerCase(), input.ref, input.path]);
+      const accepted = acceptedReads.get(key);
+      if (accepted) return accepted;
+      const budgetRepo = Object.keys(ledger.consumed.fileReadsByRepo).find((repo) => repo.toLowerCase() === input.repo.toLowerCase()) ?? input.repo;
+      const repoReads = ledger.consumed.fileReadsByRepo[budgetRepo] ?? 0;
+      const deadline = now().getTime() >= deadlineAt;
       const blocked = deadline || ledger.consumed.fileReads >= ledger.limits.fileReads || repoReads >= ledger.limits.fileReadsPerRepo;
       if (blocked) {
         if (deadline) ledger.cancelled = true;
@@ -780,13 +929,17 @@ function budgetedReadProvider(provider: EvidenceProvider, ledger: BudgetLedger, 
       }
       ledger.consumed.fileReads += 1;
       ledger.consumed.rpcCount += 1;
-      ledger.consumed.fileReadsByRepo[input.repo] = repoReads + 1;
-      return provider.getFile(input);
+      ledger.consumed.fileReadsByRepo[budgetRepo] = repoReads + 1;
+      const file = await provider.getFile(input);
+      if (file.path === input.path && file.content !== undefined && !file.unavailableReason && file.readStatus !== "unavailable") {
+        acceptedReads.set(key, file);
+      }
+      return file;
     },
     ...(provider.getIssue ? { getIssue: async (input: { repo: string; number: number }) => {
-      const repoReads = ledger.consumed.fileReadsByRepo[input.repo] ?? 0;
-      const elapsed = Math.max(0, now().getTime() - base);
-      const deadline = elapsed >= ledger.limits.deadlineMs;
+      const budgetRepo = Object.keys(ledger.consumed.fileReadsByRepo).find((repo) => repo.toLowerCase() === input.repo.toLowerCase()) ?? input.repo;
+      const repoReads = ledger.consumed.fileReadsByRepo[budgetRepo] ?? 0;
+      const deadline = now().getTime() >= deadlineAt;
       const blocked = deadline || ledger.consumed.fileReads >= ledger.limits.fileReads || repoReads >= ledger.limits.fileReadsPerRepo;
       if (blocked) {
         if (deadline) ledger.cancelled = true;
@@ -799,7 +952,7 @@ function budgetedReadProvider(provider: EvidenceProvider, ledger: BudgetLedger, 
       }
       ledger.consumed.fileReads += 1;
       ledger.consumed.rpcCount += 1;
-      ledger.consumed.fileReadsByRepo[input.repo] = repoReads + 1;
+      ledger.consumed.fileReadsByRepo[budgetRepo] = repoReads + 1;
       return provider.getIssue!(input);
     } } : {}),
     ...(provider.getRepoTree ? { getRepoTree: (repo) => provider.getRepoTree!(repo) } : {}),

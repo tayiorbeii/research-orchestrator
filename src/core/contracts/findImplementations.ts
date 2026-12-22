@@ -21,6 +21,7 @@ import { runAnchors } from "../pipeline.js";
 import type { ResearchRunV2 } from "../../schemas/researchRun.js";
 import { LIVE_DEFAULT_MAX_CANDIDATES, resolveRunBudgets } from "../brief/runBudgets.js";
 import { deriveBriefCoverage } from "../assessment/briefCoverage.js";
+import { projectSearchOutcome } from "../ports/searchCodeReceipt.js";
 import { redactStringValues } from "../redact.js";
 
 const NOT_CACHED = "Run was not cached locally because repository visibility could not be confirmed as public.";
@@ -108,13 +109,16 @@ export async function findImplementations(parsed: FindImplementationsInput, deps
   const live = effectiveMode !== "mock";
   const budgets = resolveRunBudgets(brief.budgets, { live, overrides: parsed.budgetOverrides });
   deps.onBudgets?.(budgets);
-  const now = Date.now();
+  const now = deps.quotaNow?.() ?? Date.now();
   const deadlineAt = now + budgets.deadlineMs;
   deps.onDeadline?.(deadlineAt);
   reportCodeSearchQuota(deps.quotaSnapshot, now, deadlineAt, parsed.noCache === true || deps.noCache === true);
   let run = await (deps.executeBrief ?? executeBrief)({ ...brief, budgets }, {
     provider,
     signal,
+    deadlineAt,
+    ...(deps.quotaNow ? { now: () => new Date(deps.quotaNow!()) } : {}),
+    registerBlockedCodeSearch: deps.registerBlockedCodeSearch,
     slug: parsed.slug,
     maxCandidates: parsed.maxCandidates ?? (live ? LIVE_DEFAULT_MAX_CANDIDATES : undefined),
     maxReposToProve: parsed.maxReposToProve,
@@ -220,18 +224,10 @@ function publicFindRun(run: ResearchRunV2, visibility: ReadonlyMap<string, RepoV
     !containsWithheldDetail(warning) && !(dropped.length > 0 && /^Probe \S+ failed:/.test(warning)));
   const probeOutcomes = run.probeOutcomes?.map((probe) => {
     const resultIds = keep(probe.resultIds, (id) => isPublic(id.split(":", 1)[0]!));
-    const { reason, basis, ...receipt } = probe;
+    const { reason, ...receipt } = projectSearchOutcome(probe, resultIds, containsWithheldDetail(probe.basis));
     const omitReason = containsWithheldDetail(reason) || (dropped.length > 0 && probe.status === "failed" && reason !== undefined);
-    const omitBasis = containsWithheldDetail(basis);
-    withheld += Number(omitReason) + Number(omitBasis);
-    return {
-      ...receipt,
-      resultIds,
-      ...(!omitReason && reason !== undefined ? { reason } : {}),
-      ...(probe.status === "succeeded" && (omitBasis || resultIds.length !== probe.resultIds.length)
-        ? { basis: `Provider returned ${resultIds.length} public lead(s).` }
-        : !omitBasis && basis !== undefined ? { basis } : {}),
-    };
+    withheld += Number(omitReason) + Number(containsWithheldDetail(probe.basis));
+    return { ...receipt, ...(!omitReason && reason !== undefined ? { reason } : {}) };
   });
   const ledger = run.budgetLedger;
   const budgetLedger = ledger && {
@@ -262,7 +258,9 @@ function publicFindRun(run: ResearchRunV2, visibility: ReadonlyMap<string, RepoV
   const request = {
     goal: run.goal, featureSpec: run.featureSpec, brief,
     probes: run.probes, probesV2: run.probesV2, compiledProbes: run.compiledProbes,
-    coverage: derived?.coverage ?? run.coverage,
+    coverage: (derived?.coverage ?? run.coverage).map((coverage) => coverage.candidateGaps
+      ? { ...coverage, candidateGaps: coverage.candidateGaps.filter(({ repo }) => isPublic(repo)) }
+      : coverage),
   };
   const alternatives = hiddenTerms.sort((left, right) => right.length - left.length)
     .map((term) => term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
@@ -338,8 +336,14 @@ function referencedRepos(run: ResearchRunV2): string[] {
   for (const observation of run.observations ?? []) add(observation.repo);
   for (const assessment of run.assessments ?? []) add(assessment.subject.repo);
   for (const seed of run.brief?.seeds ?? []) add(seed.repo);
+  for (const probe of run.compiledProbes ?? []) {
+    for (const { name, value } of probe.codeScope?.qualifiers ?? []) {
+      if (name === "repo" && isValidRepoSlug(value)) add(value);
+    }
+  }
   for (const anchor of runAnchors(run)) add(anchor.repo);
   for (const entry of run.candidateStates) add(entry.repo);
+  for (const coverage of run.coverage) for (const gap of coverage.candidateGaps ?? []) add(gap.repo);
   for (const probe of run.probeOutcomes ?? []) {
     for (const id of probe.resultIds) add(id.split(":", 1)[0]);
   }
