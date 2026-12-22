@@ -15,6 +15,7 @@
     "contentHash": { "type": "string" }, "provider": { "enum": ["github", "deepwiki", "local", "mock"] },
     "retrievalMethod": { "type": "string", "minLength": 1 },
     "readStatus": { "enum": ["complete", "partial", "unavailable", "failed"] },
+    "readOrigin": { "type": "string", "enum": ["direct_seed", "search_lead"] },
     "offsetStart": { "type": "integer", "minimum": 0 }, "offsetSemantics": { "type": "string" },
     "truncationNotice": { "type": "string" }, "origin": { "enum": ["engine", "external", "legacy", "synthetic"] },
     "redacted": { "type": "boolean" }, "redactionNotes": { "type": "array", "items": { "type": "string" } },

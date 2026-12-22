@@ -84,6 +84,16 @@ const exactSourceQuotationAssessor: ClaimAssessor = (claim, observations) => {
       ["Import lines establish a reference, not behavior."],
       ["Read the file where the imported name is defined or used."], importOnly.origin);
   }
+  if (target && matching.length === 0) {
+    for (const observation of observations) {
+      if (!sameSubject(claim, observation)) continue;
+      const followUp = embeddedRustTestFollowUp(target, observation);
+      if (!followUp) continue;
+      return verdict(claim, "exact_source_quotation", "not_assessed", [],
+        "Automatic tested proof requires a recognized test-source path. Embedded Rust tests in implementation files require manual verification.",
+        [], [followUp], observation.origin);
+    }
+  }
   const nonEngineOnly = matching.length > 0 && !matching.some(isAssessableObservation);
   const assessedObservation = supporting ?? matching.find(isAssessableObservation);
   const limitations = supporting ? ["Supports only that the source states the quoted text."] : [];
@@ -195,6 +205,15 @@ function quotationScopeAllows(target: Extract<ClaimTarget, { kind: "quotation" }
   // Repository documentation and historical files need an explicit advertised
   // label; implementation/config files remain usable for unscoped quotations.
   return observation.kind !== "repository_file" || classifySourcePath(observation.path ?? "") !== undefined;
+}
+
+/** A manual inspection route based on the requested source path, never on attributes. */
+export function embeddedRustTestFollowUp(target: ClaimTarget, observation: SourceObservation): string | undefined {
+  if (target.kind !== "quotation" || target.claimScope !== "tested" || !target.path ||
+      !/\.rs$/i.test(target.path) || /[*?]/.test(target.path) || classifySourcePath(target.path) !== "implementation_path" ||
+      observation.kind !== "repository_file" || observation.path !== target.path || !observation.excerpt ||
+      !isAssessableObservation(observation) || (observation.readStatus !== "complete" && observation.readStatus !== "partial")) return;
+  return `Manually inspect ${target.path} at the read revision for embedded Rust test assertions.`;
 }
 
 function boundAnchorRange(observation: SourceObservation): { excerpt: string; start: number; end: number } | undefined {

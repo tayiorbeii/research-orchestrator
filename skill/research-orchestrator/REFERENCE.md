@@ -51,8 +51,11 @@ Every question needs all six fields; its **obligation facts become the search te
   proven from different files.
 - **`path`** on a quotation restricts which file counts as proof. An exact path also helps
   scope the GitHub search and tells the engine what to read in seeded repositories.
-  `claimScope: "tested"` requires an exact test-source path and establishes what the test
-  source asserts.
+  `claimScope: "tested"` requires an exact, recognized test-source path. It establishes
+  published test assertions only, with no evidence that the tests ran or passed.
+  Inline Rust tests in implementation files are outside automatic proof. If a brief names
+  the exact implementation file, inspect it at the read revision and record a manual citation
+  and any separate execution evidence. A matching symbol or attribute alone cannot prove a test assertion.
 - **Known repos**: add `"seeds": [{"repo": "openai/codex", "origin": "user_supplied"}]`.
   A seed is opened at the paths its facts name, so give a quotation fact on a seeded repo a
   `path` (e.g. `gspread/http_client.py`); without one the seed is read at `README.md` only and the

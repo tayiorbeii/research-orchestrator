@@ -3,8 +3,7 @@ import type { EvidenceProvider, FileEvidence, FileReadRequest } from "./ports/Ev
 import type { RepoVisibilityState } from "./ports/ResearchRuntime.js";
 import { EVIDENCE_POLICY_VERSION } from "./evidencePolicy.js";
 import { createHash } from "node:crypto";
-import type { SourceObservation } from "../schemas/researchContracts.js";
-import type { SourceObservationKind } from "../schemas/researchContracts.js";
+import type { RepositoryReadOrigin, SourceObservation, SourceObservationKind } from "../schemas/researchContracts.js";
 import { classifySourcePath, selectSourceReads, type SourceRead } from "./sourceSelection.js";
 import type { UntouchedSource } from "./sourceSelection.js";
 import { redactObject } from "./redact.js";
@@ -63,6 +62,8 @@ export interface CollectEvidenceOptions {
   /** Ids continue after observations/anchors already recorded for this repository. */
   observationOffset?: number;
   onFileRead?: (file: FileEvidence, request: FileReadRequest) => void;
+  /** The scheduling origin of this repository-file request, when known. */
+  getReadOrigin?: (path: string) => RepositoryReadOrigin | undefined;
   anchorOffset?: number;
   repoVisibility?: ReadonlyMap<string, RepoVisibilityState>;
 }
@@ -172,6 +173,7 @@ export async function collectEvidence(
     let content: string | undefined;
     let fileProvider = provider.name;
     let file: Awaited<ReturnType<EvidenceProvider["getFile"]>> | undefined;
+    const readOrigin = options.getReadOrigin?.(path);
     try {
       const request = { repo: candidate.repo, path, ref: requestedRef };
       file = await provider.getFile(request);
@@ -179,7 +181,7 @@ export async function collectEvidence(
       fileProvider = file.provider;
       if (file.errorKind === "not_found" || file.unavailableReason || file.readStatus === "unavailable") {
         const content = file.errorKind === "not_found" ? undefined : file.content;
-        observations.push(observation(candidate, path, file, content, "unavailable", nextSequence(), now, pinnedRevision));
+        observations.push(observation(candidate, path, file, content, "unavailable", nextSequence(), now, pinnedRevision, readOrigin));
         warnings.push(
           file.errorKind === "not_found"
             ? `missingProof: ${candidate.repo}:${path} not found (${file.unavailableReason ?? "File not found (HTTP 404)."}).`
@@ -205,6 +207,7 @@ export async function collectEvidence(
         revisionStatus: pinnedRevision ? "immutable" : candidate.defaultBranch ? "moving_ref" : "unknown",
         retrievedAt: now().toISOString(), provider: fileProvider,
         retrievalMethod: "getFile", readStatus: isNotFound ? "unavailable" : "failed", origin: provider.name === "mock" ? "synthetic" : "engine",
+        ...(readOrigin ? { readOrigin } : {}),
         ...(isNotFound && error.message ? { truncationNotice: error.message } : {}),
       });
       warnings.push(
@@ -215,12 +218,12 @@ export async function collectEvidence(
       continue;
     }
     if (content === undefined) {
-      observations.push(observation(candidate, path, file, undefined, "unavailable", nextSequence(), now));
+      observations.push(observation(candidate, path, file, undefined, "unavailable", nextSequence(), now, undefined, readOrigin));
       warnings.push(`missingProof: ${candidate.repo}:${path} returned no content.`);
       continue;
     }
 
-    const sourceObservation = observation(candidate, path, file, content, inferredReadStatus(file), nextSequence(), now, pinnedRevision);
+    const sourceObservation = observation(candidate, path, file, content, inferredReadStatus(file), nextSequence(), now, pinnedRevision, readOrigin);
     observations.push(sourceObservation);
 
     const remaining = readBudget - pathsToRead.length;
@@ -513,6 +516,7 @@ function observation(
   sequence: number,
   now: () => Date,
   pinnedRevision?: string,
+  readOrigin?: RepositoryReadOrigin,
 ): SourceObservation {
   const excerpt = file?.errorKind === "not_found" ? undefined : content;
   const requestedRevision = pinnedRevision
@@ -533,6 +537,7 @@ function observation(
     }),
     retrievedAt: now().toISOString(), provider: file?.provider,
     retrievalMethod: "getFile", readStatus, origin: file?.provider === "mock" ? "synthetic" : "engine",
+    ...(readOrigin ? { readOrigin } : {}),
     ...(file?.offsetStart === undefined ? {} : { offsetStart: file.offsetStart }),
     ...(file?.offsetSemantics ? { offsetSemantics: file.offsetSemantics } : {}),
     ...(file?.truncationNotice ?? file?.unavailableReason ? { truncationNotice: file?.truncationNotice ?? file?.unavailableReason } : {}),
