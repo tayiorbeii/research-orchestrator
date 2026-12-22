@@ -234,23 +234,25 @@ function publicFindRun(
       const separator = id.indexOf(":");
       return separator > 0 && isPublic(id.slice(0, separator)) ? [id.slice(separator + 1)] : [];
     })),
-  ].flatMap(pathScopeParts).map((path) => path.toLowerCase()));
+  ].flatMap(pathScopeParts));
   const hiddenRepos = new Set(dropped.map((repo) => repo.toLowerCase()));
-  const hiddenTerms = [...diagnosticTerms].filter((term) => term && (hiddenRepos.has(term) || !publicPaths.has(term)));
-  const containsWithheldDetail = (message: string | undefined) => {
-    if (!message) return false;
-    const lower = message.toLowerCase();
-    return hiddenTerms.some((term) => lower.includes(term));
-  };
+  const alternatives = [...diagnosticTerms].filter(Boolean).sort((left, right) => right.length - left.length)
+    .map((term) => term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  const hiddenText = alternatives ? new RegExp(`(?<![\\w-])(?:${alternatives})(?![\\w-])`, "gi") : undefined;
+  const redactWithheldText = (text: string) => hiddenText ? text.replace(hiddenText, (match) =>
+    hiddenRepos.has(match.toLowerCase()) || !publicPaths.has(match) ? "[withheld]" : match,
+  ) : text;
+  const containsWithheldDetail = (message: string | undefined) =>
+    message !== undefined && redactWithheldText(message) !== message;
   const candidates = publicEntries(run.candidates).map((candidate) => ({
     ...candidate,
-    matchedPaths: keep(candidate.matchedPaths, (path) => publicPaths.has(path.toLowerCase()) || !containsWithheldDetail(path)),
+    matchedPaths: keep(candidate.matchedPaths, (path) => publicPaths.has(path) || !containsWithheldDetail(path)),
     candidateSignals: filterSignals(candidate.candidateSignals, candidate.repo),
   }));
   const observations = keep(run.observations, ({ repo, path, readStatus }) =>
     (repo === undefined || isPublic(repo)) &&
     (!path || readStatus !== "failed" && readStatus !== "unavailable" ||
-      publicPaths.has(path.toLowerCase()) || !containsWithheldDetail(path)));
+      publicPaths.has(path) || !containsWithheldDetail(path)));
   const warnings = keep(run.warnings, (warning) =>
     !containsWithheldDetail(warning) && !(dropped.length > 0 && /^Probe \S+ failed:/.test(warning)));
   const probeOutcomes = run.probeOutcomes?.map((probe) => {
@@ -271,7 +273,7 @@ function publicFindRun(
       questions: keep(ledger.exhaustion.questions, ({ reason }) => !containsWithheldDetail(reason)),
       repositories: keep(ledger.exhaustion.repositories, ({ repo, reason }) => isPublic(repo) && !containsWithheldDetail(reason)),
       referencedFiles: keep(ledger.exhaustion.referencedFiles, ({ repo, path, reason }) =>
-        isPublic(repo) && (publicPaths.has(path.toLowerCase()) || !containsWithheldDetail(path)) && !containsWithheldDetail(reason)),
+        isPublic(repo) && (publicPaths.has(path) || !containsWithheldDetail(path)) && !containsWithheldDetail(reason)),
     } }),
   };
   const derived = brief && run.outcome.status !== "needs_input" && dropped.length > 0 ? deriveBriefCoverage({
@@ -285,10 +287,7 @@ function publicFindRun(
       ? { ...coverage, candidateGaps: coverage.candidateGaps.filter(({ repo }) => isPublic(repo)) }
       : coverage),
   };
-  const alternatives = hiddenTerms.sort((left, right) => right.length - left.length)
-    .map((term) => term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
-  const hiddenText = alternatives ? new RegExp(`(?<![\\w-])(?:${alternatives})(?![\\w-])`, "gi") : undefined;
-  const publicRequest = hiddenText ? redactStringValues(request, (text) => text.replace(hiddenText, "[withheld]")) : request;
+  const publicRequest = hiddenText ? redactStringValues(request, redactWithheldText) : request;
   const filtered = {
     ...run, ...derived, ...publicRequest, candidates, observations, probeOutcomes, budgetLedger, warnings,
     scoredCandidates: publicEntries(run.scoredCandidates).map((scored) => ({

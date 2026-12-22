@@ -127,8 +127,11 @@ export function intendedRepoPaths(brief: ResearchBrief): Map<string, Set<string>
       const path = factPath(fact);
       return path ? [path] : fact.kind === "workflow" ? [".github/workflows"] : [];
     });
-    for (const qualifier of qualifiers) {
-      if (qualifier?.name === "path" || qualifier?.name === "filename") paths.push(qualifier.value);
+    // Public projection needs the original scope even when the compiler
+    // cannot represent it in a GitHub request.
+    for (const qualifier of term.proposedQualifiers ?? []) {
+      const path = /^(?:path|filename):([\s\S]+)$/i.exec(qualifier.trim())?.[1]?.trim();
+      if (path) paths.push(path.replace(/^"([\s\S]*)"$/, "$1"));
     }
     for (const repo of repos) {
       const existing = byRepo.get(repo) ?? new Set<string>();

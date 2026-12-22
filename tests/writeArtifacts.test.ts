@@ -97,7 +97,7 @@ it.each(["private", "404", "unknown"] as const)("withholds resumed evidence from
   }
 });
 
-it.each(["no-candidate", "public-file", "missing-public-file", "unscheduled"] as const)(
+it.each(["no-candidate", "public-file", "missing-public-file", "unscheduled", "rejected-qualifier", "case-variant"] as const)(
   "withholds unconfirmed scope and preserves only corroborated paths (%s)", async (scenario) => {
   const root = await mkdtemp(join(tmpdir(), "ro-search-scope-visibility-"));
   try {
@@ -110,11 +110,18 @@ it.each(["no-candidate", "public-file", "missing-public-file", "unscheduled"] as
     question.statement = `Does ${repo} define PublicFixtureSymbol in ${path}?`;
     question.obligations[0]!.facts = [{ kind: "quotation", signals: ["PublicFixtureSymbol"], path }];
     const publicRepo = "example/public-scope";
-    const publicFile = scenario === "public-file" || scenario === "missing-public-file";
-    const publicPath = scenario === "missing-public-file" ? path : `src/${filename}`;
-    brief.seeds = publicFile ? [{ repo: publicRepo, origin: "user_supplied", paths: [publicPath] }] : [];
+    const publicFile = scenario === "public-file" || scenario === "missing-public-file" || scenario === "case-variant";
+    const publicPath = scenario === "missing-public-file" ? path
+      : scenario === "case-variant" ? path.toUpperCase() : `src/${filename}`;
+    const invalidQualifier = "unsupported?private-directory";
+    const proposedQualifiers = [`repo:${repo}`];
+    if (scenario === "rejected-qualifier") {
+      proposedQualifiers.push(`path:${invalidQualifier}`);
+      question.answerScope = `Inspect ${invalidQualifier}`;
+    }
+    brief.seeds = publicFile ? [{ repo: publicRepo, origin: "user_supplied", paths: scenario === "case-variant" ? [path, publicPath] : [publicPath] }] : [];
     brief.vocabulary = [{ id: "fixture", text: "PublicFixtureSymbol", kind: "symbol", questionIds: [question.id],
-      origin: "user_supplied", status: "proposed", proposedQualifiers: [`repo:${repo}`] }];
+      origin: "user_supplied", status: "proposed", proposedQualifiers }];
     brief.readiness = { status: "ready" };
     brief.lookupNeeds = [];
     const provider = new GitHubEvidenceProvider({ token: "fixture", fetchImpl: async () => Response.json({
@@ -123,24 +130,24 @@ it.each(["no-candidate", "public-file", "missing-public-file", "unscheduled"] as
     if (publicFile) {
       provider.getRepoMetadata = async () => ({ repo: publicRepo, owner: "example", name: "public-scope", visibility: "public" });
       provider.resolveRevision = async () => ({ sha: "b".repeat(40), ref: "main", source: "provider" });
-      provider.getFile = async (request) => scenario === "missing-public-file"
+      provider.getFile = async (request) => request.path === path
         ? { ...request, provider: "github", readStatus: "unavailable", unavailableReason: `File missing: ${path}` }
         : { ...request, provider: "github", readStatus: "complete", content: "const PublicFixtureSymbol = 1;" };
       Object.assign(provider, { [VERIFY_REPO_VISIBILITY_LIVE]: async () => ({ repo: publicRepo, visibility: "public" }) });
     }
     const result = await findImplementations(
-      { brief, mode: "github", noCache: true, outDir: root, budgetOverrides: { queryUnits: scenario === "unscheduled" ? 0 : 1 } },
+      { brief, mode: "github", noCache: true, outDir: root, budgetOverrides: { queryUnits: scenario === "unscheduled" || scenario === "rejected-qualifier" ? 0 : 1 } },
       { provider, runs: new FileResearchCache(root) },
     );
     expect(result.candidates.map(({ repo: name }) => name)).toEqual(publicFile ? [publicRepo] : []);
-    if (scenario === "unscheduled") expect(result.probeOutcomes).toEqual([]);
+    if (scenario === "unscheduled" || scenario === "rejected-qualifier") expect(result.probeOutcomes).toEqual([]);
     else expect(result.probeOutcomes?.[0]).toMatchObject({ resultClass: "visibility_limited" });
     const markdown = await Promise.all(["evidence.json", "research.md", "plan.md", "implementation-checklist.md"].map((name) => readFile(join(root, name), "utf8")));
     for (const output of [JSON.stringify(result), ...markdown]) {
-      for (const hidden of [repo, dir, path]) expect(output).not.toContain(hidden);
+      for (const hidden of [repo, dir, path, invalidQualifier]) expect(output).not.toContain(hidden);
       if (scenario !== "public-file") expect(output).not.toContain(filename);
     }
-    if (scenario === "public-file") expect(result.observations).toContainEqual(expect.objectContaining({ repo: publicRepo, path: publicPath, readStatus: "complete" }));
+    if (scenario === "public-file" || scenario === "case-variant") expect(result.observations).toContainEqual(expect.objectContaining({ repo: publicRepo, path: publicPath, readStatus: "complete" }));
   } finally {
     await rm(root, { recursive: true, force: true });
   }
