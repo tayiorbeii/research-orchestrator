@@ -21,7 +21,7 @@ import { writeArtifacts } from "../writeArtifacts.js";
 import { runAnchors } from "../pipeline.js";
 import type { ResearchRunV2 } from "../../schemas/researchRun.js";
 import { LIVE_DEFAULT_MAX_CANDIDATES, resolveRunBudgets } from "../brief/runBudgets.js";
-import { deriveBriefCoverage } from "../assessment/briefCoverage.js";
+import { deriveBriefCandidateSelection, deriveBriefCoverage } from "../assessment/briefCoverage.js";
 import { projectSearchOutcome } from "../ports/searchCodeReceipt.js";
 import { redactStringValues } from "../redact.js";
 
@@ -289,10 +289,12 @@ function publicFindRun(
         isPublic(repo) && publicReadPath(path) && !containsWithheldDetail(reason)),
     } }),
   };
-  const derived = brief && run.outcome.status !== "needs_input" && dropped.length > 0 ? deriveBriefCoverage({
+  const publicCoverageInput = brief && run.outcome.status !== "needs_input" && dropped.length > 0 ? {
     brief, candidateRepos: candidates.map(({ repo }) => repo), observations, assessments,
     probes: run.probesV2 ?? run.compiledProbes ?? [], probeOutcomes: probeOutcomes ?? [], providerName: run.providerName,
-  }) : undefined;
+  } : undefined;
+  const derived = publicCoverageInput ? deriveBriefCoverage(publicCoverageInput) : undefined;
+  const projectedSelection = publicCoverageInput ? deriveBriefCandidateSelection(publicCoverageInput) : undefined;
   const request = {
     goal: run.goal, featureSpec: run.featureSpec, brief,
     probes: run.probes, probesV2: run.probesV2, compiledProbes: run.compiledProbes, assessments,
@@ -308,8 +310,8 @@ function publicFindRun(
       positiveSignals: filterSignals(scored.positiveSignals, scored.repo),
       negativeSignals: filterSignals(scored.negativeSignals, scored.repo),
     })),
-    selectedRepos: keep(run.selectedRepos, isPublic),
-    candidateStates: publicEntries(run.candidateStates),
+    selectedRepos: projectedSelection?.selectedRepos ?? keep(run.selectedRepos, isPublic),
+    candidateStates: projectedSelection?.candidateStates ?? publicEntries(run.candidateStates),
     explanations: publicEntries(run.explanations),
     explanationResults: keep(run.explanationResults, (entry) =>
       isPublic(entry.repo) && (entry.status === "failed" ? !containsWithheldDetail(entry.error) : isPublic(entry.explanation.repo))),

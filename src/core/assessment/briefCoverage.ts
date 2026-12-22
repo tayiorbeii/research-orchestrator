@@ -1,5 +1,5 @@
 import type { ResearchBrief } from "../../schemas/researchBrief.js";
-import type { ClaimAssessment, QuestionCoverage, RunOutcome, SourceObservation } from "../../schemas/researchContracts.js";
+import type { CandidateState, ClaimAssessment, QuestionCoverage, RunOutcome, SourceObservation } from "../../schemas/researchContracts.js";
 import type { ProbeOutcome, SearchProbeV2 } from "../../schemas/searchProbeV2.js";
 import { assessmentMatchesFact } from "./claimLedger.js";
 import { isDependencyManifestPath } from "./dependencyManifests.js";
@@ -90,6 +90,27 @@ export function deriveBriefCoverage(input: BriefCoverageInput): { coverage: Ques
     ],
   };
   return { coverage, outcome };
+}
+
+/** Keep candidate selection and eligibility tied to the proof visible for this run. */
+export function deriveBriefCandidateSelection(
+  { brief, candidateRepos, observations, assessments }: Pick<BriefCoverageInput, "brief" | "candidateRepos" | "observations" | "assessments">,
+): { selectedRepos: string[]; candidateStates: CandidateState[] } {
+  const supported = assessments.filter((assessment) => assessment.status === "supported" && assessment.assessorOrigin === "engine");
+  const required = brief.questions.filter((question) => question.required);
+  return {
+    selectedRepos: candidateRepos.filter((repo) => supported.some((assessment) => assessment.subject.repo === repo)),
+    candidateStates: candidateRepos.map((repo) => {
+      const inspected = observations.some((observation) => observation.repo === repo);
+      const eligible = required.every((question) => question.obligations.every((obligation, index) =>
+        obligationSatisfied(question.id, obligation, index, [repo], supported)));
+      const seed = brief.seeds.find((seed) => seed.repo === repo);
+      return {
+        repo, state: eligible ? "eligible" : inspected ? "ineligible" : "uninspected",
+        ...(seed ? { reason: `Caller supplied seed (${seed.origin}); no proof credit without source assessment.` } : {}),
+      };
+    }),
+  };
 }
 
 export function obligationSatisfied(

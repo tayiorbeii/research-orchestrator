@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { runAnchors, runPipeline } from "../src/core/pipeline.js";
+import { executeBrief } from "../src/core/brief/executeBrief.js";
 import { compileProbes } from "../src/core/brief/compileProbes.js";
 import { collectEvidence } from "../src/core/collectEvidence.js";
 import { writeArtifacts } from "../src/core/writeArtifacts.js";
@@ -102,14 +103,14 @@ it.each(["no-candidate", "public-file", "missing-public-file", "unscheduled", "r
   "withholds unconfirmed scope and preserves only corroborated paths (%s)", async (scenario) => {
   const root = await mkdtemp(join(tmpdir(), "ro-search-scope-visibility-"));
   try {
-    const repo = "example/withheld-scope";
+    const repo = "sample-owner/withheld-scope";
     const dir = scenario === "repo-alias-overlap" ? `src/${repo.toUpperCase()}` : "withheld-directory";
     const filename = "withheld-filename.ts";
     const path = `${dir}/${filename}`;
     const brief = draftBriefFromGoal("Find a public fixture symbol");
     const question = brief.questions[0]!;
     question.statement = `Does ${repo} define PublicFixtureSymbol in ${path}?`;
-    question.obligations[0]!.facts = [{ kind: "quotation", signals: ["PublicFixtureSymbol"], path }];
+    question.obligations[0]!.facts = [{ kind: "quotation", signals: ["PublicFixtureSymbol"], path, claimScope: "implemented" }];
     const publicRepo = "example/public-scope";
     const publicFile = scenario === "public-file" || scenario === "missing-public-file" || scenario === "case-variant" || scenario === "repo-alias-overlap";
     const publicPath = scenario === "missing-public-file" || scenario === "repo-alias-overlap" ? path
@@ -146,12 +147,20 @@ it.each(["no-candidate", "public-file", "missing-public-file", "unscheduled", "r
       provider.resolveRevision = async () => ({ sha: "b".repeat(40), ref: "main", source: "provider" });
       provider.getFile = async (request) => request.path === path && scenario !== "repo-alias-overlap"
         ? { ...request, provider: "github", readStatus: "unavailable", unavailableReason: `File missing: ${path}` }
-        : { ...request, provider: "github", readStatus: "complete", content: "const PublicFixtureSymbol = 1;" };
+        : { ...request, provider: "github", readStatus: "complete", startLine: 1, endLine: 1, content: "const PublicFixtureSymbol = 1;" };
       Object.assign(provider, { [VERIFY_REPO_VISIBILITY_LIVE]: async () => ({ repo: publicRepo, visibility: "public" }) });
     }
     const result = await findImplementations(
       { brief, mode: "github", noCache: true, outDir: root, budgetOverrides: { queryUnits: scenario === "unscheduled" || scenario === "rejected-qualifier" ? 0 : 1 } },
-      { provider, runs: new FileResearchCache(root) },
+      { provider, runs: new FileResearchCache(root), executeBrief: async (...args) => {
+        const internal = await executeBrief(...args);
+        if (scenario === "repo-alias-overlap") {
+          expect(internal.assessments).toContainEqual(expect.objectContaining({ status: "supported" }));
+          expect(internal.selectedRepos).toEqual([publicRepo]);
+          expect(internal.candidateStates).toContainEqual(expect.objectContaining({ repo: publicRepo, state: "eligible" }));
+        }
+        return internal;
+      } },
     );
     expect(result.candidates.map(({ repo: name }) => name)).toEqual(publicFile ? [publicRepo] : []);
     if (scenario === "unscheduled" || scenario === "rejected-qualifier") expect(result.probeOutcomes).toEqual([]);
@@ -161,6 +170,15 @@ it.each(["no-candidate", "public-file", "missing-public-file", "unscheduled", "r
       for (const hidden of [repo, invalidQualifier]) expect(output.toLowerCase()).not.toContain(hidden);
       for (const hidden of [dir, path]) expect(output).not.toContain(hidden);
       if (scenario !== "public-file" && scenario !== "repo-alias-overlap") expect(output).not.toContain(filename);
+    }
+    if (scenario === "repo-alias-overlap") {
+      const projected = {
+        selectedRepos: [], candidateStates: [expect.objectContaining({ repo: publicRepo, state: "uninspected" })],
+        coverage: [expect.objectContaining({ status: "unresolved" })], outcome: expect.objectContaining({ status: "inconclusive" }),
+        evidence: [],
+      };
+      expect(result).toMatchObject(projected);
+      expect(JSON.parse(markdown[0]!)).toMatchObject(projected);
     }
     if (scenario === "public-file" || scenario === "case-variant") expect(result.observations).toContainEqual(expect.objectContaining({ repo: publicRepo, path: publicPath, readStatus: "complete" }));
   } finally {

@@ -18,7 +18,7 @@ import { compileProbes } from "./compileProbes.js";
 import { draftBriefFromGoal } from "./draftBriefFromGoal.js";
 import { briefFeatureSpec, legacyFeatureKey, proofTargetsFromBrief } from "./proofTargets.js";
 import { validateBrief } from "./validateBrief.js";
-import { deriveBriefCoverage, factLabel, obligationSatisfied } from "../assessment/briefCoverage.js";
+import { deriveBriefCandidateSelection, deriveBriefCoverage, factLabel } from "../assessment/briefCoverage.js";
 import {
   defaultManifestsForEcosystem,
   inferEcosystemsFromHints,
@@ -703,13 +703,8 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
   // Brief runs carry no legacy candidate scores: the claim ledger and
   // coverage say what each repository established, and the report renders that.
   const scoredCandidates: ScoredCandidate[] = [];
-  // A repository is selected when the engine supported at least one of its claims.
-  const selectedRepos = candidates.map((candidate) => candidate.repo)
-    .filter((repo) => assessments.some((assessment) => assessment.subject.repo === repo && assessment.status === "supported" && assessment.assessorOrigin === "engine"));
-  const candidateStates = candidates.map((candidate) => {
-    const inspected = observations.some((observation) => observation.repo === candidate.repo);
-    const eligible = brief.questions.filter((question) => question.required).every((question) => question.obligations.every((obligation, obligationIndex) => obligationSatisfied(question.id, obligation, obligationIndex, [candidate.repo], assessments)));
-    return { repo: candidate.repo, state: eligible ? "eligible" as const : inspected ? "ineligible" as const : "uninspected" as const, ...(brief.seeds.some((seed) => seed.repo === candidate.repo) ? { reason: `Caller supplied seed (${brief.seeds.find((seed) => seed.repo === candidate.repo)!.origin}); no proof credit without source assessment.` } : {}) };
+  const { selectedRepos, candidateStates } = deriveBriefCandidateSelection({
+    brief, candidateRepos: candidates.map(({ repo }) => repo), observations, assessments,
   });
   ledger.elapsedMs = (deps.resumeLedger?.elapsedMs ?? 0) + (deps.deterministic ? 0 : Math.max(0, now().getTime() - Date.parse(ledger.startedAt ?? createdAt)));
   if (deps.deterministic) {
