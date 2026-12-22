@@ -118,22 +118,27 @@ export function projectSearchOutcome(
   outcome: ProbeOutcome, resultIds: string[], redactBasis = false,
 ): ProbeOutcome {
   const withheld = resultIds.length !== outcome.resultIds.length;
+  const receipt = outcome.searchReceipt;
+  let projected = outcome;
+  if (receipt?.visibilityLimited || withheld && receipt) {
+    projected = { ...outcome, searchReceipt: restrictSearchReceipt(receipt, resultIds.length) };
+  } else if (receipt?.totalCount !== undefined && receipt.totalCount !== receipt.rawCount) {
+    const { totalCount: _total, ...safe } = receipt;
+    projected = { ...outcome, searchReceipt: safe };
+  }
   if (!withheld) {
-    if (!redactBasis) return outcome;
-    const { basis: _basis, ...safe } = outcome;
-    return outcome.status === "succeeded"
-      ? { ...safe, basis: codeSearchPresentation(outcome.searchReceipt, resultIds.length, outcome.truncated).basis }
+    if (!redactBasis) return projected;
+    const { basis: _basis, ...safe } = projected;
+    return projected.status === "succeeded"
+      ? { ...safe, basis: codeSearchPresentation(projected.searchReceipt, resultIds.length, projected.truncated).basis }
       : safe;
   }
-  const receipt = outcome.searchReceipt;
-  const restricted = receipt ? restrictSearchReceipt(receipt, resultIds.length) : receipt;
-  if (outcome.status !== "succeeded") return { ...outcome, resultIds, ...(restricted ? { searchReceipt: restricted } : {}) };
-  const presentation = codeSearchPresentation(
-    restricted ?? { requestCount: 1, visibilityLimited: true },
-    resultIds.length, outcome.truncated || outcome.resultClass === "pagination_limit",
-  );
+  if (projected.status !== "succeeded") return { ...projected, resultIds };
   return {
-    ...outcome, ...presentation, resultIds,
-    ...(restricted ? { searchReceipt: restricted } : {}),
+    ...projected, resultIds,
+    ...codeSearchPresentation(
+      projected.searchReceipt ?? { requestCount: 1, visibilityLimited: true },
+      resultIds.length, projected.truncated || projected.resultClass === "pagination_limit",
+    ),
   };
 }

@@ -113,6 +113,32 @@ function factPath(fact: BriefFact): string | undefined {
   return fact.kind === "quotation" ? fact.path : fact.file;
 }
 
+/** Collect intended repository paths before scheduling or budget can discard a probe. */
+export function intendedRepoPaths(brief: ResearchBrief): Map<string, Set<string>> {
+  const byRepo = new Map<string, Set<string>>();
+  for (const term of brief.vocabulary) {
+    const qualifiers = (term.proposedQualifiers ?? []).map(parseQualifier);
+    const repos = qualifiers.flatMap((qualifier) => qualifier?.name === "repo" ? [qualifier.value] : []);
+    if (!repos.length) continue;
+    const matchingFacts = brief.questions.filter(({ id }) => term.questionIds.includes(id))
+      .flatMap(({ obligations }) => obligations.flatMap(({ facts }) => facts))
+      .filter((fact) => factTerms(fact).includes(term.text) || factPath(fact) === term.text);
+    const paths = matchingFacts.flatMap((fact) => {
+      const path = factPath(fact);
+      return path ? [path] : fact.kind === "workflow" ? [".github/workflows"] : [];
+    });
+    for (const qualifier of qualifiers) {
+      if (qualifier?.name === "path" || qualifier?.name === "filename") paths.push(qualifier.value);
+    }
+    for (const repo of repos) {
+      const existing = byRepo.get(repo) ?? new Set<string>();
+      for (const path of paths) existing.add(path);
+      byRepo.set(repo, existing);
+    }
+  }
+  return byRepo;
+}
+
 function candidateFor(question: Question, term: VocabularyTerm, brief: ResearchBrief, fact?: BriefFact): Candidate {
   const exactPath = fact && factPath(fact);
   const supplied = term.proposedQualifiers ?? [];

@@ -401,6 +401,22 @@ describe("executeBrief", () => {
     expect(resumed.observations).toContainEqual(expect.objectContaining({ repo, path: "package.json", readOrigin: "search_lead" }));
   });
 
+  it("attributes a declaration first read on resume to its accepted discovery probe", async () => {
+    const repo = "headcodecms/headcodecms";
+    const options = { deterministic: true, validateBrief: fakeValidation, compileProbes: fakeCompile };
+    const initial = new MockEvidenceProvider();
+    vi.spyOn(initial, "searchCode").mockResolvedValue([{ repo, path: "src/example.ts", probeId: probe.id }]);
+    const brief = { ...baseBrief, seeds: [] };
+    const original = await executeBrief({ ...brief, budgets: { ...budgets, fileReads: 0 } }, { ...options, provider: initial });
+    expect(original.probeOutcomes?.[0]?.resultIds).toEqual([`${repo}:src/example.ts`]);
+    expect(original.observations.some(({ path, readOrigin }) => path === "package.json" && readOrigin)).toBe(false);
+    const provider = new MockEvidenceProvider();
+    const search = vi.spyOn(provider, "searchCode");
+    const resumed = await executeBrief(brief, { ...options, provider, resumeLedger: original.budgetLedger, resumeRun: original });
+    expect(search).not.toHaveBeenCalled();
+    expect(resumed.observations).toContainEqual(expect.objectContaining({ repo, path: "package.json", readOrigin: "search_lead", readStatus: "complete" }));
+  });
+
   it("does not reuse prior support when the resolved SHA changes during resume", async () => {
     const firstSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const nextSha = "cccccccccccccccccccccccccccccccccccccccc";

@@ -298,7 +298,7 @@ function omitPrivateRepoContent(
   };
   const probeOutcomes = run.probeOutcomes?.map((outcome) => {
     const removed = outcome.resultIds.filter((id) => isNonPublic(id.split(":", 1)[0]));
-    if (removed.length === 0) return outcome;
+    if (removed.length === 0) return projectSearchOutcome(outcome, outcome.resultIds);
     omittedAny = true;
     const { reason: _reason, ...safe } = projectSearchOutcome(outcome, outcome.resultIds.filter((id) => !removed.includes(id)));
     return safe;

@@ -1,5 +1,6 @@
 import { Schema } from "effect";
 import { Integer, mutableArray, mutableStruct, optional } from "../../schemas/schemaHelpers.js";
+import { intendedRepoPaths } from "../brief/compileProbes.js";
 import { executeBrief, RUN_SLUG_ERROR, sanitizeRunKey } from "../brief/executeBrief.js";
 import { draftBriefFromGoal } from "../brief/draftBriefFromGoal.js";
 import { validateBrief } from "../brief/validateBrief.js";
@@ -131,11 +132,12 @@ export async function findImplementations(parsed: FindImplementationsInput, deps
   signal?.throwIfAborted();
   let cacheRun = !parsed.noCache && !deps.noCache;
   if (live) {
-    const repos = referencedRepos(run);
+    const intendedScopes = intendedRepoPaths(brief);
+    const repos = [...new Set([...referencedRepos(run), ...intendedScopes.keys()])];
     const reposToVerify = repos.filter((repo) => visibility.get(repo.toLowerCase()) === "public");
     await mapWithConcurrency(reposToVerify, 4, (repo) => verifyLiveRepoVisibility(provider, repo, signal), signal);
     const dropped = repos.filter((repo) => visibility.get(repo.toLowerCase()) !== "public");
-    run = publicFindRun(run, visibility, dropped);
+    run = publicFindRun(run, visibility, dropped, intendedScopes);
     if (cacheRun && dropped.length > 0) {
       cacheRun = false;
       run.warnings.push(NOT_CACHED);
@@ -179,7 +181,10 @@ export async function findImplementations(parsed: FindImplementationsInput, deps
   };
 }
 
-function publicFindRun(run: ResearchRunV2, visibility: ReadonlyMap<string, RepoVisibilityState>, dropped: readonly string[]): ResearchRunV2 {
+function publicFindRun(
+  run: ResearchRunV2, visibility: ReadonlyMap<string, RepoVisibilityState>, dropped: readonly string[],
+  intendedScopes: ReadonlyMap<string, ReadonlySet<string>>,
+): ResearchRunV2 {
   const isPublic = (repo: string) => visibility.get(repo.toLowerCase()) === "public";
   let withheld = 0;
   const keep = <T>(entries: T[], allowed: (entry: T) => boolean) => {
@@ -192,11 +197,6 @@ function publicFindRun(run: ResearchRunV2, visibility: ReadonlyMap<string, RepoV
     signals.map((signal) => signal.evidence
       ? { ...signal, evidence: keep(signal.evidence, ({ repo }) => isPublic(repo ?? fallbackRepo)) }
       : signal);
-  const candidates = publicEntries(run.candidates).map((candidate) => ({
-    ...candidate,
-    candidateSignals: filterSignals(candidate.candidateSignals, candidate.repo),
-  }));
-  const observations = keep(run.observations, ({ repo }) => repo === undefined || isPublic(repo));
   // Each brief assessment is bound to one subject and uses only that subject's observations.
   const assessments = keep(run.assessments, ({ subject }) => isPublic(subject.repo));
   const brief = run.brief && { ...run.brief, seeds: publicEntries(run.brief.seeds) };
@@ -222,12 +222,35 @@ function publicFindRun(run: ResearchRunV2, visibility: ReadonlyMap<string, RepoV
       if (name === "repo" && isValidRepoSlug(value)) addPaths(value, scopePaths);
     }
   }
+  for (const [repo, paths] of intendedScopes) {
+    for (const path of paths) addPaths(repo, pathScopeParts(path));
+  }
+  // Only successful public reads or accepted public hits corroborate a path.
+  const publicPaths = new Set([
+    ...run.observations.flatMap(({ repo, kind, path, readStatus }) =>
+      repo && isPublic(repo) && kind === "repository_file" && path &&
+      (readStatus === "complete" || readStatus === "partial") ? [path] : []),
+    ...(run.probeOutcomes ?? []).flatMap(({ resultIds }) => resultIds.flatMap((id) => {
+      const separator = id.indexOf(":");
+      return separator > 0 && isPublic(id.slice(0, separator)) ? [id.slice(separator + 1)] : [];
+    })),
+  ].flatMap(pathScopeParts).map((path) => path.toLowerCase()));
+  const hiddenRepos = new Set(dropped.map((repo) => repo.toLowerCase()));
+  const hiddenTerms = [...diagnosticTerms].filter((term) => term && (hiddenRepos.has(term) || !publicPaths.has(term)));
   const containsWithheldDetail = (message: string | undefined) => {
     if (!message) return false;
     const lower = message.toLowerCase();
-    for (const term of diagnosticTerms) if (term && lower.includes(term)) return true;
-    return false;
+    return hiddenTerms.some((term) => lower.includes(term));
   };
+  const candidates = publicEntries(run.candidates).map((candidate) => ({
+    ...candidate,
+    matchedPaths: keep(candidate.matchedPaths, (path) => publicPaths.has(path.toLowerCase()) || !containsWithheldDetail(path)),
+    candidateSignals: filterSignals(candidate.candidateSignals, candidate.repo),
+  }));
+  const observations = keep(run.observations, ({ repo, path, readStatus }) =>
+    (repo === undefined || isPublic(repo)) &&
+    (!path || readStatus !== "failed" && readStatus !== "unavailable" ||
+      publicPaths.has(path.toLowerCase()) || !containsWithheldDetail(path)));
   const warnings = keep(run.warnings, (warning) =>
     !containsWithheldDetail(warning) && !(dropped.length > 0 && /^Probe \S+ failed:/.test(warning)));
   const probeOutcomes = run.probeOutcomes?.map((probe) => {
@@ -247,28 +270,14 @@ function publicFindRun(run: ResearchRunV2, visibility: ReadonlyMap<string, RepoV
     ...(ledger.exhaustion && { exhaustion: {
       questions: keep(ledger.exhaustion.questions, ({ reason }) => !containsWithheldDetail(reason)),
       repositories: keep(ledger.exhaustion.repositories, ({ repo, reason }) => isPublic(repo) && !containsWithheldDetail(reason)),
-      referencedFiles: keep(ledger.exhaustion.referencedFiles, ({ repo, reason }) => isPublic(repo) && !containsWithheldDetail(reason)),
+      referencedFiles: keep(ledger.exhaustion.referencedFiles, ({ repo, path, reason }) =>
+        isPublic(repo) && (publicPaths.has(path.toLowerCase()) || !containsWithheldDetail(path)) && !containsWithheldDetail(reason)),
     } }),
   };
   const derived = brief && run.outcome.status !== "needs_input" && dropped.length > 0 ? deriveBriefCoverage({
     brief, candidateRepos: candidates.map(({ repo }) => repo), observations, assessments,
     probes: run.probesV2 ?? run.compiledProbes ?? [], probeOutcomes: probeOutcomes ?? [], providerName: run.providerName,
   }) : undefined;
-  // Request text can echo a withheld repository or path in artifact headings
-  // and coverage suggestions. Keep paths shared with confirmed public sources.
-  const publicPaths = new Set([
-    ...observations.flatMap(({ kind, path, readStatus }) =>
-      kind === "repository_file" && path && (readStatus === "complete" || readStatus === "partial") ? [path] : []),
-    ...(probeOutcomes ?? []).flatMap(({ resultIds }) => resultIds.flatMap((id) => {
-      const separator = id.indexOf(":");
-      return separator > 0 ? [id.slice(separator + 1)] : [];
-    })),
-  ].flatMap((path) => {
-    const parts = path.toLowerCase().split("/");
-    return [path.toLowerCase(), parts[parts.length - 1]!, ...parts.slice(1).map((_, index) => parts.slice(0, index + 1).join("/"))];
-  }));
-  const hiddenRepos = new Set(dropped.map((repo) => repo.toLowerCase()));
-  const hiddenTerms = [...diagnosticTerms].filter((term) => term && (hiddenRepos.has(term) || !publicPaths.has(term)));
   const request = {
     goal: run.goal, featureSpec: run.featureSpec, brief,
     probes: run.probes, probesV2: run.probesV2, compiledProbes: run.compiledProbes, assessments,
@@ -295,6 +304,11 @@ function publicFindRun(run: ResearchRunV2, visibility: ReadonlyMap<string, RepoV
   };
   if (withheld > 0) warnings.push(`${withheld} items withheld: repository not confirmed public.`);
   return filtered;
+}
+
+function pathScopeParts(path: string): string[] {
+  const parts = path.split("/");
+  return [path, parts[parts.length - 1]!, ...parts.slice(1).map((_, index) => parts.slice(0, index + 1).join("/"))];
 }
 
 function reportCodeSearchQuota(

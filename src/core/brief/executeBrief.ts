@@ -507,7 +507,11 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
     if (outcome.status !== "succeeded") continue;
     for (const id of outcome.resultIds) {
       const split = id.indexOf(":");
-      if (split > 0) add(leadPaths, repoKey(id.slice(0, split)), id.slice(split + 1));
+      if (split <= 0) continue;
+      const repo = repoKey(id.slice(0, split));
+      add(leadPaths, repo, id.slice(split + 1));
+      add(leadProbes, repo, outcome.probeId);
+      add(associations, repo, outcome.probeId);
     }
   }
   for (const result of results) {
