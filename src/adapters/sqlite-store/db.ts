@@ -82,11 +82,35 @@ export function withImmediateTransaction<T>(db: DatabaseSync, fn: (db: DatabaseS
 export function openResearchDb(options: ResearchDbOptions = {}): ResearchDb {
   const dbPath = resolve(options.rootDir ?? process.cwd(), options.dbPath ?? ".research-cache/store.sqlite");
   mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
+  const db = initializeResearchDb(dbPath, true);
+  return {
+    db,
+    dbPath,
+    blobsDir: resolve(dirname(dbPath), basename(dbPath) === "store.sqlite" ? "blobs" : `${basename(dbPath)}.blobs`),
+    close: () => { if (db.isOpen) db.close(); },
+  };
+}
+
+function openInMemoryResearchDb(): ResearchDb {
+  const dbPath = ":memory:";
+  const db = initializeResearchDb(dbPath, false);
+  return {
+    db,
+    dbPath,
+    get blobsDir(): never { throw new Error("The in-memory research database has no blob directory."); },
+    close: () => { if (db.isOpen) db.close(); },
+  };
+}
+
+function initializeResearchDb(dbPath: string, onDisk: boolean): DatabaseSync {
   const db = new DatabaseSync(dbPath);
   try {
-    db.exec("PRAGMA busy_timeout = 2000");
-    retryLock(() => db.exec("PRAGMA journal_mode = WAL"));
-    db.exec("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON");
+    if (onDisk) {
+      db.exec("PRAGMA busy_timeout = 2000");
+      retryLock(() => db.exec("PRAGMA journal_mode = WAL"));
+      db.exec("PRAGMA synchronous = NORMAL");
+    }
+    db.exec("PRAGMA foreign_keys = ON");
     withImmediateTransaction(db, () => {
       db.exec("CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
       const schema = db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get();
@@ -99,12 +123,7 @@ export function openResearchDb(options: ResearchDbOptions = {}): ResearchDb {
     db.close();
     throw error;
   }
-  return {
-    db,
-    dbPath,
-    blobsDir: resolve(dirname(dbPath), basename(dbPath) === "store.sqlite" ? "blobs" : `${basename(dbPath)}.blobs`),
-    close: () => { if (db.isOpen) db.close(); },
-  };
+  return db;
 }
 
 export function sqliteEffect<T>(run: () => T): Effect.Effect<T, Error> {
@@ -113,5 +132,13 @@ export function sqliteEffect<T>(run: () => T): Effect.Effect<T, Error> {
 
 export function scopedResearchDb(options: ResearchDbOptions & { readonly handle?: ResearchDb }) {
   if (options.handle) return Effect.succeed(options.handle);
-  return Effect.acquireRelease(sqliteEffect(() => openResearchDb(options)), (handle) => Effect.sync(() => handle.close()));
+  return acquireResearchDb(() => openResearchDb(options));
+}
+
+export function scopedInMemoryResearchDb() {
+  return acquireResearchDb(openInMemoryResearchDb);
+}
+
+function acquireResearchDb(open: () => ResearchDb) {
+  return Effect.acquireRelease(sqliteEffect(open), (handle) => Effect.sync(() => handle.close()));
 }

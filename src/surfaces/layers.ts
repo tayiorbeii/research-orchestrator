@@ -2,11 +2,11 @@ import { Cause, Context, Effect, Exit, Layer, Scope } from "effect";
 import { join } from "node:path";
 import type { SqliteCacheStore, SqliteQuotaCoordinator } from "../adapters/sqlite-store/index.js";
 import { GhGitHubEvidenceProvider } from "../adapters/github-gh/index.js";
-import { createGhRunner, hasGhAuth } from "../adapters/github-gh/ghRunner.js";
+import { createGhRunner, hasGhAuth, type GhCommandRunner } from "../adapters/github-gh/ghRunner.js";
 import { GitHubEvidenceProvider, githubRestTokenFromEnv } from "../adapters/GitHubEvidenceProvider.js";
 import type { GitHubEvidenceProviderConfig } from "../adapters/GitHubEvidenceProvider.js";
 import { MockEvidenceProvider } from "../adapters/MockEvidenceProvider.js";
-import { attachRunDeadline, runDeadlineOf, type RunDeadline } from "../adapters/quotaWait.js";
+import { attachRunDeadline, registerBlockedCodeSearch, runDeadlineOf, type QuotaWaitOptions, type RunDeadline } from "../adapters/quotaWait.js";
 import { FileResearchCache } from "../cache/FileResearchCache.js";
 import { resolveCacheDir } from "../cache/cacheDir.js";
 import { providerNotConfigured, ResearchError } from "../core/errors.js";
@@ -22,30 +22,27 @@ export interface LiveLayerOptions {
   cacheDir?: string;
   noCache?: boolean;
   fetchImpl?: GitHubEvidenceProviderConfig["fetchImpl"];
+  ghRunner?: GhCommandRunner;
+  quotaTiming?: Pick<QuotaWaitOptions, "now" | "sleep">;
   deepwikiEndpoint?: string;
   envStatus?: ReturnType<typeof loadKitEnv>;
   onBudgets?: ResearchRuntime["onBudgets"];
 }
 
 const SqliteServices = Context.Service<{ cache: SqliteCacheStore; quota: SqliteQuotaCoordinator }>("research-orchestrator/SqliteServices");
-const getRestProvider = (options: LiveLayerOptions & EvidenceOptions, token?: string, quota?: QuotaCoordinator, deadline?: RunDeadline) => new GitHubEvidenceProvider({
-  token,
-  fetchImpl: options.fetchImpl,
-  quota,
-  quotaWait: { deadline, signal: options.signal },
-});
 const asEffect = <A>(run: () => Promise<A>) => Effect.tryPromise({ try: run, catch: (error) => error });
 
-export function sqliteLayer(options: Pick<LiveLayerOptions, "cacheDir"> = {}, authScope = "gh:github.com") {
+export function sqliteLayer(options: Pick<LiveLayerOptions, "cacheDir" | "quotaTiming"> = {}, authScope = "gh:github.com") {
   const cacheDir = resolveCacheDir(options.cacheDir);
   const adapters = Layer.effect(SqliteServices, Effect.gen(function* () {
     const [{ scopedResearchDb }, { SqliteCacheStore, SqliteQuotaCoordinator }] = yield* asEffect(() => Promise.all([
       import("../adapters/sqlite-store/db.js"), import("../adapters/sqlite-store/index.js"),
     ]));
     const handle = yield* scopedResearchDb({ dbPath: join(cacheDir, "store.sqlite") });
+    const storeOptions = { authScopeHash: authScope, now: options.quotaTiming?.now };
     return {
-      cache: new SqliteCacheStore(handle, { authScopeHash: authScope }),
-      quota: new SqliteQuotaCoordinator(handle, { authScopeHash: authScope }),
+      cache: new SqliteCacheStore(handle, storeOptions),
+      quota: new SqliteQuotaCoordinator(handle, storeOptions),
     };
   }));
   return Layer.mergeAll(
@@ -68,8 +65,8 @@ export function evidenceProviderEffect(input: EvidenceOptions & LiveLayerOptions
       ));
     }
 
-    const runner = createGhRunner();
-    const hasGh = (mode === "gh" || !input.fetchImpl) && (yield* Effect.promise((effectSignal) =>
+    const runner = input.ghRunner ?? createGhRunner();
+    const hasGh = (mode === "gh" || input.ghRunner || !input.fetchImpl) && (yield* Effect.promise((effectSignal) =>
       hasGhAuth(runner, signal ? AbortSignal.any([signal, effectSignal]) : effectSignal)));
     signal?.throwIfAborted();
     if (mode === "gh" && !hasGh) {
@@ -81,18 +78,33 @@ export function evidenceProviderEffect(input: EvidenceOptions & LiveLayerOptions
     if (!hasGh && !restToken && !input.fetchImpl) {
       return yield* Effect.fail(providerNotConfigured("GitHub", "Run `gh auth login` or set GITHUB_TOKEN/GH_TOKEN, then retry."));
     }
-    if (input.noCache) return hasGh
-      ? new GhGitHubEvidenceProvider({ runner, quotaWait: { signal }, metadataTtlMs: 0 })
-      : getRestProvider(input, restToken);
+    const { now, sleep } = input.quotaTiming ?? {};
+    const deadline: RunDeadline = { now: now ?? Date.now };
+    const quotaWait = { deadline, signal, sleep };
+    const providerNow = now && (() => new Date(now()));
+    const createProvider = (quota: QuotaCoordinator, cache?: SqliteCacheStore) => hasGh
+      ? new GhGitHubEvidenceProvider({ runner, cache, quota, quotaWait, now: providerNow, metadataTtlMs: 0 })
+      : new GitHubEvidenceProvider({ token: restToken, fetchImpl: input.fetchImpl, quota, quotaWait, now: providerNow });
+
+    if (input.noCache) {
+      const [{ scopedInMemoryResearchDb }, { SqliteQuotaCoordinator }] = yield* asEffect(() => Promise.all([
+        import("../adapters/sqlite-store/db.js"), import("../adapters/sqlite-store/index.js"),
+      ]));
+      const handle = yield* Effect.mapError(
+        scopedInMemoryResearchDb(),
+        () => new ResearchError("incomplete_results", "The in-memory quota database could not be opened.", { recoverable: false }),
+      );
+      const quota = new SqliteQuotaCoordinator(handle, { authScopeHash: quotaToken ?? "gh:github.com", now });
+      const provider = createProvider(quota);
+      attachRunDeadline(provider, deadline);
+      return provider;
+    }
 
     const { cache, quota } = yield* Effect.mapError(
       Layer.build(sqliteLayer(input, quotaToken)).pipe(Effect.map((context) => Context.get(context, SqliteServices))),
       () => new ResearchError("incomplete_results", "The SQLite evidence cache could not be opened.", { recoverable: false }),
     );
-    const deadline: RunDeadline = {};
-    const provider = hasGh
-      ? new GhGitHubEvidenceProvider({ runner, cache, quota, quotaWait: { deadline, signal }, metadataTtlMs: 0 })
-      : getRestProvider(input, restToken, quota, deadline);
+    const provider = createProvider(quota, cache);
     const { CachedEvidenceProvider } = yield* asEffect(() => import("../adapters/sqlite-store/index.js"));
     const cached = new CachedEvidenceProvider(provider, cache, quota, { metadataTtlMs: 0, signal });
     attachRunDeadline(cached, deadline);
@@ -122,6 +134,8 @@ export function findQuotaHooks(provider: EvidenceProvider): FindQuotaHooks {
   return {
     onDeadline: (deadlineAt) => { deadline.deadlineAt = deadlineAt; },
     quotaSnapshot: quota && (() => Effect.runSync(quota.snapshot("code_search"))),
+    quotaNow: deadline.now,
+    registerBlockedCodeSearch: (callback) => registerBlockedCodeSearch(deadline, callback),
   };
 }
 
