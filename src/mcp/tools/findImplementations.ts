@@ -1,10 +1,11 @@
+import { Effect } from "effect";
 import { FileResearchCache } from "../../cache/FileResearchCache.js";
 import { resolveCacheDir } from "../../cache/cacheDir.js";
 import { findImplementations as find, findImplementationsInputSchema, type FindDependencies } from "../../core/contracts/findImplementations.js";
 import { ResearchError } from "../../core/errors.js";
 import type { EvidenceOptions } from "../../core/ports/ResearchRuntime.js";
 import { decodeStrictSync } from "../../schemas/schemaHelpers.js";
-import { findQuotaHooks, resolveManagedEvidenceProvider, type LiveLayerOptions } from "../../surfaces/layers.js";
+import { evidenceProviderEffect, findQuotaHooks, resolveManagedEvidenceProvider, type LiveLayerOptions } from "../../surfaces/layers.js";
 
 export { findImplementationsBaseInputSchema, findImplementationsInputSchema, type FindImplementationsInput } from "../../core/contracts/findImplementations.js";
 
@@ -17,9 +18,7 @@ export async function resolveProvider(mode?: string) {
       { recoverable: false, suggestedAction: "Pass mode 'github', 'gh', or 'mock'." },
     );
   }
-  const managed = await resolveManagedEvidenceProvider({ mode: selected, noCache: true });
-  await managed.close();
-  return managed.provider;
+  return Effect.runPromise(Effect.scoped(evidenceProviderEffect({ mode: selected }, false)));
 }
 
 export async function findImplementations(

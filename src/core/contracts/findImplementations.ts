@@ -111,7 +111,7 @@ export async function findImplementations(parsed: FindImplementationsInput, deps
   const now = Date.now();
   const deadlineAt = now + budgets.deadlineMs;
   deps.onDeadline?.(deadlineAt);
-  reportCodeSearchQuota(deps.quotaSnapshot, now, deadlineAt);
+  reportCodeSearchQuota(deps.quotaSnapshot, now, deadlineAt, parsed.noCache === true || deps.noCache === true);
   let run = await (deps.executeBrief ?? executeBrief)({ ...brief, budgets }, {
     provider,
     signal,
@@ -285,7 +285,12 @@ function publicFindRun(run: ResearchRunV2, visibility: ReadonlyMap<string, RepoV
   return filtered;
 }
 
-function reportCodeSearchQuota(readSnapshot: FindQuotaHooks["quotaSnapshot"], now: number, deadlineAt: number): void {
+function reportCodeSearchQuota(
+  readSnapshot: FindQuotaHooks["quotaSnapshot"],
+  now: number,
+  deadlineAt: number,
+  omitUnobservedFull: boolean,
+): void {
   let snapshot: QuotaSnapshot | undefined;
   try {
     snapshot = readSnapshot?.();
@@ -295,6 +300,7 @@ function reportCodeSearchQuota(readSnapshot: FindQuotaHooks["quotaSnapshot"], no
   }
   if (snapshot?.resource !== "code_search" || !Number.isFinite(snapshot.remaining) || !Number.isFinite(snapshot.limit)) return;
   const { remaining, limit, resetsAt } = snapshot;
+  if (omitUnobservedFull && remaining === limit && resetsAt === undefined) return;
   let line = `[research-orchestrator] quota: code_search ${remaining}/${limit} remaining`;
   if (resetsAt !== undefined && Number.isFinite(resetsAt)) {
     line += `, resets in ${Math.ceil(Math.max(0, resetsAt - now) / 1_000)}s`;

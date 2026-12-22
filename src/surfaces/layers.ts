@@ -51,7 +51,10 @@ export function sqliteLayer(options: Pick<LiveLayerOptions, "cacheDir" | "quotaT
   ).pipe(Layer.provideMerge(adapters));
 }
 
-export function evidenceProviderEffect(input: EvidenceOptions & LiveLayerOptions = {}): Effect.Effect<EvidenceProvider, unknown, Scope.Scope> {
+export function evidenceProviderEffect(
+  input: EvidenceOptions & LiveLayerOptions = {},
+  manageQuota = true,
+): Effect.Effect<EvidenceProvider, unknown, Scope.Scope> {
   return Effect.gen(function* () {
     const { signal } = input;
     signal?.throwIfAborted();
@@ -82,9 +85,13 @@ export function evidenceProviderEffect(input: EvidenceOptions & LiveLayerOptions
     const deadline: RunDeadline = { now: now ?? Date.now };
     const quotaWait = { deadline, signal, sleep };
     const providerNow = now && (() => new Date(now()));
-    const createProvider = (quota: QuotaCoordinator, cache?: SqliteCacheStore) => hasGh
+    const createProvider = (quota?: QuotaCoordinator, cache?: SqliteCacheStore) => hasGh
       ? new GhGitHubEvidenceProvider({ runner, cache, quota, quotaWait, now: providerNow, metadataTtlMs: 0 })
       : new GitHubEvidenceProvider({ token: restToken, fetchImpl: input.fetchImpl, quota, quotaWait, now: providerNow });
+
+    // The legacy provider factory returns an unscoped provider whose caller
+    // cannot release a managed quota database.
+    if (!manageQuota) return createProvider();
 
     if (input.noCache) {
       const [{ scopedInMemoryResearchDb }, { SqliteQuotaCoordinator }] = yield* asEffect(() => Promise.all([
