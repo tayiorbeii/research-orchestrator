@@ -1,4 +1,5 @@
 import { Context } from "effect";
+import type { CodeSearchScope } from "../../schemas/searchProbe.js";
 import type {
   CandidateRepo,
   EvidenceAnchor,
@@ -174,7 +175,7 @@ export interface PullRequestQuery {
   maxResults?: number;
 }
 
-export type SearchQualifier = "language" | "path" | "filename" | "extension" | "repo" | "org";
+export type SearchQualifier = CodeSearchScope["qualifiers"][number]["name"];
 
 /** Search behavior the adapter currently passes through to its provider. */
 export interface ProviderSearchCapabilities {
@@ -199,6 +200,7 @@ export interface LocalRepoRef {
 export interface EvidenceProvider {
   readonly name: EvidenceProviderName;
   searchCapabilities(): ProviderSearchCapabilities;
+  /** Results may carry per-probe receipts through the helpers in searchCodeReceipt. */
   searchCode(probes: SearchProbe[], options?: { limit?: number }): Promise<NormalizedSearchResult[]>;
   searchRepos(query: RepoSearchQuery): Promise<RepoSearchResult[]>;
   getRepoMetadata(repo: RepoRef): Promise<RepoMetadata>;

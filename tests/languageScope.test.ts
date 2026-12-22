@@ -28,11 +28,11 @@ describe("language scoping", () => {
     for (const query of queriesFor(brief, "q1")) expect(query).not.toMatch(/language:/);
   });
 
-  it("adds a broader unscoped alternative for a language-scoped probe when budget allows", () => {
+  it("retains language scope in all initially compiled probes", () => {
     const brief = briefWith(["TypeScript"], [q("q1", [{ kind: "quotation", signals: ["ConvexAuthNextjsProvider"] }])]);
     const queries = queriesFor(brief, "q1");
     expect(queries.some((query) => /language:/.test(query))).toBe(true);
-    expect(queries.some((query) => !/language:/.test(query))).toBe(true);
+    expect(queries.every((query) => /language:/.test(query))).toBe(true);
   });
 });
 
@@ -68,3 +68,41 @@ describe("combined-signal probes", () => {
     expect(queries).not.toContain("n8n-nodes-base.gmail draft reply");
   });
 });
+
+it("binds a reused signal separately to each fact and only combines compatible files", () => {
+  const brief = briefWith(["TypeScript"], [q("q1", [
+    { kind: "workflow", command: "run-audit", file: ".github/workflows/ci.yml" },
+    { kind: "quotation", path: "packages/tool/src/index.ts", signals: ["SharedToken", "NestedToken"] },
+    { kind: "quotation", path: "README.md", signals: ["SharedToken", "RootToken"] },
+    { kind: "config", file: "README.md", keyPath: "example.setting" },
+  ])]);
+  const queries = queriesFor(brief, "q1");
+  expect(queries).toEqual(expect.arrayContaining([
+    "run-audit path:.github/workflows filename:ci.yml",
+    "SharedToken path:packages/tool/src filename:index.ts",
+    "SharedToken filename:README.md",
+    "SharedToken NestedToken path:packages/tool/src filename:index.ts",
+    "SharedToken RootToken example.setting filename:README.md",
+  ]));
+  expect(queries.every((query) => !query.includes("run-audit SharedToken") && !query.includes("NestedToken RootToken"))).toBe(true);
+});
+
+it("keeps unmatched vocabulary independent of another fact's file and explicit repo qualifier", () => {
+  const brief = briefWith(["TypeScript"], [q("q1", [{ kind: "quotation", path: "example.ts", signals: ["FirstToken"] }])]);
+  brief.seeds = [{ repo: "example/seed", origin: "user_supplied" }];
+  brief.vocabulary.find(({ text }) => text === "FirstToken")!.proposedQualifiers = ["repo:example/linked"];
+  brief.vocabulary.push({ id: "other", text: "SecondToken", kind: "symbol", status: "proposed", origin: "planner_hypothesis", questionIds: ["q1"] });
+  const queries = queriesFor(brief, "q1");
+  expect(queries).toEqual(expect.arrayContaining(["FirstToken filename:example.ts repo:example/linked", "SecondToken language:TypeScript"]));
+  expect(queries.every((query) => !query.includes("repo:example/seed"))).toBe(true);
+});
+
+it.each(['file"broken.ts', "src/bad*.ts", "src/tab\tname.ts", "/root.ts"])(
+  "records a bounded compile gap for the unsupported qualifier %j",
+  (path) => {
+    const brief = briefWith(undefined, [q("q1", [{ kind: "quotation", path, signals: ["ExampleToken"] }])]);
+    const result = compileProbes(brief, caps, ledger(), { allowDegraded: true });
+    expect(result.failures).toContainEqual(expect.objectContaining({ qualifier: "unsupported_qualifier_value" }));
+    expect(result.probes.every((probe) => !probe.termIds.includes(brief.vocabulary.find(({ text }) => text === "ExampleToken")!.id))).toBe(true);
+  },
+);

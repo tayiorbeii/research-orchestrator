@@ -6,6 +6,9 @@ import { Effect } from "effect";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GitHubEvidenceProvider } from "../src/adapters/GitHubEvidenceProvider.js";
 import { CachedEvidenceProvider, openResearchDb, SqliteCacheStore, SqliteQuotaCoordinator } from "../src/adapters/sqlite-store/index.js";
+import { hashSearchCacheKey } from "../src/adapters/sqlite-store/SqliteCacheStore.js";
+import { searchReceipt } from "../src/core/ports/searchCodeReceipt.js";
+import type { SearchProbe } from "../src/schemas/searchProbe.js";
 import { getFileCapability } from "../src/core/contracts/evidence.js";
 import { EvidenceProviderPort } from "../src/core/ports/EvidenceProvider.js";
 import {
@@ -298,7 +301,7 @@ describe("GitHubEvidenceProvider REST parity", () => {
   it("requests text-match+json in searchCode and extracts deduplicated content snippets", async () => {
     const fetchImpl = vi.fn(async () =>
       Response.json({
-        incomplete_results: true,
+        total_count: 1, incomplete_results: true,
         items: [
           {
             repository: { full_name: "acme/tool", private: false },
@@ -1113,4 +1116,55 @@ describe("GitHubEvidenceProvider REST parity", () => {
       db.close();
     }
   });
+});
+
+it.each(["legacy empty", "legacy positive", "wire"] as const)("replays %s SQLite code-search entries with bounded receipts", async (scenario) => {
+  const dir = mkdtempSync(join(tmpdir(), "rest-code-search-"));
+  scratchDirs.push(dir);
+  const db = openResearchDb({ rootDir: dir });
+  try {
+    const cache = new SqliteCacheStore(db);
+    const quota = new SqliteQuotaCoordinator(db);
+    const repo = "example/project";
+    const path = "src/index.ts";
+    const probe: SearchProbe = {
+      id: "search-id", kind: "high_precision", rationale: "", expectedSignals: [],
+      query: "ExampleFeature path:src filename:index.ts",
+      codeScope: { text: "ExampleFeature", qualifiers: [{ name: "path", value: "src" }, { name: "filename", value: "index.ts" }], exactPath: path },
+    };
+    const fetchImpl = vi.fn(async () => Response.json({
+      total_count: 2, incomplete_results: false, items: [path, "old/index.ts"].map((path) => ({
+        path, repository: { full_name: repo, private: false },
+      })),
+    }));
+    const raw = new GitHubEvidenceProvider({ fetchImpl, quota, token: "fixture" });
+    const provider = new CachedEvidenceProvider(raw, cache, quota);
+    if (scenario === "wire") {
+      const wire = await provider.searchCode([probe]);
+      expect(wire.map(({ path }) => path)).toEqual([path]);
+      expect(searchReceipt(wire, probe.id)).toMatchObject({ httpStatus: 200, requestCount: 1, complete: true, rawCount: 2 });
+    } else {
+      const key = hashSearchCacheKey([raw.name, quota.authScopeHash, "code_search", [probe]]);
+      await Effect.runPromise(cache.putSearch(key, {
+        value: scenario === "legacy empty" ? [] : [{ repo, path, probeId: probe.id, visibility: "public" }],
+        expiresAt: cache.now() + 60_000,
+      }, { resource: "code_search", repoIsPrivate: false }));
+    }
+    const tracked = trackRepoVisibility(provider);
+    const rows = await tracked.provider.searchCode([probe]);
+    const count = scenario === "legacy empty" ? 0 : 1;
+    expect(rows).toHaveLength(count);
+    const receipt = searchReceipt(rows, probe.id);
+    expect(receipt).toMatchObject({ requestCount: 0, cache: "fresh", publicLeadCount: count });
+    if (scenario === "wire") {
+      expect(receipt).toMatchObject({ sourceHttpStatus: 200, rawCount: 2, complete: true });
+      expect(fetchImpl).toHaveBeenCalledOnce();
+    } else {
+      expect(receipt).not.toHaveProperty("complete");
+      expect(fetchImpl).not.toHaveBeenCalled();
+    }
+    expect(tracked.visibility.get(repo)).toBeUndefined();
+  } finally {
+    db.close();
+  }
 });

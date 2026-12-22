@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { Effect } from "effect";
-import { GITHUB_RATE_LIMIT_MESSAGE, GITHUB_SECONDARY_LIMIT_MESSAGE, githubErrorMessage, isRepoDenialStatus, repoVisibility } from "./githubVisibility.js";
-import { repositoryPath } from "./github-gh/ghApi.js";
+import { isRepoDenialStatus, repoVisibility } from "./githubVisibility.js";
+import { githubRateLimitDecision, parseCodeSearch, repositoryPath } from "./github-gh/ghApi.js";
 import { sliceFile } from "./github-gh/fileSlicer.js";
 import { reserveWithWait, type QuotaWaitOptions } from "./quotaWait.js";
 import { isFullCommitSha } from "../core/citations/verifyCitations.js";
@@ -24,6 +24,8 @@ import type {
   IssueSearchQuery,
   RevisionResolution,
 } from "./EvidenceProvider.js";
+import { attachSearchReceipts, markCodeSearchFailure, renderCodeSearchScope, safeSearchCount, searchReceipt } from "../core/ports/searchCodeReceipt.js";
+import type { SearchCodeReceipt } from "../schemas/searchProbeV2.js";
 import type { SearchProbe } from "../schemas/index.js";
 import { providerNotConfigured, ResearchError } from "../core/errors.js";
 import {
@@ -161,21 +163,12 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
     if (!response.ok) {
       const bodyBuffer = await readResponseBuffer(response);
       const errorText = bodyBuffer.toString("utf8");
-      const message = response.status === 403 ? githubErrorMessage(errorText) : "";
-      const isSecondary = response.status === 429
-        || (response.status >= 400 && response.headers.get("retry-after") !== null)
-        || GITHUB_SECONDARY_LIMIT_MESSAGE.test(message);
-      const update: RateLimitHeaderUpdate = isSecondary
-        ? {
-            ...baseUpdate,
-            secondary: true,
-            retryAfterMs: baseUpdate.retryAfterMs !== undefined && baseUpdate.retryAfterMs > 0
-              ? baseUpdate.retryAfterMs
-              : this.secondaryCooldownMs,
-          }
-        : baseUpdate;
+      const { update, limited } = githubRateLimitDecision(
+        response.status, errorText, baseUpdate, this.now().getTime(), this.secondaryCooldownMs,
+        response.headers.get("retry-after") !== null,
+      );
       await this.recordRateLimit(update);
-      if (isSecondary || (response.status === 403 && (update.remaining === 0 || GITHUB_RATE_LIMIT_MESSAGE.test(message)))) {
+      if (limited) {
         throw withHttpStatus(
           new ResearchError("rate_limited", `GitHub rate limited (${response.status}) for ${safePath}.`, {
             recoverable: true,
@@ -183,7 +176,7 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
               ? `Wait ${update.retryAfterMs} ms for the rate-limit cooldown.`
               : "Wait for the rate-limit window or use a token with more quota.",
           }),
-          response.status,
+          response.status, update,
         );
       }
       if (response.status === 401 || response.status === 404) {
@@ -214,7 +207,8 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
         response.status,
       );
     }
-    await this.recordRateLimit(baseUpdate);
+    await this.recordRateLimit(githubRateLimitDecision(response.status, "", baseUpdate,
+      this.now().getTime(), this.secondaryCooldownMs, false).update);
     const body = await readResponseBuffer(response);
     return { status: response.status, headers: response.headers, body, oversized: false };
   }
@@ -251,41 +245,20 @@ export class GitHubEvidenceProvider implements EvidenceProvider {
   async searchCode(probes: SearchProbe[], options?: { limit?: number }): Promise<NormalizedSearchResult[]> {
     this.assertConfigured();
     const results: NormalizedSearchResult[] = [];
+    const receipts = new Map<string, SearchCodeReceipt>();
     for (const probe of probes) {
       if (probe.kind === "repo_search") continue;
-      const q = encodeURIComponent(toGitHubQuery(probe.query));
-      const data = await this.request<{
-        total_count?: number;
-        items?: Array<{
-          repository?: { full_name?: string; private?: boolean; visibility?: string };
-          path?: string;
-          text_matches?: Array<{ property?: string; fragment?: string }>;
-        }>;
-        incomplete_results?: boolean;
-      }>(`/search/code?q=${q}&per_page=${Math.min(options?.limit ?? 10, 100)}`, {
+      const q = encodeURIComponent(probe.codeScope ? renderCodeSearchScope(probe.codeScope) : toGitHubQuery(probe.query));
+      const frame = await this.sendRaw(`/search/code?q=${q}&per_page=${Math.min(options?.limit ?? 10, 100)}`, {
         accept: "application/vnd.github.text-match+json",
         resource: "code_search",
       });
-      const truncated = data.incomplete_results === true || (data.total_count ?? 0) > (data.items?.length ?? 0);
-      for (const item of data.items ?? []) {
-        if (!item.repository?.full_name || !item.path) continue;
-        const fragments = new Set(
-          item.text_matches?.flatMap(({ fragment, property }) =>
-            fragment && (property === undefined || property === "content") ? [fragment] : [],
-          ),
-        );
-        const visibility = repoVisibility(item.repository);
-        results.push({
-          repo: item.repository.full_name,
-          path: item.path,
-          probeId: probe.id,
-          ...(fragments.size > 0 ? { snippet: [...fragments].join("\n…\n") } : {}),
-          truncated,
-          ...(visibility ? { visibility } : {}),
-        });
-      }
+      const hits = parseCodeSearch(frame, probe);
+      results.push(...hits);
+      const receipt = searchReceipt(hits, probe.id);
+      if (receipt) receipts.set(probe.id, receipt);
     }
-    return results;
+    return attachSearchReceipts(results, receipts);
   }
 
   async searchRepos(query: RepoSearchQuery): Promise<RepoSearchResult[]> {
@@ -852,9 +825,9 @@ function httpStatusOf(error: unknown): number | undefined {
     : undefined;
 }
 
-function withHttpStatus(error: ResearchError, status: number): ResearchError {
+function withHttpStatus(error: ResearchError, status: number, timing?: RateLimitHeaderUpdate): ResearchError {
   Object.defineProperty(error, HTTP_STATUS, { value: status, enumerable: false });
-  return error;
+  return markCodeSearchFailure(error, status, timing);
 }
 
 async function readResponseBuffer(response: Response): Promise<Buffer> {
@@ -937,7 +910,7 @@ function parseRateLimitHeaders(headers: Headers, resource: QuotaResource, nowMs:
     limit: parseNonNegative(headers.get("x-ratelimit-limit")),
     remaining: parseNonNegative(headers.get("x-ratelimit-remaining")),
     resetsAt: reset !== undefined && reset <= 8.64e12 ? reset * 1_000 : undefined,
-    retryAfterMs: retrySeconds !== undefined
+    retryAfterMs: retrySeconds !== undefined && safeSearchCount(retrySeconds * 1_000)
       ? retrySeconds * 1_000
       : Number.isFinite(retryDate) ? Math.max(0, retryDate - nowMs) : undefined,
   };

@@ -3,12 +3,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { runAnchors, runPipeline } from "../src/core/pipeline.js";
+import { executeBrief } from "../src/core/brief/executeBrief.js";
+import { compileProbes } from "../src/core/brief/compileProbes.js";
 import { collectEvidence } from "../src/core/collectEvidence.js";
 import { writeArtifacts } from "../src/core/writeArtifacts.js";
 import { writePlanArtifact } from "../src/core/contracts/writePlanArtifact.js";
 import { findImplementations } from "../src/core/contracts/findImplementations.js";
 import { trackRepoVisibility, VERIFY_REPO_VISIBILITY_LIVE, type LiveVisibilityVerifiableProvider } from "../src/core/ports/ResearchRuntime.js";
 import type { EvidenceProvider } from "../src/core/ports/EvidenceProvider.js";
+import { attachSearchReceipts, projectSearchOutcome } from "../src/core/ports/searchCodeReceipt.js";
 import { draftBriefFromGoal } from "../src/core/brief/draftBriefFromGoal.js";
 import { redactSecrets } from "../src/core/redact.js";
 import { MockEvidenceProvider } from "../src/adapters/MockEvidenceProvider.js";
@@ -44,7 +47,9 @@ it.each(["private", "404", "unknown"] as const)("withholds resumed evidence from
     const provider: EvidenceProvider & LiveVisibilityVerifiableProvider = {
       name: "github",
       searchCapabilities: () => new MockEvidenceProvider().searchCapabilities(),
-      searchCode: async ([probe]) => [{ repo, path, probeId: probe!.id }],
+      searchCode: async ([probe]) => attachSearchReceipts([{ repo, path, probeId: probe!.id }], new Map([[probe!.id, {
+        httpStatus: 200, requestCount: 1, complete: true, rawCount: 1, totalCount: 1, publicLeadCount: 1,
+      }]])),
       searchRepos: async () => [],
       getRepoMetadata: async () => ({ repo, owner: "example", name: "widget", visibility: "public" }),
       getFile: async (request) => ({ ...request, provider: "github", readStatus: "complete", content: snippet }),
@@ -57,6 +62,7 @@ it.each(["private", "404", "unknown"] as const)("withholds resumed evidence from
     const parent = await findImplementations({ brief, mode: "github" }, { provider, runs });
     expect(parent.outcome.status).toBe("complete");
     expect(parent.assessments.some(({ status }) => status === "supported")).toBe(true);
+    expect(parent.probeOutcomes?.[0]).toMatchObject({ resultClass: "relevant_leads", searchReceipt: { publicLeadCount: 1 } });
     expect(parent.budgetLedger?.exhaustion?.referencedFiles).toContainEqual(expect.objectContaining({ repo, path: skippedPath }));
     expect((await runs.loadRun(parent.runId)).id).toBe(parent.runId);
 
@@ -74,6 +80,14 @@ it.each(["private", "404", "unknown"] as const)("withholds resumed evidence from
       status: "inconclusive", outcome: result.outcome, coverage: result.coverage,
       observations: [], assessments: [], evidence: [], warnings: result.warnings,
     });
+    expect(result.probeOutcomes?.[0]).toMatchObject({
+      resultClass: "visibility_limited", resultIds: [],
+      searchReceipt: { httpStatus: 200, visibilityLimited: true, publicLeadCount: 0 },
+    });
+    expect(result.probeOutcomes?.[0]?.searchReceipt).not.toHaveProperty("rawCount");
+    expect(result.probeOutcomes?.[0]?.searchReceipt).not.toHaveProperty("totalCount");
+    expect(evidence.probeOutcomes).toEqual(result.probeOutcomes);
+    expect(result.coverage.flatMap((item) => item.candidateGaps ?? [])).toEqual([]);
     expect(result.budgetLedger?.exhaustion?.referencedFiles ?? []).toEqual([]);
     expect(result.warnings).toEqual(expect.arrayContaining([expect.stringMatching(/^\d+ items withheld: repository not confirmed public\.$/)]));
     const markdown = await Promise.all(["research.md", "plan.md", "implementation-checklist.md"].map((name) => readFile(join(outDir, name), "utf8")));
@@ -83,6 +97,106 @@ it.each(["private", "404", "unknown"] as const)("withholds resumed evidence from
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+it.each(["no-candidate", "public-file", "missing-public-file", "unscheduled", "rejected-qualifier", "case-variant", "repo-alias-overlap"] as const)(
+  "withholds unconfirmed scope and preserves only corroborated paths (%s)", async (scenario) => {
+  const root = await mkdtemp(join(tmpdir(), "ro-search-scope-visibility-"));
+  try {
+    const repo = "sample-owner/withheld-scope";
+    const dir = scenario === "repo-alias-overlap" ? `src/${repo.toUpperCase()}` : "withheld-directory";
+    const filename = "withheld-filename.ts";
+    const path = `${dir}/${filename}`;
+    const brief = draftBriefFromGoal("Find a public fixture symbol");
+    const question = brief.questions[0]!;
+    question.statement = `Does ${repo} define PublicFixtureSymbol in ${path}?`;
+    question.obligations[0]!.facts = [{ kind: "quotation", signals: ["PublicFixtureSymbol"], path, claimScope: "implemented" }];
+    const publicRepo = "example/public-scope";
+    const publicFile = scenario === "public-file" || scenario === "missing-public-file" || scenario === "case-variant" || scenario === "repo-alias-overlap";
+    const publicPath = scenario === "missing-public-file" || scenario === "repo-alias-overlap" ? path
+      : scenario === "case-variant" ? path.toUpperCase() : `src/${filename}`;
+    const invalidQualifier = "unsupported?private-directory";
+    const proposedQualifiers = [`repo:${repo}`];
+    if (scenario === "rejected-qualifier") {
+      proposedQualifiers.push(`path:${invalidQualifier}`);
+      question.statement = `Does ${repo} define PublicFixtureSymbol?`;
+      question.answerScope = `Inspect ${invalidQualifier}`;
+      question.obligations[0]!.facts = [{ kind: "quotation", signals: ["PublicFixtureSymbol"] }];
+    }
+    brief.seeds = publicFile ? [{ repo: publicRepo, origin: "user_supplied", paths: scenario === "case-variant" ? [path, publicPath] : [publicPath] }] : [];
+    brief.vocabulary = [{ id: "fixture", text: "PublicFixtureSymbol", kind: "symbol", questionIds: [question.id],
+      origin: "user_supplied", status: "proposed", proposedQualifiers }];
+    brief.readiness = { status: "ready" };
+    brief.lookupNeeds = [];
+    const provider = new GitHubEvidenceProvider({ token: "fixture", fetchImpl: async () => Response.json({
+      total_count: 1, incomplete_results: false, items: [{ repository: { full_name: repo, private: true }, path }],
+    }) });
+    if (scenario === "rejected-qualifier") {
+      const limits = { ...brief.budgets, queryUnits: 0 };
+      const compilation = compileProbes(brief, provider.searchCapabilities(), {
+        limits, cancelled: false, consumed: {
+          queryUnits: 0, rpcCount: 0, reconnaissanceReads: 0, fileReads: 0, fileReadsByRepo: {},
+          refinementRounds: 0, refinementProbes: 0,
+        },
+      });
+      expect(compilation.probes).toEqual([]);
+      expect(compilation.failures).toContainEqual(expect.objectContaining({ qualifier: "unsupported_qualifier_value" }));
+    }
+    if (publicFile) {
+      provider.getRepoMetadata = async () => ({ repo: publicRepo, owner: "example", name: "public-scope", visibility: "public" });
+      provider.resolveRevision = async () => ({ sha: "b".repeat(40), ref: "main", source: "provider" });
+      provider.getFile = async (request) => request.path === path && scenario !== "repo-alias-overlap"
+        ? { ...request, provider: "github", readStatus: "unavailable", unavailableReason: `File missing: ${path}` }
+        : { ...request, provider: "github", readStatus: "complete", startLine: 1, endLine: 1, content: "const PublicFixtureSymbol = 1;" };
+      Object.assign(provider, { [VERIFY_REPO_VISIBILITY_LIVE]: async () => ({ repo: publicRepo, visibility: "public" }) });
+    }
+    const result = await findImplementations(
+      { brief, mode: "github", noCache: true, outDir: root, budgetOverrides: { queryUnits: scenario === "unscheduled" || scenario === "rejected-qualifier" ? 0 : 1 } },
+      { provider, runs: new FileResearchCache(root), executeBrief: async (...args) => {
+        const internal = await executeBrief(...args);
+        if (scenario === "repo-alias-overlap") {
+          expect(internal.assessments).toContainEqual(expect.objectContaining({ status: "supported" }));
+          expect(internal.selectedRepos).toEqual([publicRepo]);
+          expect(internal.candidateStates).toContainEqual(expect.objectContaining({ repo: publicRepo, state: "eligible" }));
+        }
+        return internal;
+      } },
+    );
+    expect(result.candidates.map(({ repo: name }) => name)).toEqual(publicFile ? [publicRepo] : []);
+    if (scenario === "unscheduled" || scenario === "rejected-qualifier") expect(result.probeOutcomes).toEqual([]);
+    else expect(result.probeOutcomes?.[0]).toMatchObject({ resultClass: "visibility_limited" });
+    const markdown = await Promise.all(["evidence.json", "research.md", "plan.md", "implementation-checklist.md"].map((name) => readFile(join(root, name), "utf8")));
+    for (const output of [JSON.stringify(result), ...markdown]) {
+      for (const hidden of [repo, invalidQualifier]) expect(output.toLowerCase()).not.toContain(hidden);
+      for (const hidden of [dir, path]) expect(output).not.toContain(hidden);
+      if (scenario !== "public-file" && scenario !== "repo-alias-overlap") expect(output).not.toContain(filename);
+    }
+    if (scenario === "repo-alias-overlap") {
+      const projected = {
+        selectedRepos: [], candidateStates: [expect.objectContaining({ repo: publicRepo, state: "uninspected" })],
+        coverage: [expect.objectContaining({ status: "unresolved" })], outcome: expect.objectContaining({ status: "inconclusive" }),
+        evidence: [],
+      };
+      expect(result).toMatchObject(projected);
+      expect(JSON.parse(markdown[0]!)).toMatchObject(projected);
+    }
+    if (scenario === "public-file" || scenario === "case-variant") expect(result.observations).toContainEqual(expect.objectContaining({ repo: publicRepo, path: publicPath, readStatus: "complete" }));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("strips unseen totals from saved receipts with surviving public hits", () => {
+  const resultIds = ["example/public:src/result.ts"];
+  const saved = {
+    probeId: "probe", status: "succeeded" as const, resultClass: "pagination_limit" as const, basis: "Incomplete response",
+    truncated: true, queryUnits: 1, requestCount: 1, durationMs: 1, predecessorProbeIds: [], resultIds,
+    searchReceipt: { requestCount: 1, httpStatus: 200, totalCount: 99, rawCount: 1, publicLeadCount: 1, complete: false },
+  };
+  const published = projectSearchOutcome(saved, resultIds);
+  expect(published.searchReceipt).not.toHaveProperty("totalCount");
+  expect(published).toMatchObject({ resultIds, resultClass: "pagination_limit", searchReceipt: { rawCount: 1, publicLeadCount: 1 } });
+  expect(saved.searchReceipt.totalCount).toBe(99);
 });
 
 describe("writeArtifacts", () => {

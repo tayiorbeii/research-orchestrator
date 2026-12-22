@@ -9,6 +9,8 @@ export type SourceObservationKind = Schema.Schema.Type<typeof SourceObservationK
 export const RevisionStatusSchema = Schema.Literals(["immutable", "moving_ref", "unknown"]);
 export const ObservationReadStatusSchema = Schema.Literals(["complete", "partial", "unavailable", "failed"]);
 export const ObservationOriginSchema = Schema.Literals(["engine", "external", "legacy", "synthetic"]);
+export const RepositoryReadOriginSchema = Schema.Literals(["direct_seed", "search_lead"]);
+export type RepositoryReadOrigin = Schema.Schema.Type<typeof RepositoryReadOriginSchema>;
 
 export const SourceObservationSchema = mutableStruct({
   id: Schema.NonEmptyString,
@@ -28,6 +30,7 @@ export const SourceObservationSchema = mutableStruct({
   provider: optional(EvidenceProviderNameSchema),
   retrievalMethod: Schema.NonEmptyString,
   readStatus: ObservationReadStatusSchema,
+  readOrigin: optional(RepositoryReadOriginSchema),
   offsetStart: optional(Integer.check(Schema.isGreaterThanOrEqualTo(0))),
   offsetSemantics: optional(Schema.String),
   truncationNotice: optional(Schema.String),
@@ -80,6 +83,11 @@ export const QuestionCoverageSchema = mutableStruct({
   partialClaimIds: mutableArray(Schema.String),
   contradictedClaimIds: mutableArray(Schema.String),
   unsatisfiedObligations: mutableArray(Schema.String),
+  candidateGaps: optional(mutableArray(mutableStruct({
+    repo: Schema.NonEmptyString,
+    obligationIndex: Integer.check(Schema.isGreaterThanOrEqualTo(0)),
+    factIndex: Integer.check(Schema.isGreaterThanOrEqualTo(0)),
+  }))),
   uninspectedCandidates: mutableArray(Schema.String),
   unavailableSources: mutableArray(Schema.String),
   suggestedNextActions: mutableArray(Schema.String),

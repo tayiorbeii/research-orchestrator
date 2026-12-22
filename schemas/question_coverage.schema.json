@@ -11,6 +11,19 @@
     "partialClaimIds": { "type": "array", "items": { "type": "string" } },
     "contradictedClaimIds": { "type": "array", "items": { "type": "string" } },
     "unsatisfiedObligations": { "type": "array", "items": { "type": "string" } },
+    "candidateGaps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["repo", "obligationIndex", "factIndex"],
+        "properties": {
+          "repo": { "type": "string", "minLength": 1 },
+          "obligationIndex": { "type": "integer", "minimum": 0 },
+          "factIndex": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
     "uninspectedCandidates": { "type": "array", "items": { "type": "string" } },
     "unavailableSources": { "type": "array", "items": { "type": "string" } },
     "suggestedNextActions": { "type": "array", "items": { "type": "string" } }

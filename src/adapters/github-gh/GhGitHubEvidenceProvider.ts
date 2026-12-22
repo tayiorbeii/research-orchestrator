@@ -32,6 +32,8 @@ import {
   type RepoTree,
   type RevisionResolution,
 } from "../../core/ports/EvidenceProvider.js";
+import { attachSearchReceipts, renderCodeSearchScope, searchReceipt } from "../../core/ports/searchCodeReceipt.js";
+import type { SearchCodeReceipt } from "../../schemas/searchProbeV2.js";
 import type { SearchProbe } from "../../schemas/index.js";
 import { sliceFile } from "./fileSlicer.js";
 import { GhApi, jsonResponse, limitResults, repositoryPath, requireSuccess, type GhGitHubEvidenceProviderConfig } from "./ghApi.js";
@@ -56,12 +58,6 @@ interface GitHubRepo {
   archived?: boolean;
   stargazers_count?: number;
   pushed_at?: string;
-}
-
-interface CodeHit {
-  repository?: { full_name: string; private?: boolean; visibility?: string };
-  path?: string;
-  text_matches?: Array<{ property?: string; fragment?: string }>;
 }
 
 interface GitHubIssue {
@@ -138,35 +134,22 @@ export class GhGitHubEvidenceProvider implements EvidenceProvider {
 
   async searchCode(probes: SearchProbe[], options?: { limit?: number }): Promise<NormalizedSearchResult[]> {
     const results: NormalizedSearchResult[] = [];
+    const receipts = new Map<string, SearchCodeReceipt>();
     for (const probe of probes) {
       if (probe.kind === "repo_search") continue;
-      const hits = await this.api.search<CodeHit, Omit<NormalizedSearchResult, "probeId">>(
-        "search/code", probe.query.trim(), limitResults(options?.limit, 30), {
-          resource: "code_search",
-          accept: TEXT_MATCH,
-          isPublic: (item) => isPublicRepo(item.repository),
-          normalize: (data) => (data.items ?? []).flatMap((item) => {
-            if (!item.repository?.full_name || !item.path) return [];
-            const fragments = new Set(item.text_matches?.flatMap(({ fragment, property }) =>
-              fragment && (property === undefined || property === "content") ? [fragment] : [],
-            ));
-            const visibility = repoVisibility(item.repository);
-            return [{
-              repo: item.repository.full_name,
-              path: item.path,
-              snippet: fragments.size > 0 ? [...fragments].join("\n…\n") : undefined,
-              truncated: data.incomplete_results === true || (data.total_count ?? 0) > (data.items?.length ?? 0),
-              ...(visibility ? { visibility } : {}),
-            }];
-          }),
-        },
+      const query = probe.codeScope ? renderCodeSearchScope(probe.codeScope) : probe.query.trim();
+      const hits = await this.api.search<never, NormalizedSearchResult>(
+        "search/code", query, limitResults(options?.limit, 30),
+        { resource: "code_search", accept: TEXT_MATCH, code: { ...probe, id: "code" } },
       );
+      const receipt = searchReceipt(hits, "code");
+      if (receipt) receipts.set(probe.id, receipt);
       for (const hit of hits) {
         const row = { ...hit, probeId: probe.id };
         results.push(isCachedVisibilityResult(hit) ? markCachedVisibilityResult(row) : row);
       }
     }
-    return results;
+    return attachSearchReceipts(results, receipts);
   }
 
   async searchRepos(input: RepoSearchQuery): Promise<RepoSearchResult[]> {

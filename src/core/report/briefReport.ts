@@ -1,6 +1,6 @@
 import type { EvidenceAnchor, ResearchRun } from "../../schemas/index.js";
 import type { ResearchBrief } from "../../schemas/researchBrief.js";
-import type { ClaimAssessment, SourceObservation } from "../../schemas/researchContracts.js";
+import type { ClaimAssessment, RepositoryReadOrigin, SourceObservation } from "../../schemas/researchContracts.js";
 import { factLabel } from "../assessment/briefCoverage.js";
 import { assessmentMatchesFact, briefFacts } from "../assessment/claimLedger.js";
 
@@ -37,6 +37,8 @@ export interface QuestionReport {
   supported: SupportedFinding[];
   leads: Lead[];
   unsatisfied: string[];
+  candidateGaps: Array<{ repo: string; obligationIndex: number; factIndex: number; fact: string }>;
+  suggestedNextActions: string[];
   nextReads: string[];
 }
 
@@ -54,6 +56,7 @@ export interface SearchRow {
   query: string;
   endpoint: string;
   outcome: string;
+  basis?: string;
   results: number;
 }
 
@@ -67,6 +70,12 @@ export interface BriefReport {
   questions: QuestionReport[];
   candidates: CandidateRow[];
   searched: SearchRow[];
+  reads: {
+    files: number;
+    byOrigin: Record<RepositoryReadOrigin | "other", number>;
+    proposals: number;
+    failedOrUnavailable: number;
+  };
   budget?: { queries: [number, number]; reads: [number, number]; rpc: number; metadataCalls: number; elapsedMs?: number; cancelled: boolean };
   warnings: { total: number; byKind: Array<[string, number]>; sample: string[] };
 }
@@ -74,6 +83,7 @@ export interface BriefReport {
 const MAX_LEADS = 8;
 const MAX_NEXT_READS = 6;
 const MAX_WARNING_SAMPLE = 15;
+const MAX_SEARCH_BASIS_LENGTH = 180;
 
 type BriefRun = ResearchRun & { brief: ResearchBrief };
 
@@ -92,6 +102,25 @@ export function deriveBriefReport(run: BriefRun, evidence: readonly EvidenceAnch
   const probes = run.probesV2 ?? run.compiledProbes ?? [];
   const outcomes = run.probeOutcomes ?? [];
   const facts = briefFacts(brief);
+  const fileReads = new Map<string, Set<string>>();
+  const reads: BriefReport["reads"] = {
+    files: 0, byOrigin: { direct_seed: 0, search_lead: 0, other: 0 }, proposals: 0, failedOrUnavailable: 0,
+  };
+  for (const observation of observations) {
+    if (observation.readStatus === "failed" || observation.readStatus === "unavailable") {
+      reads.failedOrUnavailable += 1;
+      continue;
+    }
+    if (observation.kind === "issue_proposal") reads.proposals += 1;
+    if (observation.kind !== "repository_file" || !observation.repo || !observation.path) continue;
+    const repo = observation.repo.toLowerCase();
+    const paths = fileReads.get(repo) ?? new Set<string>();
+    if (paths.has(observation.path)) continue;
+    paths.add(observation.path);
+    fileReads.set(repo, paths);
+    reads.files += 1;
+    reads.byOrigin[observation.readOrigin ?? "other"] += 1;
+  }
 
   const questions = brief.questions.map((question): QuestionReport => {
     const questionFacts = facts.filter((entry) => entry.ref.questionId === question.id);
@@ -139,6 +168,11 @@ export function deriveBriefReport(run: BriefRun, evidence: readonly EvidenceAnch
       supported: dedupeFindings(supported),
       leads,
       unsatisfied: questionCoverage?.status === "satisfied" ? [] : questionCoverage?.unsatisfiedObligations ?? questionFacts.map((entry) => factLabel(entry.fact)),
+      candidateGaps: (questionCoverage?.candidateGaps ?? []).flatMap((gap) => {
+        const fact = question.obligations[gap.obligationIndex]?.facts[gap.factIndex];
+        return fact ? [{ ...gap, fact: factLabel(fact) }] : [];
+      }),
+      suggestedNextActions: questionCoverage?.suggestedNextActions ?? [],
       nextReads: questionCoverage?.status === "satisfied" ? [] : nextReads,
     };
   });
@@ -148,7 +182,7 @@ export function deriveBriefReport(run: BriefRun, evidence: readonly EvidenceAnch
     return {
       repo: candidate.repo,
       url: candidate.url,
-      filesRead: repoObservations.filter((observation) => observation.readStatus === "complete" || observation.readStatus === "partial").length,
+      filesRead: fileReads.get(candidate.repo.toLowerCase())?.size ?? 0,
       unavailable: repoObservations.filter((observation) => observation.readStatus === "unavailable" || observation.readStatus === "failed").length,
       supported: assessments.filter((assessment) => assessment.subject.repo === candidate.repo && assessment.status === "supported" && assessment.assessorOrigin === "engine").length,
       state: run.candidateStates?.find((state) => state.repo === candidate.repo)?.state ?? "uninspected",
@@ -157,11 +191,13 @@ export function deriveBriefReport(run: BriefRun, evidence: readonly EvidenceAnch
 
   const searched = probes.map((probe): SearchRow => {
     const outcome = outcomes.find((item) => item.probeId === probe.id);
+    const classification = outcome?.resultClass ?? outcome?.failureKind;
     return {
       questions: probe.questionIds.map((id) => brief.questions.find((question) => question.id === id)?.statement ?? id).join("; "),
       query: probe.providerQuery,
       endpoint: typeof probe.providerArgs.endpoint === "string" ? probe.providerArgs.endpoint : "unknown",
-      outcome: outcome ? `${outcome.status}${outcome.resultClass ? ` (${outcome.resultClass})` : ""}` : "not attempted",
+      outcome: outcome ? `${outcome.status}${classification ? ` (${classification})` : ""}` : "not attempted",
+      ...(outcome?.basis ? { basis: outcome.basis.slice(0, MAX_SEARCH_BASIS_LENGTH).replace(/[\p{Cc}\p{Cf}]/gu, " ").trim() } : {}),
       results: outcome?.resultIds.length ?? 0,
     };
   });
@@ -186,6 +222,7 @@ export function deriveBriefReport(run: BriefRun, evidence: readonly EvidenceAnch
     questions,
     candidates,
     searched,
+    reads,
     ...(ledger ? { budget: {
       queries: [ledger.consumed.queryUnits, ledger.limits.queryUnits],
       reads: [ledger.consumed.fileReads, ledger.limits.fileReads],
@@ -229,6 +266,8 @@ function dedupeFindings(findings: SupportedFinding[]): SupportedFinding[] {
 const cell = (value: string) => value.replace(/\|/g, "\\|").replace(/\n/g, " ");
 const code = (value: string) => `\`${value.replace(/`/g, "'")}\``;
 
+const receiptText = (value: string) => value.replace(/[&<>\\|\[\]`*_~!]/g, (character) => `&#${character.charCodeAt(0)};`);
+
 function statusBanner(report: BriefReport): string {
   if (report.status === "complete") return "";
   if (report.status === "needs_input") {
@@ -250,6 +289,11 @@ function questionSection(question: QuestionReport): string {
   if (question.supported.length) lines.push("- Supported:", ...question.supported.map((item) => `  ${findingLine(item)}`));
   if (question.leads.length) lines.push("- Leads (not proof):", ...question.leads.map((lead) => `  - ${lead.repo} ${code(lead.path)} — ${lead.fact}: ${lead.why}`));
   if (question.unsatisfied.length) lines.push(`- Unsatisfied facts: ${question.unsatisfied.join("; ")}`);
+  if (question.candidateGaps.length) {
+    lines.push("- Missing facts by candidate:", ...question.candidateGaps.map((gap) =>
+      `  - ${gap.repo} · obligation ${gap.obligationIndex + 1}, fact ${gap.factIndex + 1}: ${gap.fact}`));
+  }
+  if (question.suggestedNextActions.length) lines.push("- Follow-up:", ...question.suggestedNextActions.map((action) => `  - ${action}`));
   if (question.nextReads.length) lines.push("- Next reads (unopened search hits):", ...question.nextReads.map((id) => `  - ${code(id)}`));
   if (!question.supported.length && !question.leads.length && question.status === "not_attempted") lines.push("- Nothing was searched or read for this question.");
   return lines.join("\n");
@@ -263,8 +307,8 @@ function budgetSection(report: BriefReport): string {
 }
 
 function searchedSection(report: BriefReport): string {
-  const rows = report.searched.map((row) => `| ${cell(row.questions)} | ${code(cell(row.query))} | ${row.endpoint} | ${row.outcome} | ${row.results} |`);
-  return `## What was searched\n\n| Question | Compiled query | Endpoint | Outcome | Results |\n|---|---|---|---|---:|\n${rows.join("\n") || "| _none_ | - | - | not attempted | 0 |"}\n`;
+  const rows = report.searched.map((row) => `| ${cell(row.questions)} | ${code(cell(row.query))} | ${row.endpoint} | ${row.outcome} | ${row.results} | ${row.basis ? receiptText(row.basis) : "-"} |`);
+  return `## What was searched\n\n| Question | Compiled query | Endpoint | Outcome | Results | Basis |\n|---|---|---|---|---:|---|\n${rows.join("\n") || "| _none_ | - | - | not attempted | 0 | - |"}\n`;
 }
 
 function candidatesSection(report: BriefReport): string {
@@ -320,6 +364,8 @@ ${report.goal}
 - **${report.status}**${reasons}
 - Questions satisfied: ${satisfied}/${report.questions.length}; supported findings: ${supportedCount}
 - Candidates discovered: ${report.candidates.length}; read: ${read}
+- Unique repository files read: ${report.reads.files} (direct seed: ${report.reads.byOrigin.direct_seed}, search lead: ${report.reads.byOrigin.search_lead}, other/unknown: ${report.reads.byOrigin.other})
+- Proposals read: ${report.reads.proposals}; failed or unavailable reads: ${report.reads.failedOrUnavailable}
 ${coverageNote(report)}
 ## Summary
 

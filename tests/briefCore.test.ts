@@ -62,12 +62,34 @@ describe("brief adapter and compiler", () => {
       "mypy filename:.pre-commit-config.yaml",
       "diff-cover path:.github/workflows",
     ]));
-    expect(github.probes.some((probe) => probe.rationale.includes("broader unqualified alternative"))).toBe(true);
+    expect(github.probes.some((probe) => probe.rationale.includes("broader unqualified alternative"))).toBe(false);
 
     const degraded = compileProbes(brief, new MockEvidenceProvider().searchCapabilities(), ledger(8), { allowDegraded: true });
     expect(degraded.probes).toHaveLength(3);
     expect(degraded.probes.find((probe) => probe.questionIds.includes("q_ruff"))?.rationale).toContain("Intended scope: filename:.pre-commit-config.yaml");
     expect(degraded.failures.some((failure) => failure.degraded && failure.reason.includes("actual scope"))).toBe(true);
+  });
+
+  it("gives each required question a compilable probe before additional work", () => {
+    const question = (id: string, facts: ResearchBrief["questions"][number]["obligations"][number]["facts"]) => ({
+      id, statement: id, intentHints: ["implementation_behavior" as const], required: true,
+      answerScope: "One source-backed example", obligations: [{ facts, combine: "all" as const, scope: "same_repository" as const }],
+    });
+    const brief = draftBriefFromGoal("Find two distinct public implementations", {
+      questions: [
+        question("first", [{ kind: "quotation", signals: ["firstAnchor", "extraAnchor"] }]),
+        question("second", [
+          { kind: "quotation", path: "src/invalid?.ts", signals: ["invalidAnchor"] },
+          { kind: "quotation", signals: ["fallbackAnchor"] },
+        ]),
+      ],
+    });
+    const caps = new GitHubEvidenceProvider({ token: "fixture" }).searchCapabilities();
+    const result = compileProbes(brief, caps, ledger(2));
+    expect(result.probes.map(({ providerQuery }) => providerQuery)).toEqual(["firstAnchor", "fallbackAnchor"]);
+    expect(result.failures).toEqual(expect.arrayContaining([
+      expect.objectContaining({ questionId: "second", qualifier: "unsupported_qualifier_value" }),
+    ]));
   });
 
   it("keeps late historical anchors and splits obvious subtopics", () => {

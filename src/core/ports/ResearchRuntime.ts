@@ -108,6 +108,38 @@ export interface EvidenceOptions {
 export interface FindQuotaHooks {
   onDeadline?: (deadlineAt: number) => void;
   quotaSnapshot?: () => QuotaSnapshot | undefined;
+  quotaNow?: () => number;
+  registerBlockedCodeSearch?: (callback: () => Promise<void>) => () => void;
+}
+
+/** A quota reservation refused before a provider request was sent. */
+export class LocalQuotaRefusal extends ResearchError {
+  readonly resetsAt?: number;
+  readonly retryAfterMs?: number;
+
+  constructor(message: string, options: {
+    resetsAt?: number;
+    retryAfterMs?: number;
+    recoverable?: boolean;
+    suggestedAction?: string;
+  } = {}) {
+    super("rate_limited", message, options);
+    this.name = "LocalQuotaRefusal";
+    this.resetsAt = boundedQuotaTime(options.resetsAt);
+    this.retryAfterMs = boundedQuotaTime(options.retryAfterMs);
+  }
+
+  override toJSON() {
+    return {
+      ...super.toJSON(),
+      ...(this.resetsAt !== undefined ? { resetsAt: this.resetsAt } : {}),
+      ...(this.retryAfterMs !== undefined ? { retryAfterMs: this.retryAfterMs } : {}),
+    };
+  }
+}
+
+function boundedQuotaTime(value: number | undefined): number | undefined {
+  return value !== undefined && value >= 0 && value <= Number.MAX_SAFE_INTEGER ? value : undefined;
 }
 
 export interface ResearchRuntime {

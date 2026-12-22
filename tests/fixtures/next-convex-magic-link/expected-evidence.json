@@ -35,6 +35,10 @@
         "endpoint": "codeSearch",
         "query": "Next.js"
       },
+      "codeScope": {
+        "text": "Next.js",
+        "qualifiers": []
+      },
       "expectedSourceKinds": [
         "repository_file",
         "repository_metadata"
@@ -60,6 +64,10 @@
       "providerArgs": {
         "endpoint": "codeSearch",
         "query": "Next"
+      },
+      "codeScope": {
+        "text": "Next",
+        "qualifiers": []
       },
       "expectedSourceKinds": [
         "repository_file",
@@ -87,6 +95,10 @@
         "endpoint": "codeSearch",
         "query": "Convex"
       },
+      "codeScope": {
+        "text": "Convex",
+        "qualifiers": []
+      },
       "expectedSourceKinds": [
         "repository_file",
         "repository_metadata"
@@ -113,6 +125,10 @@
         "endpoint": "codeSearch",
         "query": "Resend"
       },
+      "codeScope": {
+        "text": "Resend",
+        "qualifiers": []
+      },
       "expectedSourceKinds": [
         "repository_file",
         "repository_metadata"
@@ -129,7 +145,7 @@
       "probeId": "p-q1-v-next-js-q1-1",
       "status": "succeeded",
       "resultClass": "relevant_leads",
-      "basis": "Provider returned 8 result(s).",
+      "basis": "Provider returned 8 lead(s).",
       "resultIds": [
         "headcodecms/headcodecms:package.json",
         "headcodecms/headcodecms:convex/auth.ts",
@@ -149,7 +165,7 @@
       "probeId": "p-q1-v-next-q1-2",
       "status": "succeeded",
       "resultClass": "relevant_leads",
-      "basis": "Provider returned 8 result(s).",
+      "basis": "Provider returned 8 lead(s).",
       "resultIds": [
         "headcodecms/headcodecms:package.json",
         "headcodecms/headcodecms:convex/auth.ts",
@@ -169,7 +185,7 @@
       "probeId": "p-q1-v-convex-q1-3",
       "status": "succeeded",
       "resultClass": "relevant_leads",
-      "basis": "Provider returned 8 result(s).",
+      "basis": "Provider returned 8 lead(s).",
       "resultIds": [
         "headcodecms/headcodecms:package.json",
         "headcodecms/headcodecms:convex/auth.ts",
@@ -189,7 +205,7 @@
       "probeId": "p-q1-v-resend-q1-4",
       "status": "succeeded",
       "resultClass": "relevant_leads",
-      "basis": "Provider returned 8 result(s).",
+      "basis": "Provider returned 8 lead(s).",
       "resultIds": [
         "headcodecms/headcodecms:package.json",
         "headcodecms/headcodecms:convex/auth.ts",
@@ -259,6 +275,7 @@
       "retrievalMethod": "getFile",
       "readStatus": "complete",
       "origin": "synthetic",
+      "readOrigin": "search_lead",
       "anchor": {
         "id": "ev_headcodecms_headcodecms_4",
         "provider": "mock",
@@ -293,6 +310,7 @@
       "retrievalMethod": "getFile",
       "readStatus": "complete",
       "origin": "synthetic",
+      "readOrigin": "search_lead",
       "anchor": {
         "id": "ev_headcodecms_headcodecms_7",
         "provider": "mock",
@@ -327,6 +345,7 @@
       "retrievalMethod": "getFile",
       "readStatus": "complete",
       "origin": "synthetic",
+      "readOrigin": "search_lead",
       "anchor": {
         "id": "ev_headcodecms_headcodecms_9",
         "provider": "mock",
@@ -361,6 +380,7 @@
       "retrievalMethod": "getFile",
       "readStatus": "complete",
       "origin": "synthetic",
+      "readOrigin": "search_lead",
       "anchor": {
         "id": "ev_headcodecms_headcodecms_10",
         "provider": "mock",
@@ -395,6 +415,7 @@
       "retrievalMethod": "getFile",
       "readStatus": "complete",
       "origin": "synthetic",
+      "readOrigin": "search_lead",
       "anchor": {
         "id": "ev_justinwlin_convex-magic-link-authentication_6",
         "provider": "mock",

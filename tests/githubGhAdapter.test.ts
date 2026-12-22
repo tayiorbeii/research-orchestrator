@@ -4,6 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect } from "effect";
 import { describe, expect, it, vi } from "vitest";
+import { codeSearchFailureReceipt, searchReceipt } from "../src/core/ports/searchCodeReceipt.js";
+import { compileProbes } from "../src/core/brief/compileProbes.js";
+import { draftBriefFromGoal } from "../src/core/brief/draftBriefFromGoal.js";
+import { DEFAULT_BUDGET_LEDGER_LIMITS } from "../src/schemas/searchProbeV2.js";
 import { GitHubEvidenceProvider } from "../src/adapters/GitHubEvidenceProvider.js";
 import {
   createGhRunner,
@@ -214,7 +218,7 @@ describe("provider auth, search, cache, and quota", () => {
 
   it("passes through global and qualified probes, normalizes fragments, and accounts for each request", async () => {
     const response = (repositories: string[]) => json({
-      total_count: 31,
+      total_count: 31, incomplete_results: false,
       items: repositories.map((full_name) => ({
         repository: { full_name }, path: "src/file.ts",
         text_matches: [
@@ -267,16 +271,24 @@ describe("provider auth, search, cache, and quota", () => {
   it("reuses fresh public search records and revalidates an expired entry on exit-1 304", async () => {
     const { cache, entries } = makeCache();
     const { runner, run } = fixture(json({
+      total_count: 1, incomplete_results: false,
       items: [{ repository: { full_name: REPO, private: false }, path: "src/index.ts" }],
     }, { Etag: 'W/"sample-validator"' }), NOT_MODIFIED);
     const { quota, reserve, updateFromHeaders } = makeQuota();
     let now = 0;
     const provider = new GhGitHubEvidenceProvider({ runner, cache, quota, now: () => new Date(now) });
-    expect(await provider.searchCode([probe("first", "needle")])).toMatchObject([{ probeId: "first" }]);
-    expect(await provider.searchCode([probe("second", "needle")])).toMatchObject([{ probeId: "second" }]);
+    const live = await provider.searchCode([probe("first", "needle")]);
+    expect(live).toMatchObject([{ probeId: "first" }]);
+    expect(searchReceipt(live, "first")).toMatchObject({ httpStatus: 200, requestCount: 1, complete: true });
+    const fresh = await provider.searchCode([probe("second", "needle")]);
+    expect(fresh).toMatchObject([{ probeId: "second" }]);
+    expect(searchReceipt(fresh, "second")).toMatchObject({ sourceHttpStatus: 200, cache: "fresh", requestCount: 0, complete: true });
+    expect(searchReceipt(fresh, "second")).not.toHaveProperty("httpStatus");
     expect(run).toHaveBeenCalledTimes(1);
     now = 300_001;
-    expect(await provider.searchCode([probe("third", "needle")])).toMatchObject([{ probeId: "third", path: "src/index.ts" }]);
+    const revalidated = await provider.searchCode([probe("third", "needle")]);
+    expect(revalidated).toMatchObject([{ probeId: "third", path: "src/index.ts" }]);
+    expect(searchReceipt(revalidated, "third")).toMatchObject({ httpStatus: 304, sourceHttpStatus: 200, cache: "revalidated", requestCount: 1, complete: true });
     expect(run.mock.calls[1]?.[0]).toContain('If-None-Match: W/"sample-validator"');
     expect(reserve).toHaveBeenCalledTimes(2);
     expect(updateFromHeaders).toHaveBeenCalledWith(expect.objectContaining({ resource: "code_search", remaining: 19 }));
@@ -359,9 +371,10 @@ describe("provider auth, search, cache, and quota", () => {
 
       const { runner } = fixture(
         // 1. Private search hit: must never reach SQLite
-        json({ items: [{ repository: { full_name: "private/repo", private: true }, path: "secret.ts" }] }),
+        json({ total_count: 1, incomplete_results: false, items: [{ repository: { full_name: "private/repo", private: true }, path: "secret.ts" }] }),
         // 2. Public qualified search hit echoing secret phrase in fragment & ETag
         json({
+          total_count: 1, incomplete_results: false,
           items: [{
             repository: { full_name: REPO, private: false }, path: "src/index.ts",
             text_matches: [{ property: "content", fragment: `contains ${secretPhrase}` }],
@@ -371,6 +384,7 @@ describe("provider auth, search, cache, and quota", () => {
         { ...NOT_MODIFIED, stdout: Buffer.from(`HTTP/2.0 304 Not Modified\r\nEtag: ${etag}\r\n\r\n`) },
         // 4..12. Remaining 9 uncached headerless code searches succeed (1+9=10 in window); next blocks
         ...Array.from({ length: 10 }, (_, idx) => json({
+          total_count: 1, incomplete_results: false,
           items: [{ repository: { full_name: REPO, private: false }, path: `src/f${idx}.ts` }],
         })),
       );
@@ -1202,7 +1216,7 @@ describe("pull request GraphQL and REST routes", () => {
 
     const { cache } = makeCache();
     const searchFixture = fixture(
-      json({ items: [{ repository: { full_name: REPO, private: false, visibility: "public" }, path: "src/index.ts" }] }),
+      json({ total_count: 1, incomplete_results: false, items: [{ repository: { full_name: REPO, private: false, visibility: "public" }, path: "src/index.ts" }] }),
     );
     let now = 0;
     const inner = new GhGitHubEvidenceProvider({ runner: searchFixture.runner, cache, metadataTtlMs: 0, now: () => new Date(now) });
@@ -1243,4 +1257,142 @@ it("provides a gh-backed EvidenceProvider through an Effect layer", async () => 
     supportedQualifiers: { codeSearch: ["language", "path", "filename", "extension", "repo", "org"], repoSearch: ["language", "org"] },
     codeSearch: true, repoSearch: true, issues: true, batch: { codeSearch: false, repoSearch: false },
   });
+});
+
+describe("compiled code-search wire parity", () => {
+  it.each([
+    ["README.md", "DemoSignal filename:README.md"],
+    [".github/workflows/ci.yml", "DemoSignal path:.github/workflows filename:ci.yml"],
+    ["packages/tool/src/index.ts", "DemoSignal path:packages/tool/src filename:index.ts"],
+    ["code + docs/core  tools/C#.ts", 'DemoSignal path:"code + docs/core  tools" filename:C#.ts'],
+  ])("uses legacy qualifiers and case-sensitive exact matching for %s", async (exactPath, query) => {
+    const brief = draftBriefFromGoal("Find DemoSignal", { questions: [{
+      id: "q1", statement: "Locate DemoSignal", intentHints: ["implementation_behavior"], required: true,
+      answerScope: "The exact source file", obligations: [{ combine: "all", scope: "same_repository",
+        facts: [{ kind: "quotation", signals: ["DemoSignal"], path: exactPath }] }],
+    }] });
+    const items = [exactPath, `elsewhere/${exactPath}`, `${exactPath}.bak`, exactPath.toUpperCase(),
+      exactPath.split("/").at(-1) === exactPath ? "src/README.md" : exactPath.split("/").at(-1)!]
+      .map((path) => ({ path, repository: { full_name: REPO, private: false } }));
+    const body = { items, total_count: items.length, incomplete_results: false };
+    const gh = fixture(json(body));
+    const rest = vi.fn(async (_input: RequestInfo | URL) => Response.json(body));
+    const providers = [new GhGitHubEvidenceProvider({ runner: gh.runner }), new GitHubEvidenceProvider({ token: "fixture", fetchImpl: rest })];
+    for (const provider of providers) {
+      const { probes } = compileProbes(brief, provider.searchCapabilities(), {
+        limits: { ...DEFAULT_BUDGET_LEDGER_LIMITS, queryUnits: 1 }, cancelled: false,
+        consumed: { queryUnits: 0, rpcCount: 0, reconnaissanceReads: 0, fileReads: 0, fileReadsByRepo: {}, refinementRounds: 0, refinementProbes: 0 },
+      });
+      const compiled = probes[0]!;
+      expect(compiled.providerQuery).toBe(query);
+      const hits = await provider.searchCode([{ ...probe(compiled.id, compiled.providerQuery), codeScope: compiled.codeScope }]);
+      expect(hits.map(({ path }) => path)).toEqual([exactPath]);
+      expect(searchReceipt(hits, compiled.id)).toEqual({
+        httpStatus: 200, requestCount: 1, complete: true, publicLeadCount: 1, rawCount: items.length, totalCount: items.length,
+      });
+    }
+    expect(gh.run.mock.calls[0]?.[0]).toContain(`q=${query}`);
+    expect(new URL(String(rest.mock.calls[0]?.[0])).searchParams.get("q")).toBe(query);
+  });
+
+  it.each([
+    [{ items: [], total_count: 0, incomplete_results: false }, { complete: true, rawCount: 0, totalCount: 0 }],
+    [{ items: [], total_count: 0, incomplete_results: true }, { complete: false, rawCount: 0, totalCount: 0 }],
+    [{ items: [{ path: "sub/README.md", repository: { full_name: REPO, private: false } }], total_count: 1, incomplete_results: false },
+      { complete: true, exactMismatch: true, rawCount: 1, totalCount: 1 }],
+    [{ items: [{ path: "README.md", repository: { full_name: "unverified/repository" } }], total_count: 1, incomplete_results: false },
+      { complete: true, visibilityLimited: true }],
+  ])("classifies empty wire results consistently (%j)", async (body, expected) => {
+    const scoped: SearchProbe = {
+      ...probe("scoped", "DemoSignal filename:README.md"),
+      codeScope: { text: "DemoSignal", qualifiers: [{ name: "filename", value: "README.md" }], exactPath: "README.md" },
+    };
+    for (const provider of [
+      new GhGitHubEvidenceProvider({ runner: fixture(json(body)).runner }),
+      new GitHubEvidenceProvider({ fetchImpl: async () => Response.json(body), token: "fixture" }),
+    ]) {
+      const hits = await provider.searchCode([scoped]);
+      expect(hits).toEqual([]);
+      expect(searchReceipt(hits, scoped.id)).toEqual({ ...expected, requestCount: 1, httpStatus: 200, publicLeadCount: 0 });
+    }
+  });
+
+  it("omits a global count that includes unseen matches in both adapters", async () => {
+    const body = { total_count: 15, incomplete_results: false,
+      items: [{ path: "README.md", repository: { full_name: REPO, private: false } }],
+    };
+    const input = probe("unseen", "DemoSignal");
+    for (const provider of [
+      new GhGitHubEvidenceProvider({ runner: fixture(json(body)).runner }),
+      new GitHubEvidenceProvider({ fetchImpl: async () => Response.json(body), token: "fixture" }),
+    ]) {
+      const hits = await provider.searchCode([input]);
+      expect(hits).toHaveLength(1);
+      expect(searchReceipt(hits, input.id)).toEqual({
+        httpStatus: 200, requestCount: 1, complete: false, rawCount: 1, publicLeadCount: 1,
+      });
+    }
+  });
+
+  it.each([
+    { items: [] },
+    { items: [], total_count: -1, incomplete_results: false },
+    { items: [], total_count: 0.5, incomplete_results: false },
+    { items: [], total_count: 0, incomplete_results: "false" },
+    { items: [{ path: "README.md", repository: { full_name: REPO, private: false } }], total_count: 0, incomplete_results: false },
+    { items: [{ path: "README.md" }], total_count: 1, incomplete_results: false },
+  ])("rejects malformed 200 envelopes without caching them (%j)", async (body) => {
+    const { cache, entries } = makeCache();
+    for (const provider of [
+      new GhGitHubEvidenceProvider({ runner: fixture(json(body)).runner, cache }),
+      new GitHubEvidenceProvider({ fetchImpl: async () => Response.json(body), token: "fixture" }),
+    ]) {
+      const error = await provider.searchCode([probe("malformed", "DemoSignal")]).catch((error: unknown) => error);
+      expect(error).toMatchObject({ name: "MalformedCodeSearchResponse", code: "incomplete_results" });
+      expect(codeSearchFailureReceipt(error)).toEqual({ httpStatus: 200, requestCount: 1 });
+    }
+    expect(entries.size).toBe(0);
+  });
+
+  it.each([
+    [[], 0],
+    [[{ repo: REPO, path: "src/index.ts", visibility: "public" }], 1],
+  ])("keeps legacy cached rows and 304 reuse without claiming completeness (%j)", async (rows, count) => {
+    const { cache, entries } = makeCache();
+    const accept = "application/vnd.github.text-match+json";
+    const key = createHash("sha256").update(JSON.stringify(["github-gh-search-v1", "github.com", "search/code", "DemoSignal", 30, accept])).digest("hex");
+    entries.set(key, { value: rows, expiresAt: 100, validators: { etag: '"legacy-tag"' } });
+    let now = 10;
+    const gh = fixture(NOT_MODIFIED);
+    const provider = new GhGitHubEvidenceProvider({ runner: gh.runner, cache, now: () => new Date(now) });
+    const fresh = await provider.searchCode([probe("fresh", "DemoSignal")]);
+    expect(fresh).toHaveLength(count);
+    expect(searchReceipt(fresh, "fresh")).toEqual({ requestCount: 0, cache: "fresh", publicLeadCount: count });
+    now = 100;
+    const validated = await provider.searchCode([probe("validated", "DemoSignal")]);
+    expect(validated).toHaveLength(count);
+    expect(searchReceipt(validated, "validated")).toEqual({ requestCount: 1, cache: "revalidated", httpStatus: 304, publicLeadCount: count });
+  });
+});
+
+it.each([
+  [403, "API rate limit exceeded.", { "X-RateLimit-Reset": "120" }, { resetsAt: 120_000 }],
+  [403, "API rate limit exceeded.", {}, { retryAfterMs: 60_000 }],
+  [403, "Secondary rate limit.", { "Retry-After": "3" }, { retryAfterMs: 3_000 }],
+  [429, "Too many requests.", { "Retry-After": "Thu, 01 Jan 1970 00:00:05 GMT" }, { retryAfterMs: 4_000 }],
+] as const)("records safe wire quota metadata for HTTP %i (%s)", async (status, message, headers, expected) => {
+  const gh = fixture(json({ message, detail: "untrusted detail" }, headers, `${status} Limited`, 1));
+  const now = () => new Date(1_000);
+  const fetchImpl = async () => Response.json({ message, detail: "untrusted detail" }, { status, headers });
+  const ghQuota = makeQuota();
+  const restQuota = makeQuota();
+  for (const [provider, update] of [
+    [new GhGitHubEvidenceProvider({ runner: gh.runner, quota: ghQuota.quota, now }), ghQuota.updateFromHeaders],
+    [new GitHubEvidenceProvider({ token: "fixture", fetchImpl, quota: restQuota.quota, now }), restQuota.updateFromHeaders],
+  ] as const) {
+    const error = await provider.searchCode([probe("limited", "DemoSignal")]).catch((error: unknown) => error);
+    expect(error).toMatchObject({ code: "rate_limited" });
+    expect(codeSearchFailureReceipt(error)).toEqual({ httpStatus: status, requestCount: 1, ...expected });
+    expect(update).toHaveBeenCalledWith(expect.objectContaining({ resource: "code_search", ...expected }));
+  }
 });

@@ -1,3 +1,4 @@
+import { attachSearchReceipts } from "../src/core/ports/searchCodeReceipt.js";
 import { describe, expect, it, vi } from "vitest";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -312,13 +313,53 @@ describe("executeBrief", () => {
 
   it("preserves an empty scoped probe and performs only one linked refinement", async () => {
     const provider = new MockEvidenceProvider();
-    const search = vi.spyOn(provider, "searchCode").mockResolvedValueOnce([]).mockResolvedValueOnce([{ repo: "owner/repo", path: "README.md", probeId: "p1" }]);
-    const scoped = { ...probe, providerQuery: "@convex-dev/auth language:typescript", providerArgs: { query: "@convex-dev/auth language:typescript" } };
+    const search = vi.spyOn(provider, "searchCode")
+      .mockResolvedValueOnce(attachSearchReceipts([], new Map([[probe.id, {
+        requestCount: 1, httpStatus: 200, complete: true, rawCount: 0, totalCount: 0, publicLeadCount: 0,
+      }]])))
+      .mockResolvedValueOnce([{ repo: "owner/repo", path: "README.md", probeId: "p1" }]);
+    const scoped: SearchProbeV2 = {
+      ...probe, providerQuery: "@convex-dev/auth language:typescript repo:owner/repo",
+      providerArgs: { query: "@convex-dev/auth language:typescript repo:owner/repo", language: "typescript", repo: "owner/repo" },
+      codeScope: { text: "@convex-dev/auth", qualifiers: [{ name: "language", value: "typescript" }, { name: "repo", value: "owner/repo" }] },
+    };
     const run = await executeBrief(baseBrief, { provider, validateBrief: fakeValidation, compileProbes: () => ({ probes: [scoped], failures: [], ledger: { limits: budgets, consumed: { queryUnits: 0, rpcCount: 0, reconnaissanceReads: 0, fileReads: 0, fileReadsByRepo: {}, refinementRounds: 0, refinementProbes: 0 }, cancelled: false } }) });
     expect(search).toHaveBeenCalledTimes(2);
     expect(run.compiledProbes?.map((item) => item.id)).toEqual([scoped.id, `${scoped.id}-refine-1`]);
-    expect(run.compiledProbes?.[1]).toMatchObject({ refinementReason: "empty_scoped_result", predecessorProbeIds: [scoped.id] });
+    expect(run.compiledProbes?.[1]).toMatchObject({ providerQuery: "@convex-dev/auth repo:owner/repo", refinementReason: "empty_scoped_result", predecessorProbeIds: [scoped.id] });
+    expect(run.compiledProbes?.[1]?.providerArgs).not.toHaveProperty("language");
     expect(run.probeOutcomes?.map((item) => item.probeId)).toEqual([scoped.id, `${scoped.id}-refine-1`]);
+  });
+
+  it.each([true, false])("relaxes a confirmed empty exact file only with a fixed repository (%s)", async (repoScoped) => {
+    const provider = new MockEvidenceProvider();
+    const search = vi.spyOn(provider, "searchCode")
+      .mockResolvedValueOnce(attachSearchReceipts([], new Map([[probe.id, {
+        requestCount: 1, complete: true, rawCount: 0, publicLeadCount: 0,
+      }]]))).mockResolvedValue([]);
+    const scoped: SearchProbeV2 = {
+      ...probe, providerQuery: "@convex-dev/auth path:lib filename:package.json" + (repoScoped ? " repo:owner/repo" : ""),
+      providerArgs: { endpoint: "codeSearch", path: "lib", filename: "package.json", ...(repoScoped ? { repo: "owner/repo" } : {}) },
+      codeScope: { text: "@convex-dev/auth", exactPath: "lib/package.json", qualifiers: [
+        { name: "path", value: "lib" }, { name: "filename", value: "package.json" },
+        ...(repoScoped ? [{ name: "repo" as const, value: "owner/repo" }] : []),
+      ] },
+    };
+    const run = await executeBrief(baseBrief, { provider, validateBrief: fakeValidation,
+      compileProbes: (brief, capabilities, ledger) => ({ ...fakeCompile(brief, capabilities, ledger), probes: [scoped] }),
+    });
+    expect(search).toHaveBeenCalledTimes(repoScoped ? 2 : 1);
+    expect(run.compiledProbes).toHaveLength(repoScoped ? 2 : 1);
+    if (repoScoped) {
+      const refined = run.compiledProbes?.[1];
+      expect(refined).toMatchObject({
+        providerQuery: "@convex-dev/auth repo:owner/repo", predecessorProbeIds: [scoped.id],
+        providerArgs: { endpoint: "codeSearch", query: "@convex-dev/auth repo:owner/repo", repo: "owner/repo" },
+      });
+      expect(refined?.codeScope).not.toHaveProperty("exactPath");
+      expect(refined?.providerArgs).not.toHaveProperty("path");
+      expect(refined?.providerArgs).not.toHaveProperty("filename");
+    }
   });
 
   it("never semantically rewrites a failed transport query", async () => {
@@ -339,6 +380,41 @@ describe("executeBrief", () => {
     expect(search).not.toHaveBeenCalled();
     expect(resumed.parentRunId).toBe(original.id);
     expect(resumed.probeOutcomes?.filter((item) => item.probeId === "p1")).toHaveLength(1);
+  });
+
+  it.each([true, false])("retains discovery provenance on a fresh resume read (stored origin %s)", async (storedOrigin) => {
+    const repo = "headcodecms/headcodecms";
+    const brief = { ...baseBrief, seeds: [] };
+    const options = { deterministic: true, validateBrief: fakeValidation, compileProbes: fakeCompile };
+    const initial = new MockEvidenceProvider();
+    vi.spyOn(initial, "searchCode").mockResolvedValue([{ repo, path: "package.json", probeId: probe.id }]);
+    const original = await executeBrief(brief, { ...options, provider: initial });
+    expect(original.observations).toContainEqual(expect.objectContaining({ repo, path: "package.json", readOrigin: "search_lead" }));
+    const restored = structuredClone(original);
+    if (!storedOrigin) for (const observation of restored.observations) delete observation.readOrigin;
+    const provider = new MockEvidenceProvider();
+    const search = vi.spyOn(provider, "searchCode");
+    const read = vi.spyOn(provider, "getFile");
+    const resumed = await executeBrief(brief, { ...options, provider, resumeLedger: restored.budgetLedger, resumeRun: restored });
+    expect(search).not.toHaveBeenCalled();
+    expect(read).toHaveBeenCalledWith(expect.objectContaining({ repo, path: "package.json" }));
+    expect(resumed.observations).toContainEqual(expect.objectContaining({ repo, path: "package.json", readOrigin: "search_lead" }));
+  });
+
+  it("attributes a declaration first read on resume to its accepted discovery probe", async () => {
+    const repo = "headcodecms/headcodecms";
+    const options = { deterministic: true, validateBrief: fakeValidation, compileProbes: fakeCompile };
+    const initial = new MockEvidenceProvider();
+    vi.spyOn(initial, "searchCode").mockResolvedValue([{ repo, path: "src/example.ts", probeId: probe.id }]);
+    const brief = { ...baseBrief, seeds: [] };
+    const original = await executeBrief({ ...brief, budgets: { ...budgets, fileReads: 0 } }, { ...options, provider: initial });
+    expect(original.probeOutcomes?.[0]?.resultIds).toEqual([`${repo}:src/example.ts`]);
+    expect(original.observations.some(({ path, readOrigin }) => path === "package.json" && readOrigin)).toBe(false);
+    const provider = new MockEvidenceProvider();
+    const search = vi.spyOn(provider, "searchCode");
+    const resumed = await executeBrief(brief, { ...options, provider, resumeLedger: original.budgetLedger, resumeRun: original });
+    expect(search).not.toHaveBeenCalled();
+    expect(resumed.observations).toContainEqual(expect.objectContaining({ repo, path: "package.json", readOrigin: "search_lead", readStatus: "complete" }));
   });
 
   it("does not reuse prior support when the resolved SHA changes during resume", async () => {
@@ -424,7 +500,7 @@ describe("executeBrief", () => {
       expect(degraded).toHaveLength(1);
       expect(degraded[0]).toContain(`Probe ${probeIds[0]}`);
       expect(degraded[0]).toContain("ran");
-      expect(degraded[0]).toContain("intended scope path:src/core/guard.rs");
+      expect(degraded[0]).toContain("intended scope path:src/core filename:guard.rs");
       expect(degraded[0]).toContain('actual scope: none (unqualified query "pub fn never_worse")');
       expect(degraded[0]).not.toContain("actual scope pub fn");
     });
@@ -435,9 +511,9 @@ describe("executeBrief", () => {
       const run = await executeBrief(guardBrief, { provider, validateBrief: fakeValidation, deterministic: true });
       const compiledProbe = run.compiledProbes![0]!;
       expect(compiledProbe.providerQuery).toBe("pub fn never_worse");
-      expect(compiledProbe.rationale).toBe('Degraded from intended qualifier path:src/core/guard.rs; actual query omits that scope. Intended scope: path:src/core/guard.rs. Actual scope: none (unqualified query "pub fn never_worse").');
+      expect(compiledProbe.rationale).toBe('Degraded from intended qualifier path:src/core filename:guard.rs; actual query omits that scope. Intended scope: path:src/core filename:guard.rs. Actual scope: none (unqualified query "pub fn never_worse").');
       const warning = run.warnings.find((item) => item.includes("degraded"))!;
-      for (const text of ["path:src/core/guard.rs", 'none (unqualified query "pub fn never_worse")']) {
+      for (const text of ["path:src/core filename:guard.rs", 'none (unqualified query "pub fn never_worse")']) {
         expect(compiledProbe.rationale).toContain(text);
         expect(warning).toContain(text);
       }
@@ -450,7 +526,7 @@ describe("executeBrief", () => {
       const compiled = compileProbes(brief, new MockEvidenceProvider().searchCapabilities(), ledger, { allowDegraded: true });
       const combined = compiled.probes.find((item) => item.rationale.includes("quotation signals together"));
       expect(combined).toBeDefined();
-      expect(combined!.rationale).toContain("Intended scope: path:src/core/guard.rs.");
+      expect(combined!.rationale).toContain("Intended scope: path:src/core filename:guard.rs.");
       expect(combined!.rationale).toContain(`Actual scope: none (unqualified query "${combined!.providerQuery}").`);
     });
 
@@ -467,7 +543,7 @@ describe("executeBrief", () => {
       expect(degraded).toHaveLength(1);
       expect(degraded[0]).not.toContain(" ran ");
       expect(degraded[0]).toContain("not attempted (query budget exhausted)");
-      expect(degraded[0]).toContain("intended scope path:src/core/guard.rs");
+      expect(degraded[0]).toContain("intended scope path:src/core filename:guard.rs");
     });
 
     it("says a resumed degraded probe was reused, not re-run", async () => {

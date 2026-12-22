@@ -1,5 +1,6 @@
 import { Schema } from "effect";
 import { Integer, JsNumber, mutableArray, mutableStruct, optional, withCrossFieldIssues } from "./schemaHelpers.js";
+import { CodeSearchScopeSchema } from "./searchProbe.js";
 import { SourceObservationKindSchema } from "./researchContracts.js";
 
 export const SearchProbePurposeSchema = Schema.Literals(["discovery", "source_location", "candidate_check"]);
@@ -11,6 +12,7 @@ export const SearchProbeV2Schema = mutableStruct({
   purpose: SearchProbePurposeSchema,
   intent: Schema.NonEmptyString,
   providerQuery: Schema.NonEmptyString,
+  codeScope: optional(CodeSearchScopeSchema),
   providerArgs: Schema.Record(Schema.String, Schema.mutableKey(Schema.Unknown)),
   expectedSourceKinds: mutableArray(SourceObservationKindSchema),
   expectedPaths: mutableArray(Schema.String),
@@ -22,17 +24,37 @@ export const SearchProbeV2Schema = mutableStruct({
 });
 export type SearchProbeV2 = Schema.Schema.Type<typeof SearchProbeV2Schema>;
 
+const BoundedCount = Integer.check(Schema.isBetween({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }));
+const HttpStatus = Integer.check(Schema.isBetween({ minimum: 100, maximum: 599 }));
+
+export const SearchCodeReceiptSchema = mutableStruct({
+  requestCount: Integer.check(Schema.isBetween({ minimum: 0, maximum: 1 })),
+  httpStatus: optional(HttpStatus),
+  sourceHttpStatus: optional(HttpStatus),
+  cache: optional(Schema.Literals(["fresh", "revalidated"])),
+  complete: optional(Schema.Boolean),
+  rawCount: optional(BoundedCount),
+  totalCount: optional(BoundedCount),
+  exactMismatch: optional(Schema.Boolean),
+  visibilityLimited: optional(Schema.Boolean),
+  publicLeadCount: optional(BoundedCount),
+  resetsAt: optional(BoundedCount),
+  retryAfterMs: optional(BoundedCount),
+});
+export type SearchCodeReceipt = Schema.Schema.Type<typeof SearchCodeReceiptSchema>;
+
 const ProbeOutcomeBaseSchema = mutableStruct({
   probeId: Schema.NonEmptyString,
   status: Schema.Literals(["not_attempted", "succeeded", "failed"]),
-  resultClass: optional(Schema.Literals(["empty", "relevant_leads", "noisy", "pagination_limit"])),
+  resultClass: optional(Schema.Literals(["empty", "relevant_leads", "noisy", "pagination_limit", "scoped_mismatch", "visibility_limited"])),
   basis: optional(Schema.String),
   errorClass: optional(Schema.String),
-  failureKind: optional(Schema.Literals(["transport_failure", "access_denied", "rate_limited", "pagination_limit"])),
+  failureKind: optional(Schema.Literals(["transport_failure", "access_denied", "rate_limited", "pagination_limit", "malformed_response"])),
   truncated: optional(Schema.Boolean),
   resultIds: mutableArray(Schema.String),
   queryUnits: Integer.check(Schema.isGreaterThanOrEqualTo(0)),
   requestCount: Integer.check(Schema.isGreaterThanOrEqualTo(0)),
+  searchReceipt: optional(SearchCodeReceiptSchema),
   durationMs: optional(JsNumber.check(Schema.isGreaterThanOrEqualTo(0))),
   reason: optional(Schema.String),
   predecessorProbeIds: mutableArray(Schema.String),

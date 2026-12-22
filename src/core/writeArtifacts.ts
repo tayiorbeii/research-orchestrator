@@ -13,6 +13,7 @@ import { downgradeAnchorsForRedactedObservations, redactArtifactContent, redactR
 import { EVIDENCE_POLICY_VERSION, isExactQuotationSupport } from "./evidencePolicy.js";
 import { deriveCoverage } from "./assessment/coverage.js";
 import { deriveBriefCoverage } from "./assessment/briefCoverage.js";
+import { projectSearchOutcome } from "./ports/searchCodeReceipt.js";
 import type { RepoVisibilityState } from "./ports/ResearchRuntime.js";
 import { deriveBriefReport, isBriefRun, renderBriefChecklistMd, renderBriefPlanMd, renderBriefResearchMd } from "./report/briefReport.js";
 
@@ -51,11 +52,14 @@ export async function writeArtifacts(
     spec: run.featureSpec, candidates: run.candidates.map((candidate) => candidate.repo),
     states: run.candidateStates ?? [], observations: run.observations ?? [], assessments: run.assessments ?? [],
   });
+  const coverage = derived?.coverage.map((item) => item.candidateGaps && visibilityFiltered.isNonPublic
+    ? { ...item, candidateGaps: item.candidateGaps.filter(({ repo }) => !visibilityFiltered.isNonPublic!(repo)) }
+    : item);
   const outcome = derived && run.schemaVersion === 2
     ? { ...derived.outcome, reasons: [...new Set([...derived.outcome.reasons, ...(run.outcome?.reasons ?? [])])] }
     : undefined;
   const receiptRun: ResearchRun = derived && run.schemaVersion === 2
-    ? { ...run, coverage: derived.coverage, outcome: outcome! } : run;
+    ? { ...run, coverage: coverage!, outcome: outcome! } : run;
   const formats = options.formats ?? [...ALL_FORMATS];
   const evidence = downgradeAnchorsForRedactedObservations(
     visibilityFiltered.evidence ?? collectRunAnchors(run),
@@ -155,7 +159,7 @@ function omitPrivateRepoContent(
   run: ResearchRun,
   evidence: EvidenceAnchor[] | undefined,
   options: Pick<WriteArtifactsOptions, "repoVisibility" | "persistPrivateEvidence">,
-): { run: ResearchRun; evidence: EvidenceAnchor[] | undefined } {
+): { run: ResearchRun; evidence: EvidenceAnchor[] | undefined; isNonPublic?: (repo: string | undefined) => boolean } {
   if (options.persistPrivateEvidence === true) {
     return { run, evidence };
   }
@@ -292,6 +296,13 @@ function omitPrivateRepoContent(
     }
     return warning;
   };
+  const probeOutcomes = run.probeOutcomes?.map((outcome) => {
+    const removed = outcome.resultIds.filter((id) => isNonPublic(id.split(":", 1)[0]));
+    if (removed.length === 0) return projectSearchOutcome(outcome, outcome.resultIds);
+    omittedAny = true;
+    const { reason: _reason, ...safe } = projectSearchOutcome(outcome, outcome.resultIds.filter((id) => !removed.includes(id)));
+    return safe;
+  });
   const sanitizedWarnings = run.warnings.map(scrubWarning);
   const warnings = omittedAny
     ? [...new Set([...sanitizedWarnings, PRIVATE_WARNING])]
@@ -301,6 +312,7 @@ function omitPrivateRepoContent(
     run: {
       ...run,
       ...(observations !== undefined ? { observations } : {}),
+      ...(probeOutcomes !== undefined ? { probeOutcomes } : {}),
       ...(assessments !== undefined ? { assessments } : {}),
       candidates,
       scoredCandidates,
@@ -309,6 +321,7 @@ function omitPrivateRepoContent(
       warnings,
     },
     evidence: filteredEvidence,
+    isNonPublic,
   };
 }
 

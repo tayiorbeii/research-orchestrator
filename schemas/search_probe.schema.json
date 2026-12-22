@@ -5,6 +5,51 @@
   "type": "object",
   "required": ["id", "kind", "query", "rationale"],
   "properties": {
+    "codeScope": {
+      "type": "object",
+      "required": [
+        "text",
+        "qualifiers"
+      ],
+      "properties": {
+        "text": {
+          "type": "string",
+          "minLength": 1
+        },
+        "qualifiers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "value"
+            ],
+            "properties": {
+              "name": {
+                "enum": [
+                  "language",
+                  "path",
+                  "filename",
+                  "extension",
+                  "repo",
+                  "org"
+                ]
+              },
+              "value": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "exactPath": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "additionalProperties": false
+    },
     "id": { "type": "string", "minLength": 1 },
     "kind": { "enum": ["high_precision", "recall", "path_targeted", "repo_search"] },
     "query": { "type": "string", "minLength": 1 },

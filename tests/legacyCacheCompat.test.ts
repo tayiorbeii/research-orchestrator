@@ -365,6 +365,22 @@ describe("legacy cache compatibility & default github mode", () => {
     expect(await readFile(v2Path, "utf8")).toBe(v2Bytes);
   }, 30_000);
 
+  it("keeps the legacy live provider usable after factory return", async () => {
+    vi.stubEnv("PATH", "");
+    vi.stubEnv("GITHUB_TOKEN", "synthetic-token");
+    vi.stubEnv("GH_TOKEN", "");
+    const request = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(JSON.stringify({
+      total_count: 0, incomplete_results: false, items: [],
+    }), { status: 200, headers: { "content-type": "application/json" } }));
+    try {
+      const provider = await resolveProvider();
+      await expect(provider.searchCode([{ id: "probe", kind: "high_precision", query: "publicFixture", rationale: "fixture" }])).resolves.toEqual([]);
+      expect(request).toHaveBeenCalledTimes(1);
+    } finally {
+      request.mockRestore();
+    }
+  });
+
   it("defaults find to github mode and fails closed when unauthenticated (never silent mock)", async () => {
     vi.stubEnv("PATH", "");
     vi.stubEnv("GITHUB_TOKEN", "");

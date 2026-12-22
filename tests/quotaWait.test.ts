@@ -2,7 +2,8 @@ import { Effect } from "effect";
 import { expect, it, vi } from "vitest";
 import { GitHubEvidenceProvider } from "../src/adapters/GitHubEvidenceProvider.js";
 import { GhApi } from "../src/adapters/github-gh/ghApi.js";
-import { reserveWithWait } from "../src/adapters/quotaWait.js";
+import { registerBlockedCodeSearch, reserveWithWait } from "../src/adapters/quotaWait.js";
+import { LocalQuotaRefusal } from "../src/core/ports/ResearchRuntime.js";
 import type { QuotaCoordinator, QuotaReservation, QuotaResource } from "../src/core/ports/QuotaCoordinator.js";
 
 function fixture(deadlineAt?: number) {
@@ -30,6 +31,77 @@ it("waits for quota and retries within the deadline", async () => {
   expect(f.tryReserveWithWait).toHaveBeenCalledTimes(2);
   expect(f.sleep).toHaveBeenCalledExactlyOnceWith(f.waitMs);
   expect(f.reserve).not.toHaveBeenCalled();
+});
+
+it("awaits the blocked-search callback before making a fresh reservation", async () => {
+  const f = fixture(1_201);
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const callback = vi.fn(async () => {
+    entered.resolve();
+    await finish.promise;
+  });
+  registerBlockedCodeSearch(f.options.deadline, callback);
+  const pending = reserveWithWait(f.quota, "code_search", 1, f.options);
+  await entered.promise;
+  expect(f.tryReserveWithWait).toHaveBeenCalledTimes(1);
+  expect(f.sleep).not.toHaveBeenCalled();
+  finish.resolve();
+  await expect(pending).resolves.toBe(f.reservation);
+  expect(callback).toHaveBeenCalledOnce();
+  expect(f.tryReserveWithWait).toHaveBeenCalledTimes(3);
+  expect(f.sleep).toHaveBeenCalledExactlyOnceWith(f.waitMs);
+});
+
+it("runs the callback only for a blocked code-search reservation", async () => {
+  const f = fixture(1_200);
+  const callback = vi.fn(async () => {});
+  registerBlockedCodeSearch(f.options.deadline, callback);
+  await expect(reserveWithWait(f.quota, "core", 1, f.options)).rejects.toBeInstanceOf(LocalQuotaRefusal);
+  expect(callback).not.toHaveBeenCalled();
+
+  f.tryReserveWithWait.mockReturnValueOnce(Effect.succeed({ allowed: true, waitMs: 0, reservation: f.reservation }));
+  await expect(reserveWithWait(f.quota, "code_search", 1, f.options)).resolves.toBe(f.reservation);
+  expect(callback).not.toHaveBeenCalled();
+
+  await expect(reserveWithWait(f.quota, "code_search", 1, f.options)).rejects.toBeInstanceOf(LocalQuotaRefusal);
+  expect(callback).toHaveBeenCalledOnce();
+});
+
+it.each(["deadline", "cancel"] as const)("rechecks %s after the blocked-search callback", async (stop) => {
+  const f = fixture(1_200);
+  const controller = new AbortController();
+  const abortReason = new DOMException("Fixture cancelled", "AbortError");
+  let now = 1_000;
+  registerBlockedCodeSearch(f.options.deadline, async () => {
+    if (stop === "cancel") controller.abort(abortReason);
+    else now = 1_200;
+  });
+  const pending = reserveWithWait(f.quota, "code_search", 1, { ...f.options, now: () => now, signal: controller.signal });
+  if (stop === "cancel") {
+    await expect(pending).rejects.toBe(abortReason);
+  } else {
+    await expect(pending).rejects.toBeInstanceOf(LocalQuotaRefusal);
+  }
+  expect(f.tryReserveWithWait).toHaveBeenCalledTimes(1);
+  expect(f.sleep).not.toHaveBeenCalled();
+});
+
+it("exposes only bounded reset and retry timing on local refusals", () => {
+  const refusal = new LocalQuotaRefusal("Quota unavailable.", { resetsAt: Infinity, retryAfterMs: 100 });
+  expect(refusal.resetsAt).toBeUndefined();
+  expect(refusal.toJSON()).toEqual({ code: "rate_limited", message: "Quota unavailable.", recoverable: true, retryAfterMs: 100 });
+  const invalid = new LocalQuotaRefusal("Quota unavailable.", { resetsAt: Number.MAX_VALUE, retryAfterMs: -1 });
+  expect(invalid.resetsAt).toBeUndefined();
+  expect(invalid.retryAfterMs).toBeUndefined();
+});
+
+it("keeps a known local block typed if reading its timing fails", async () => {
+  const f = fixture(1_200);
+  const quota = { ...f.quota, snapshot: () => Effect.fail(new Error("Snapshot unavailable")) };
+  await expect(reserveWithWait(quota, "code_search", 1, f.options)).rejects.toMatchObject({
+    name: "LocalQuotaRefusal", code: "rate_limited", retryAfterMs: f.waitMs,
+  });
 });
 
 it.each([1_199, 1_200])("fails immediately if the wait would reach or pass the deadline %i", async (deadlineAt) => {
@@ -80,7 +152,7 @@ it.each(["REST", "gh"] as const)("keeps a late %s grant accounted for without se
   const pending = transport === "gh"
     ? new GhApi({ quota, quotaWait, runner: { run } }).request("search/code", [], "code_search")
     : new GitHubEvidenceProvider({ quota, quotaWait, fetchImpl }).checkAuth();
-  await expect(pending).rejects.toMatchObject({ code: "rate_limited" });
+  await expect(pending).rejects.toBeInstanceOf(LocalQuotaRefusal);
   expect(release).not.toHaveBeenCalled();
   expect(fetchImpl).not.toHaveBeenCalled();
   expect(run).not.toHaveBeenCalled();
@@ -164,7 +236,7 @@ it("waits before launching gh when quota is temporarily exhausted", async () => 
 
 it("waits before fetching REST code search when quota is temporarily exhausted", async () => {
   const f = fixture();
-  const fetchImpl = vi.fn(async () => Response.json({ items: [] }));
+  const fetchImpl = vi.fn(async () => Response.json({ items: [], total_count: 0, incomplete_results: false }));
   const provider = new GitHubEvidenceProvider({ quota: f.quota, quotaWait: f.options, fetchImpl });
   f.options.deadline.deadlineAt = 1_201;
   await expect(provider.searchCode([{ id: "probe", query: "example", kind: "high_precision", rationale: "", expectedSignals: [] }]))

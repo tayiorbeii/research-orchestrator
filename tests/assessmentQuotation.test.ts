@@ -53,6 +53,36 @@ describe("same-subject quotation targets", () => {
     expect(assess({ ...claim, target: { kind: "quotation", signals: [] } }, [observation("empty", "anything")]).status).toBe("unsupported");
   });
 
+  it.each([
+    ["inline test", "#[cfg(test)] mod tests { #[test] fn checks_clock() { assert_eq!(tick(), 1); } }"],
+    ["main-file attribute", "#[cfg(test)] fn checks_clock() { assert_eq!(tick(), 1); }"],
+    ["unannotated helper", "fn checks_clock() { assert_eq!(tick(), 1); }"],
+    ["commented attribute", "/* #[test] */ fn checks_clock() { assert_eq!(tick(), 1); }"],
+    ["ignored inline test", "#[test] #[ignore] fn checks_clock() { assert_eq!(tick(), 1); }"],
+  ])("requires manual verification for a Rust %s in an implementation file", (id, excerpt) => {
+    const assess = claimAssessorRegistry.exact_source_quotation!;
+    const path = "src/clock.rs";
+    const target = { kind: "quotation" as const, path, signals: ["assert_eq!(tick(), 1)"], claimScope: "tested" as const };
+    const result = assess({ ...claim, target }, [observation(id, excerpt, path)]);
+    expect(result).toMatchObject({
+      status: "not_assessed", requiredObservationIds: [],
+      rationale: expect.stringContaining("recognized test-source path"),
+      remainingObligations: ["Manually inspect src/clock.rs at the read revision for embedded Rust test assertions."],
+    });
+    const wrongPath = assess({ ...claim, target }, [observation(id, excerpt, "src/other.rs")]);
+    expect(wrongPath.remainingObligations).not.toContain(result.remainingObligations[0]);
+  });
+
+  it("supports a published Rust integration assertion even if ignored without inferring execution", () => {
+    const path = "tests/clock.rs";
+    const excerpt = "#[test] #[ignore] fn checks_clock() { assert_eq!(tick(), 1); }";
+    const target = { kind: "quotation" as const, path, signals: ["assert_eq!(tick(), 1)"], claimScope: "tested" as const };
+    expect(claimAssessorRegistry.exact_source_quotation!({ ...claim, target }, [observation("integration", excerpt, path)])).toMatchObject({
+      status: "supported",
+      limitations: expect.arrayContaining([expect.stringContaining("does not establish that the tests ran or passed")]),
+    });
+  });
+
   it("limits changelog quotations to explicitly advertised historical wording", () => {
     const assess = claimAssessorRegistry.exact_source_quotation!;
     const changelog = observation("history", "Added auth provider support", "CHANGELOG.md");
