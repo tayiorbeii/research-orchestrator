@@ -193,14 +193,8 @@ function publicFindRun(
     return filtered;
   };
   const publicEntries = <T extends { repo: string }>(entries: T[]) => keep(entries, ({ repo }) => isPublic(repo));
-  const filterSignals = (signals: ResearchRunV2["candidates"][number]["candidateSignals"], fallbackRepo: string) =>
-    signals.map((signal) => signal.evidence
-      ? { ...signal, evidence: keep(signal.evidence, ({ repo }) => isPublic(repo ?? fallbackRepo)) }
-      : signal);
-  // Each brief assessment is bound to one subject and uses only that subject's observations.
-  const assessments = keep(run.assessments, ({ subject }) => isPublic(subject.repo));
   const brief = run.brief && { ...run.brief, seeds: publicEntries(run.brief.seeds) };
-  const diagnosticTerms = new Set(dropped.map((repo) => repo.toLowerCase()));
+  const diagnosticTerms = new Set<string>();
   const addPaths = (repo: string, paths: readonly string[]) => {
     if (!isPublic(repo)) for (const path of paths) diagnosticTerms.add(path.toLowerCase());
   };
@@ -235,28 +229,47 @@ function publicFindRun(
       return separator > 0 && isPublic(id.slice(0, separator)) ? [id.slice(separator + 1)] : [];
     })),
   ].flatMap(pathScopeParts));
-  const hiddenRepos = new Set(dropped.map((repo) => repo.toLowerCase()));
-  const alternatives = [...diagnosticTerms].filter(Boolean).sort((left, right) => right.length - left.length)
-    .map((term) => term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
-  const hiddenText = alternatives ? new RegExp(`(?<![\\w-])(?:${alternatives})(?![\\w-])`, "gi") : undefined;
-  const redactWithheldText = (text: string) => hiddenText ? text.replace(hiddenText, (match) =>
-    hiddenRepos.has(match.toLowerCase()) || !publicPaths.has(match) ? "[withheld]" : match,
-  ) : text;
+  const scopePattern = (terms: Iterable<string>) => {
+    const alternatives = [...terms].filter(Boolean).sort((left, right) => right.length - left.length)
+      .map((term) => term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+    return alternatives ? new RegExp(`(?<![\\w-])(?:${alternatives})(?![\\w-])`, "gi") : undefined;
+  };
+  const hiddenPath = scopePattern(diagnosticTerms);
+  const hiddenRepo = scopePattern(dropped);
+  const redactRepoAliases = (text: string) => hiddenRepo ? text.replace(hiddenRepo, "[withheld]") : text;
+  const includesWithheldRepo = (text: string | undefined) =>
+    text !== undefined && redactRepoAliases(text) !== text;
+  const redactWithheldText = (text: string) => redactRepoAliases(hiddenPath ? text.replace(hiddenPath, (match) =>
+    publicPaths.has(match) ? match : "[withheld]",
+  ) : text);
   const containsWithheldDetail = (message: string | undefined) =>
     message !== undefined && redactWithheldText(message) !== message;
+  const publicReadPath = (path: string) =>
+    !includesWithheldRepo(path) && (publicPaths.has(path) || !containsWithheldDetail(path));
+  const filterSignals = (signals: ResearchRunV2["candidates"][number]["candidateSignals"], fallbackRepo: string) =>
+    signals.map((signal) => signal.evidence
+      ? { ...signal, evidence: keep(signal.evidence, ({ repo, path }) => isPublic(repo ?? fallbackRepo) && publicReadPath(path)) }
+      : signal);
   const candidates = publicEntries(run.candidates).map((candidate) => ({
     ...candidate,
-    matchedPaths: keep(candidate.matchedPaths, (path) => publicPaths.has(path) || !containsWithheldDetail(path)),
+    matchedPaths: keep(candidate.matchedPaths, publicReadPath),
     candidateSignals: filterSignals(candidate.candidateSignals, candidate.repo),
   }));
   const observations = keep(run.observations, ({ repo, path, readStatus }) =>
     (repo === undefined || isPublic(repo)) &&
-    (!path || readStatus !== "failed" && readStatus !== "unavailable" ||
-      publicPaths.has(path) || !containsWithheldDetail(path)));
+    (!path || !includesWithheldRepo(path) && (readStatus !== "failed" && readStatus !== "unavailable" || publicReadPath(path))));
+  const publicObservationIds = new Set(observations.map(({ id }) => id));
+  const withheldObservationIds = new Set(run.observations.flatMap(({ id }) => publicObservationIds.has(id) ? [] : [id]));
+  const assessments = keep(run.assessments, ({ subject, requiredObservationIds }) =>
+    isPublic(subject.repo) && !requiredObservationIds.some((id) => withheldObservationIds.has(id)));
+
   const warnings = keep(run.warnings, (warning) =>
     !containsWithheldDetail(warning) && !(dropped.length > 0 && /^Probe \S+ failed:/.test(warning)));
   const probeOutcomes = run.probeOutcomes?.map((probe) => {
-    const resultIds = keep(probe.resultIds, (id) => isPublic(id.split(":", 1)[0]!));
+    const resultIds = keep(probe.resultIds, (id) => {
+      const separator = id.indexOf(":");
+      return separator > 0 && isPublic(id.slice(0, separator)) && publicReadPath(id.slice(separator + 1));
+    });
     const { reason, ...receipt } = projectSearchOutcome(probe, resultIds, containsWithheldDetail(probe.basis));
     const omitReason = containsWithheldDetail(reason) || (dropped.length > 0 && probe.status === "failed" && reason !== undefined);
     withheld += Number(omitReason) + Number(containsWithheldDetail(probe.basis));
@@ -273,7 +286,7 @@ function publicFindRun(
       questions: keep(ledger.exhaustion.questions, ({ reason }) => !containsWithheldDetail(reason)),
       repositories: keep(ledger.exhaustion.repositories, ({ repo, reason }) => isPublic(repo) && !containsWithheldDetail(reason)),
       referencedFiles: keep(ledger.exhaustion.referencedFiles, ({ repo, path, reason }) =>
-        isPublic(repo) && (publicPaths.has(path) || !containsWithheldDetail(path)) && !containsWithheldDetail(reason)),
+        isPublic(repo) && publicReadPath(path) && !containsWithheldDetail(reason)),
     } }),
   };
   const derived = brief && run.outcome.status !== "needs_input" && dropped.length > 0 ? deriveBriefCoverage({
@@ -287,7 +300,7 @@ function publicFindRun(
       ? { ...coverage, candidateGaps: coverage.candidateGaps.filter(({ repo }) => isPublic(repo)) }
       : coverage),
   };
-  const publicRequest = hiddenText ? redactStringValues(request, redactWithheldText) : request;
+  const publicRequest = hiddenPath || hiddenRepo ? redactStringValues(request, redactWithheldText) : request;
   const filtered = {
     ...run, ...derived, ...publicRequest, candidates, observations, probeOutcomes, budgetLedger, warnings,
     scoredCandidates: publicEntries(run.scoredCandidates).map((scored) => ({
