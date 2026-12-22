@@ -453,15 +453,20 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
         if (outcome.status !== "succeeded" || outcome.resultClass !== "empty" || outcome.searchReceipt?.complete !== true ||
           outcome.searchReceipt.rawCount !== 0 || outcome.searchReceipt.visibilityLimited) continue;
         const original = [...historyProbes, ...scheduled].find(({ id }) => id === outcome.probeId);
-        if (!original?.codeScope || original.codeScope.exactPath || original.refinementReason) continue;
-        const { codeScope: originalScope } = original;
-        const removable = originalScope.qualifiers.some(({ name }) => name === "language") ? "language"
-          : !originalScope.qualifiers.some(({ name }) => name === "filename") ? "path" : undefined;
-        if (!removable || !originalScope.qualifiers.some(({ name }) => name === removable)) continue;
-        const codeScope = { ...originalScope, qualifiers: originalScope.qualifiers.filter(({ name }) => name !== removable) };
+        if (!original?.codeScope || original.refinementReason) continue;
+        const { exactPath, ...originalScope } = original.codeScope;
+        // Only a repo-scoped exact search may fall back to discovery elsewhere
+        // in that repo. Exact proof still requires the original fact path.
+        if (exactPath && !originalScope.qualifiers.some(({ name }) => name === "repo")) continue;
+        const removable = exactPath ? ["path", "filename"]
+          : originalScope.qualifiers.some(({ name }) => name === "language") ? ["language"]
+          : originalScope.qualifiers.some(({ name }) => name === "filename") ? [] : ["path"];
+        const qualifiers = originalScope.qualifiers.filter(({ name }) => !removable.includes(name));
+        if (qualifiers.length === originalScope.qualifiers.length) continue;
+        const codeScope = { ...originalScope, qualifiers };
         const providerQuery = renderCodeSearchScope(codeScope);
-        const providerArgs = { ...original.providerArgs, query: providerQuery };
-        delete (providerArgs as Record<string, unknown>)[removable];
+        const providerArgs: Record<string, unknown> = { ...original.providerArgs, query: providerQuery };
+        for (const name of removable) delete providerArgs[name];
         const probe: SearchProbeV2 = {
           ...original, id: `${original.id}-refine-1`, providerQuery, providerArgs, codeScope,
           rationale: `One bounded broadening after a complete empty result for question ${original.questionIds.join(", ")}.`,
@@ -490,6 +495,20 @@ export async function executeBrief(input: ResearchBrief, deps: ExecuteBriefDeps)
     for (const probeId of candidate.discoveredBy) add(associations, repo, probeId);
     for (const path of candidate.matchedPaths) add(paths, repo, path);
     if (!associations.has(repo)) associations.set(repo, new Set());
+  }
+  for (const observation of previous?.observations ?? []) {
+    if (observation.kind !== "repository_file" || !observation.repo || !observation.path ||
+      (observation.readStatus !== "complete" && observation.readStatus !== "partial")) continue;
+    const repo = repoKey(observation.repo);
+    if (observation.readOrigin === "search_lead") add(leadPaths, repo, observation.path);
+    if (observation.readOrigin === "direct_seed" && seedPaths.has(repo)) add(seedPaths, repo, observation.path);
+  }
+  for (const outcome of previous?.probeOutcomes ?? []) {
+    if (outcome.status !== "succeeded") continue;
+    for (const id of outcome.resultIds) {
+      const split = id.indexOf(":");
+      if (split > 0) add(leadPaths, repoKey(id.slice(0, split)), id.slice(split + 1));
+    }
   }
   for (const result of results) {
     const repo = repoKey(result.repo);

@@ -331,6 +331,37 @@ describe("executeBrief", () => {
     expect(run.probeOutcomes?.map((item) => item.probeId)).toEqual([scoped.id, `${scoped.id}-refine-1`]);
   });
 
+  it.each([true, false])("relaxes a confirmed empty exact file only with a fixed repository (%s)", async (repoScoped) => {
+    const provider = new MockEvidenceProvider();
+    const search = vi.spyOn(provider, "searchCode")
+      .mockResolvedValueOnce(attachSearchReceipts([], new Map([[probe.id, {
+        requestCount: 1, complete: true, rawCount: 0, publicLeadCount: 0,
+      }]]))).mockResolvedValue([]);
+    const scoped: SearchProbeV2 = {
+      ...probe, providerQuery: "@convex-dev/auth path:lib filename:package.json" + (repoScoped ? " repo:owner/repo" : ""),
+      providerArgs: { endpoint: "codeSearch", path: "lib", filename: "package.json", ...(repoScoped ? { repo: "owner/repo" } : {}) },
+      codeScope: { text: "@convex-dev/auth", exactPath: "lib/package.json", qualifiers: [
+        { name: "path", value: "lib" }, { name: "filename", value: "package.json" },
+        ...(repoScoped ? [{ name: "repo" as const, value: "owner/repo" }] : []),
+      ] },
+    };
+    const run = await executeBrief(baseBrief, { provider, validateBrief: fakeValidation,
+      compileProbes: (brief, capabilities, ledger) => ({ ...fakeCompile(brief, capabilities, ledger), probes: [scoped] }),
+    });
+    expect(search).toHaveBeenCalledTimes(repoScoped ? 2 : 1);
+    expect(run.compiledProbes).toHaveLength(repoScoped ? 2 : 1);
+    if (repoScoped) {
+      const refined = run.compiledProbes?.[1];
+      expect(refined).toMatchObject({
+        providerQuery: "@convex-dev/auth repo:owner/repo", predecessorProbeIds: [scoped.id],
+        providerArgs: { endpoint: "codeSearch", query: "@convex-dev/auth repo:owner/repo", repo: "owner/repo" },
+      });
+      expect(refined?.codeScope).not.toHaveProperty("exactPath");
+      expect(refined?.providerArgs).not.toHaveProperty("path");
+      expect(refined?.providerArgs).not.toHaveProperty("filename");
+    }
+  });
+
   it("never semantically rewrites a failed transport query", async () => {
     const provider = new MockEvidenceProvider();
     const search = vi.spyOn(provider, "searchCode").mockRejectedValue(new Error("socket closed"));
@@ -349,6 +380,25 @@ describe("executeBrief", () => {
     expect(search).not.toHaveBeenCalled();
     expect(resumed.parentRunId).toBe(original.id);
     expect(resumed.probeOutcomes?.filter((item) => item.probeId === "p1")).toHaveLength(1);
+  });
+
+  it.each([true, false])("retains discovery provenance on a fresh resume read (stored origin %s)", async (storedOrigin) => {
+    const repo = "headcodecms/headcodecms";
+    const brief = { ...baseBrief, seeds: [] };
+    const options = { deterministic: true, validateBrief: fakeValidation, compileProbes: fakeCompile };
+    const initial = new MockEvidenceProvider();
+    vi.spyOn(initial, "searchCode").mockResolvedValue([{ repo, path: "package.json", probeId: probe.id }]);
+    const original = await executeBrief(brief, { ...options, provider: initial });
+    expect(original.observations).toContainEqual(expect.objectContaining({ repo, path: "package.json", readOrigin: "search_lead" }));
+    const restored = structuredClone(original);
+    if (!storedOrigin) for (const observation of restored.observations) delete observation.readOrigin;
+    const provider = new MockEvidenceProvider();
+    const search = vi.spyOn(provider, "searchCode");
+    const read = vi.spyOn(provider, "getFile");
+    const resumed = await executeBrief(brief, { ...options, provider, resumeLedger: restored.budgetLedger, resumeRun: restored });
+    expect(search).not.toHaveBeenCalled();
+    expect(read).toHaveBeenCalledWith(expect.objectContaining({ repo, path: "package.json" }));
+    expect(resumed.observations).toContainEqual(expect.objectContaining({ repo, path: "package.json", readOrigin: "search_lead" }));
   });
 
   it("does not reuse prior support when the resolved SHA changes during resume", async () => {

@@ -214,6 +214,14 @@ function publicFindRun(run: ResearchRunV2, visibility: ReadonlyMap<string, RepoV
       if (separator !== -1) addPaths(id.slice(0, separator), [id.slice(separator + 1)]);
     }
   }
+  for (const { codeScope } of run.compiledProbes ?? []) {
+    if (!codeScope) continue;
+    const scopePaths = codeScope.qualifiers.flatMap(({ name, value }) => name === "path" || name === "filename" ? [value] : []);
+    if (codeScope.exactPath) scopePaths.push(codeScope.exactPath);
+    for (const { name, value } of codeScope.qualifiers) {
+      if (name === "repo" && isValidRepoSlug(value)) addPaths(value, scopePaths);
+    }
+  }
   const containsWithheldDetail = (message: string | undefined) => {
     if (!message) return false;
     const lower = message.toLowerCase();
@@ -249,15 +257,21 @@ function publicFindRun(run: ResearchRunV2, visibility: ReadonlyMap<string, RepoV
   // Request text can echo a withheld repository or path in artifact headings
   // and coverage suggestions. Keep paths shared with confirmed public sources.
   const publicPaths = new Set([
-    ...candidates.flatMap(({ matchedPaths }) => matchedPaths),
-    ...observations.flatMap(({ path }) => path ? [path] : []),
-    ...(brief?.seeds.flatMap(({ paths }) => paths ?? []) ?? []),
-  ].map((path) => path.toLowerCase()));
+    ...observations.flatMap(({ kind, path, readStatus }) =>
+      kind === "repository_file" && path && (readStatus === "complete" || readStatus === "partial") ? [path] : []),
+    ...(probeOutcomes ?? []).flatMap(({ resultIds }) => resultIds.flatMap((id) => {
+      const separator = id.indexOf(":");
+      return separator > 0 ? [id.slice(separator + 1)] : [];
+    })),
+  ].flatMap((path) => {
+    const parts = path.toLowerCase().split("/");
+    return [path.toLowerCase(), parts[parts.length - 1]!, ...parts.slice(1).map((_, index) => parts.slice(0, index + 1).join("/"))];
+  }));
   const hiddenRepos = new Set(dropped.map((repo) => repo.toLowerCase()));
   const hiddenTerms = [...diagnosticTerms].filter((term) => term && (hiddenRepos.has(term) || !publicPaths.has(term)));
   const request = {
     goal: run.goal, featureSpec: run.featureSpec, brief,
-    probes: run.probes, probesV2: run.probesV2, compiledProbes: run.compiledProbes,
+    probes: run.probes, probesV2: run.probesV2, compiledProbes: run.compiledProbes, assessments,
     coverage: (derived?.coverage ?? run.coverage).map((coverage) => coverage.candidateGaps
       ? { ...coverage, candidateGaps: coverage.candidateGaps.filter(({ repo }) => isPublic(repo)) }
       : coverage),
@@ -267,7 +281,7 @@ function publicFindRun(run: ResearchRunV2, visibility: ReadonlyMap<string, RepoV
   const hiddenText = alternatives ? new RegExp(`(?<![\\w-])(?:${alternatives})(?![\\w-])`, "gi") : undefined;
   const publicRequest = hiddenText ? redactStringValues(request, (text) => text.replace(hiddenText, "[withheld]")) : request;
   const filtered = {
-    ...run, ...derived, ...publicRequest, candidates, observations, assessments, probeOutcomes, budgetLedger, warnings,
+    ...run, ...derived, ...publicRequest, candidates, observations, probeOutcomes, budgetLedger, warnings,
     scoredCandidates: publicEntries(run.scoredCandidates).map((scored) => ({
       ...scored,
       positiveSignals: filterSignals(scored.positiveSignals, scored.repo),

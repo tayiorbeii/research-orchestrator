@@ -369,7 +369,9 @@ export function parseCodeSearch(
   return attachSearchReceipts(results, new Map([[probe.id, {
     httpStatus: status, requestCount: 1, complete, publicLeadCount,
     ...(visibilityLimited ? { visibilityLimited } : {
-      rawCount: value.items.length, totalCount: value.total_count,
+      rawCount: value.items.length,
+      // Unseen results may include nonpublic matches.
+      ...(value.items.length === value.total_count ? { totalCount: value.total_count } : {}),
       ...(probe.codeScope?.exactPath && value.items.length > 0 && results.length === 0 ? { exactMismatch: true } : {}),
     }),
   }]]));

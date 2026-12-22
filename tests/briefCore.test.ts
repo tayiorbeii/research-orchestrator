@@ -70,6 +70,28 @@ describe("brief adapter and compiler", () => {
     expect(degraded.failures.some((failure) => failure.degraded && failure.reason.includes("actual scope"))).toBe(true);
   });
 
+  it("gives each required question a compilable probe before additional work", () => {
+    const question = (id: string, facts: ResearchBrief["questions"][number]["obligations"][number]["facts"]) => ({
+      id, statement: id, intentHints: ["implementation_behavior" as const], required: true,
+      answerScope: "One source-backed example", obligations: [{ facts, combine: "all" as const, scope: "same_repository" as const }],
+    });
+    const brief = draftBriefFromGoal("Find two distinct public implementations", {
+      questions: [
+        question("first", [{ kind: "quotation", signals: ["firstAnchor", "extraAnchor"] }]),
+        question("second", [
+          { kind: "quotation", path: "src/invalid?.ts", signals: ["invalidAnchor"] },
+          { kind: "quotation", signals: ["fallbackAnchor"] },
+        ]),
+      ],
+    });
+    const caps = new GitHubEvidenceProvider({ token: "fixture" }).searchCapabilities();
+    const result = compileProbes(brief, caps, ledger(2));
+    expect(result.probes.map(({ providerQuery }) => providerQuery)).toEqual(["firstAnchor", "fallbackAnchor"]);
+    expect(result.failures).toEqual(expect.arrayContaining([
+      expect.objectContaining({ questionId: "second", qualifier: "unsupported_qualifier_value" }),
+    ]));
+  });
+
   it("keeps late historical anchors and splits obvious subtopics", () => {
     const brief = draftBriefFromGoal(historical.goal);
     const texts = brief.vocabulary.map((term) => term.text.toLowerCase());

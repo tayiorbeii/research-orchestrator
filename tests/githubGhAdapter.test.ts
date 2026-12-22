@@ -1317,6 +1317,23 @@ describe("compiled code-search wire parity", () => {
     }
   });
 
+  it("omits a global count that includes unseen matches in both adapters", async () => {
+    const body = { total_count: 15, incomplete_results: false,
+      items: [{ path: "README.md", repository: { full_name: REPO, private: false } }],
+    };
+    const input = probe("unseen", "DemoSignal");
+    for (const provider of [
+      new GhGitHubEvidenceProvider({ runner: fixture(json(body)).runner }),
+      new GitHubEvidenceProvider({ fetchImpl: async () => Response.json(body), token: "fixture" }),
+    ]) {
+      const hits = await provider.searchCode([input]);
+      expect(hits).toHaveLength(1);
+      expect(searchReceipt(hits, input.id)).toEqual({
+        httpStatus: 200, requestCount: 1, complete: false, rawCount: 1, publicLeadCount: 1,
+      });
+    }
+  });
+
   it.each([
     { items: [] },
     { items: [], total_count: -1, incomplete_results: false },

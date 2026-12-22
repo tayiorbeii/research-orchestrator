@@ -97,6 +97,50 @@ it.each(["private", "404", "unknown"] as const)("withholds resumed evidence from
   }
 });
 
+it.each([false, true])("withholds unconfirmed exact scope and keeps independently public names (%s)", async (publicFile) => {
+  const root = await mkdtemp(join(tmpdir(), "ro-search-scope-visibility-"));
+  try {
+    const repo = "example/withheld-scope";
+    const dir = "withheld-directory";
+    const filename = "withheld-filename.ts";
+    const path = `${dir}/${filename}`;
+    const brief = draftBriefFromGoal("Find a public fixture symbol");
+    const question = brief.questions[0]!;
+    question.statement = `Does ${repo} define PublicFixtureSymbol in ${path}?`;
+    question.obligations[0]!.facts = [{ kind: "quotation", signals: ["PublicFixtureSymbol"], path }];
+    const publicRepo = "example/public-scope";
+    const publicPath = `src/${filename}`;
+    brief.seeds = publicFile ? [{ repo: publicRepo, origin: "user_supplied", paths: [publicPath] }] : [];
+    brief.vocabulary = [{ id: "fixture", text: "PublicFixtureSymbol", kind: "symbol", questionIds: [question.id],
+      origin: "user_supplied", status: "proposed", proposedQualifiers: [`repo:${repo}`] }];
+    brief.readiness = { status: "ready" };
+    brief.lookupNeeds = [];
+    const provider = new GitHubEvidenceProvider({ token: "fixture", fetchImpl: async () => Response.json({
+      total_count: 1, incomplete_results: false, items: [{ repository: { full_name: repo, private: true }, path }],
+    }) });
+    if (publicFile) {
+      provider.getRepoMetadata = async () => ({ repo: publicRepo, owner: "example", name: "public-scope", visibility: "public" });
+      provider.resolveRevision = async () => ({ sha: "b".repeat(40), ref: "main", source: "provider" });
+      provider.getFile = async (request) => ({ ...request, provider: "github", readStatus: "complete", content: "const PublicFixtureSymbol = 1;" });
+      Object.assign(provider, { [VERIFY_REPO_VISIBILITY_LIVE]: async () => ({ repo: publicRepo, visibility: "public" }) });
+    }
+    const result = await findImplementations(
+      { brief, mode: "github", noCache: true, outDir: root, budgetOverrides: { queryUnits: 1 } },
+      { provider, runs: new FileResearchCache(root) },
+    );
+    expect(result.candidates.map(({ repo: name }) => name)).toEqual(publicFile ? [publicRepo] : []);
+    expect(result.probeOutcomes?.[0]).toMatchObject({ resultClass: "visibility_limited" });
+    const markdown = await Promise.all(["evidence.json", "research.md", "plan.md", "implementation-checklist.md"].map((name) => readFile(join(root, name), "utf8")));
+    for (const output of [JSON.stringify(result), ...markdown]) {
+      for (const hidden of [repo, dir, path]) expect(output).not.toContain(hidden);
+      if (!publicFile) expect(output).not.toContain(filename);
+    }
+    if (publicFile) expect(result.observations).toContainEqual(expect.objectContaining({ repo: publicRepo, path: publicPath, readStatus: "complete" }));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 describe("writeArtifacts", () => {
   let outDir: string;
   let run: ResearchRunV2;

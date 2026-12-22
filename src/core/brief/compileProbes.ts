@@ -26,30 +26,35 @@ export function compileProbes(
   const failures: CompileFailure[] = [];
   let available = Math.max(0, ledger.limits.queryUnits - ledger.consumed.queryUnits - (ledger.reserved?.queryUnits ?? 0));
   const byQuestion = brief.questions.map((question) => candidatesFor(question, brief));
-  const first = byQuestion.flatMap(({ question, primary }) => {
-    if (!question.required) return [];
-    if (primary[0]) return [primary[0]];
-    failures.push({ questionId: question.id, qualifier: "vocabulary", reason: "not_attempted: this required question has no associated search vocabulary", degraded: false });
-    return [];
-  });
   const seen = new Set<string>();
-  for (const candidate of [...first, ...byQuestion.flatMap(({ combined }) => combined), ...byQuestion.flatMap(({ primary }) => primary)]) {
-    const outcome = compileOne(candidate, brief, capabilities, options.allowDegraded === true, probes.length);
-    const { probe, failure } = outcome;
+  const schedule = (candidate: Candidate): boolean => {
+    const { probe, failure } = compileOne(candidate, brief, capabilities, options.allowDegraded === true, probes.length);
     const key = JSON.stringify([candidate.question.id, candidate.issueSearch, probe?.providerArgs, probe?.codeScope,
       ...(probe ? [] : [candidate.terms.map(({ id }) => id), candidate.qualifiers, candidate.exactPath])]);
-    if (seen.has(key)) continue;
+    if (seen.has(key)) return false;
     seen.add(key);
+    if (failure && !probe) failures.push(failure);
+    if (!probe) return false;
     if (available <= 0) {
       failures.push({ questionId: candidate.question.id, qualifier: "query_budget", reason: "not_attempted: no query units remain for this anchor", degraded: false });
-      continue;
+      return false;
     }
     if (failure) failures.push(failure);
-    if (!probe) continue;
     probes.push(probe);
     available -= 1;
     updatedLedger.reserved = { queryUnits: (updatedLedger.reserved?.queryUnits ?? 0) + 1 };
+    return true;
+  };
+  for (const { question, primary, combined } of byQuestion) {
+    if (!question.required) continue;
+    if (primary.length === 0 && combined.length === 0) {
+      failures.push({ questionId: question.id, qualifier: "vocabulary", reason: "not_attempted: this required question has no associated search vocabulary", degraded: false });
+      continue;
+    }
+    if (!primary.some(schedule)) combined.some(schedule);
   }
+  for (const { combined } of byQuestion) combined.forEach(schedule);
+  for (const { primary } of byQuestion) primary.forEach(schedule);
   return { probes, failures, ledger: updatedLedger };
 }
 
